@@ -774,6 +774,33 @@ the client side (declare the collection as an `enum` in the tool schema, or
 normalise/repair in the MCP gateway) — a bigger model does not fix it.
 `toolcheck.py` reports it as a warning and does not fail the run.
 
+### Truncated tool calls: one bad turn kills every later one
+
+`--jinja` re-renders the *whole* conversation through the model template on every
+request, and that render parses the `arguments` of every `tool_calls` entry already
+in the history. So a call the model started and could not finish — the usual case is
+`finish_reason: "length"` in the middle of the JSON — does not fail once: llama.cpp
+returns it with a 200 on the turn that produced it (LiteLLM only warns
+`Failed to parse tool call arguments`), the client stores it, and from then on
+**every** request carrying that history answers `HTTP 500` in 13–66 ms, before a
+single token, with
+
+```
+Failed to parse tool call arguments as JSON: [json.exception.parse_error.101]
+parse error at line 1, column 74: ... missing closing quote;
+last read: '"Candy asciugatrice a pompa di calore classe A profilo 50 cm 202'
+```
+
+Measured 29 Nov 2026 on Open WebUI + `cheap/auto`: three retries and every later
+turn failed identically, the same history with `arguments: "{}"` answered normally.
+The router now closes the JSON (`sanitize_tool_calls`, delimiters only — the partial
+value is kept) on the way in *and* on the non-streaming way out, so a session that
+already broke heals on its next request; for streamed turns, where the argument
+deltas are already on the wire, the journal gets
+`truncated tool call from upstream: <tool> finish=<reason>`. A concrete model id is
+forwarded byte-identical, but no longer when those hygiene passes changed the body —
+that bug kept a pinned `cheap/reasoner` chat dead with the sanitizer in place.
+
 ## Open WebUI recipe
 
 In production Open WebUI does not point at the board directly: it goes through

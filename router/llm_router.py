@@ -866,6 +866,87 @@ def cap_tool_results(messages: list[dict], limit: int = TOOL_RESULT_MAX_CHARS) -
     return cut
 
 
+# ------------------------------------------------- tool-call history hygiene ---
+# llama.cpp re-renders the WHOLE conversation through the model's chat template on
+# every request (`--jinja`), and that render parses `arguments` of every assistant
+# tool_call already in the history. A call left truncated by a turn that hit
+# max_tokens (`finish_reason: "length"`) therefore does not fail once: it fails on
+# every later request, in milliseconds and before any token is generated, with
+# `json.exception.parse_error.101` coming straight from the C++ side (measured on
+# 29 Nov 2026 with `{"query":"Candy asciugatrice a pompa di calore ... 50 cm 202`:
+# HTTP 500 at 13-66 ms, identical on all 3 retries; the same history with `{}`
+# answered normally). llama.cpp hands that broken call back with a 200 on the turn
+# that produced it, so the client stores it and the conversation is dead from the
+# next turn on. The client cannot be expected to notice; closing the string here is
+# the last chance, and it also heals sessions already broken.
+_ARG_CLOSERS = ('"}]}', '"]}', '"}}', '"}', ']}', '}}', "}")
+
+
+def arguments_ok(args) -> bool:
+    """True when `arguments` is the JSON object llama.cpp can re-render."""
+    try:
+        return isinstance(json.loads(args), dict)
+    except Exception:
+        return False
+
+
+def close_arguments(raw: str) -> str | None:
+    """Finish an object the model cut short; None when nothing sensible closes it.
+
+    Only the delimiters are added — the last value stays exactly what the model
+    wrote (a truncated query is still a query), nothing is invented.
+    """
+    text = raw.strip()
+    if not text.startswith("{"):
+        return None
+    for suffix in _ARG_CLOSERS:
+        try:
+            json.loads(text + suffix)
+            return text + suffix
+        except Exception:
+            continue
+    return None
+
+
+def sanitize_tool_calls(messages: list[dict]) -> int:
+    """Give every `tool_calls[i].function.arguments` valid JSON, in place.
+
+    Returns how many were changed. Covers the legacy `function_call` shape too
+    (some templates render it the same way) and an `arguments` sent as an object
+    instead of a string, which clients do produce.
+    """
+    fixed = 0
+    for m in messages or []:
+        if not isinstance(m, dict):
+            continue
+        calls = []
+        if isinstance(m.get("tool_calls"), list):
+            calls.extend(m["tool_calls"])
+        if isinstance(m.get("function_call"), dict):
+            calls.append({"function": m["function_call"]})
+        for call in calls:
+            fn = call.get("function") if isinstance(call, dict) else None
+            if not isinstance(fn, dict) or "arguments" not in fn:
+                continue
+            args = fn.get("arguments")
+            if isinstance(args, dict):
+                fn["arguments"] = json.dumps(args, ensure_ascii=False)
+                fixed += 1
+                continue
+            if isinstance(args, str) and arguments_ok(args):
+                continue
+            repaired = close_arguments(args) if isinstance(args, str) else None
+            fn["arguments"] = repaired if repaired else "{}"
+            fixed += 1
+            if repaired:
+                log("closed the truncated arguments of %r in the history (%d chars)"
+                    % (fn.get("name") or "?", len(args)))
+            else:
+                log("blanked unparseable arguments of %r in the history"
+                    % (fn.get("name") or "?"))
+    return fixed
+
+
 # ------------------------------------------------------ text tool-call repair ---
 # A client can strip `tools` on its own synthesis turn, and a chat template can
 # regress; llama.cpp then passes the model's native
@@ -1345,6 +1426,14 @@ class Handler(BaseHTTPRequestHandler):
             cut = cap_tool_results(body.get("messages") or [])
             if cut:
                 log("capped %d tool result(s) at %d chars" % (cut, TOOL_RESULT_MAX_CHARS))
+            fixed = sanitize_tool_calls(body.get("messages") or [])
+            if fixed:
+                log("sanitized %d tool call argument(s) in the history" % fixed)
+            # A concrete model id is normally forwarded byte-identical, but not
+            # when the two hygiene passes above have changed the body: dropping
+            # those edits was why a pinned `cheap/reasoner` chat kept failing
+            # even with the cap/sanitizer in place.
+            edited = json.dumps(body).encode() if (cut or fixed) else raw
             # Names the answer may legitimately turn back into a call (see
             # parse_text_calls); empty means no repair for this request.
             allowed = known_tools(body) if REPAIR_TEXT_CALLS else set()
@@ -1368,7 +1457,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._forward(json.dumps(body).encode(), path, model, "tools",
                                          "tools-on-tiny", 0.0,
                                          body.get("reasoning_budget_tokens"), allowed)
-                return self._forward(raw, path, requested, requested, "client", 0.0, None,
+                return self._forward(edited, path, requested, requested, "client", 0.0, None,
                                      allowed)
 
             t0 = time.time()
@@ -1440,28 +1529,40 @@ class Handler(BaseHTTPRequestHandler):
 
         data = resp.read()
         conn.close()
-        if allowed:
+        if allowed is not None:
             data = self._repair_json(data, allowed)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
 
     def _repair_json(self, data: bytes, allowed: set) -> bytes:
-        """Non-streaming: `content` holding a text tool call becomes `tool_calls`."""
+        """Non-streaming: `content` holding a text tool call becomes `tool_calls`.
+
+        Also the one place where a *native* call with broken arguments can be
+        fixed before the client stores it: a turn cut by max_tokens returns its
+        `tool_calls` with the JSON still open (see sanitize_tool_calls), and that
+        string is what kills every later request at llama.cpp's template render.
+        """
         try:
             payload = json.loads(data or b"{}")
         except Exception:
             return data
         fired = 0
+        closed = 0
         for choice in payload.get("choices") or []:
             if not isinstance(choice, dict):
                 continue
-            if repair_message(choice.get("message") or {}, allowed):
+            message = choice.get("message")
+            if not isinstance(message, dict):
+                continue
+            if repair_message(message, allowed):
                 choice["finish_reason"] = "tool_calls"
                 fired += 1
-        if not fired:
+            closed += sanitize_tool_calls([message])
+        if fired:
+            log("repaired %d text tool call(s) into tool_calls" % fired)
+        if not (fired or closed):
             return data
-        log("repaired %d text tool call(s) into tool_calls" % fired)
         return json.dumps(payload, ensure_ascii=False).encode()
 
     def _relay_repair(self, resp, allowed: set) -> None:
@@ -1472,6 +1573,14 @@ class Handler(BaseHTTPRequestHandler):
         chars are still undecided (see TextCallSniffer).
         """
         sniffer = TextCallSniffer(allowed)
+        # Diagnostics only — the stream itself is never altered for native calls.
+        # The arguments of a streamed call arrive as deltas and are already out
+        # when the finish arrives, so they cannot be retracted here; accumulating
+        # them is what lets the journal name a truncated call (the tell-tale of a
+        # turn that hit max_tokens), which is otherwise invisible until the next
+        # request 500s inside llama.cpp's template render.
+        partial = {}
+        finish = None
         while True:
             line = resp.readline()
             if not line:
@@ -1495,10 +1604,40 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(line)
                 self.wfile.flush()
                 continue
+            finish = self._track_calls(event, partial) or finish
             if self._rewrite_event(event, sniffer):
                 line = b"data: " + json.dumps(event, ensure_ascii=False).encode() + b"\n"
             self.wfile.write(line)
             self.wfile.flush()
+        for slot in partial.values():
+            if slot["arguments"] and not arguments_ok(slot["arguments"]):
+                log("truncated tool call from upstream: %s finish=%s, %d chars ended "
+                    "mid-JSON (args ...%s) — the next turn's history sanitizer closes it"
+                    % (slot["name"] or "?", finish or "-", len(slot["arguments"]),
+                       slot["arguments"][-40:]))
+
+    @staticmethod
+    def _track_calls(event: dict, partial: dict) -> str | None:
+        """Accumulate streamed tool-call arguments; returns a finish_reason if seen."""
+        finish = None
+        for choice in event.get("choices") or []:
+            if not isinstance(choice, dict):
+                continue
+            if choice.get("finish_reason"):
+                finish = str(choice["finish_reason"])
+            delta = choice.get("delta")
+            if not isinstance(delta, dict):
+                continue
+            for call in delta.get("tool_calls") or []:
+                if not isinstance(call, dict):
+                    continue
+                slot = partial.setdefault(call.get("index", 0), {"name": "", "arguments": ""})
+                fn = call.get("function") or {}
+                if fn.get("name"):
+                    slot["name"] = fn["name"]
+                if isinstance(fn.get("arguments"), str):
+                    slot["arguments"] += fn["arguments"]
+        return finish
 
     @staticmethod
     def _sse_chunk(delta: dict, calls=None) -> bytes:
