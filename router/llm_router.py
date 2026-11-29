@@ -1052,6 +1052,13 @@ def apply_route_knobs(body: dict, route: str) -> dict:
                 body["temperature"] = TOOLS_ANSWER_TEMPERATURE
                 log("lowered temperature %.2f -> %.2f on the answer turn"
                     % (float(temp), TOOLS_ANSWER_TEMPERATURE))
+            elif temp is None:
+                # A client that sends no temperature (Open WebUI does exactly that
+                # unless the user moved the slider) would otherwise be sampled at the
+                # server default, i.e. the 0.6-0.8 this turn is being protected from.
+                body["temperature"] = TOOLS_ANSWER_TEMPERATURE
+                log("set temperature %.2f on the answer turn (client sent none)"
+                    % TOOLS_ANSWER_TEMPERATURE)
         elif isinstance(temp, (int, float)) and temp < TOOLS_MIN_TEMPERATURE:
             body["temperature"] = TOOLS_MIN_TEMPERATURE
             log("raised temperature %.2f -> %.2f on a tool turn"

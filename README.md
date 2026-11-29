@@ -721,7 +721,10 @@ Bongiorno):
   (or the text is replaced with `ROUTER_TOOLS_GROUNDING_NOTE`).
 * **a temperature ceiling of 0.2** on that turn instead of the 0.6 floor — 0.6 on
   this turn is what sends the model back to the tool. `ROUTER_TOOLS_ANSWER_TEMPERATURE=0`
-  disables the ceiling.
+  disables the ceiling. If the client sends *no* temperature at all (Open WebUI does
+  that unless the slider is moved) the router sets 0.2 rather than leaving the
+  server default in place: measured on the live two-round turn, 93 s / 420 tokens
+  before, 65 s / 381 tokens after.
 
 Measured with `scripts/factcheck.py` on its four grounded items, through the
 router, seeds 1234 and 7:
@@ -1136,6 +1139,21 @@ caller):
 raise (0.2 → 0.6 on the tool turn) fired on every round, and the KV prefix survived
 LiteLLM → router → llama-swap on all three (2217 tokens cached on rounds two and
 three), which is the whole point of keeping the tool surface byte-identical.
+
+**Re-run on 29 Nov, after the grounding note: the loop ends at round two.** Same
+pipeline, same `tool_ids`, same shape, asking who coaches Milan — a fact the MoE
+does not have and cannot guess:
+
+| round | router | wall | what came back |
+| --- | --- | --- | --- |
+| user asks, tools attached | `route=tools budget=96` | 104 s (2 220 prompt tokens, cold: 23 tok/s) | one native `mcp-tools-lite_web_search{"query": "Milan allenatore attuale 2025"}`, `content: ""`, 53 tokens |
+| result fed back | `route=tools by=sticky-loop budget=256`, `grounding note appended` | **65 s** | `finish: stop`, **no call**, "Rúben Amorim", both sources cited, 381 tokens, 2 580 of 2 584 prompt tokens cached |
+
+Two details worth keeping. The answer is the payload's (Amorim, June 2026), not the
+model's memory — which is the whole point. And the second round took 93 s / 420
+tokens before the router started setting 0.2 when the client sends no temperature
+(Open WebUI sends none unless the slider is moved, so `synth` used to be sampled at
+the server default), 65 s / 381 tokens after.
 
 The guard was re-measured on the board with the schemas kept: a 10-result tool
 history answered in 40 s (`finish: stop`, **0 calls**, 661 prompt / 136 completion
