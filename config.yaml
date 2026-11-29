@@ -40,6 +40,12 @@ macros:
   models_dir: /opt/cheap-llm-stack/models
   llama_bin: /opt/cheap-llm-stack/bin/llama-server
   gen_args: --flash-attn on --jinja --no-webui
+  # Runtime weight repacking is deliberately *not* named here: llama.cpp has it on
+  # by default and it is the biggest lever on this board. Measured on the MoE Q4_0,
+  # repack on/off: tg128 11.03/8.46 t/s, pp512 46.3/23.7 — i.e. +30 % decode and
+  # ~2x prefill. It covers Q4_0, Q8_0, Q1_0, IQ4_NL and the K-quants (Q2_K..Q6_K);
+  # only the IQ*_XS/XXS/S formats fall back to the generic kernels, which is the
+  # reason those are never the default tier here.
   # 2 threads = one per Cortex-A76 (generation is memory-bandwidth bound);
   # 8 batch threads across both clusters maximises prefill.
   # parallel 1: llama.cpp allocates one compute-buffer set per slot, and this board
@@ -176,11 +182,32 @@ models:
   # 4.49 GiB): same sparse shape as the LFM2.5-8B-A1B it replaces, so the RAM
   # envelope of this tier does not move.
   # Measured on this board, llama-bench, production KV (q8_0/q8_0) + flash-attn,
-  # one model resident and nothing else running:
-  #   pp512  20.29 t/s at -t 2 / 30.79 at -t 8   (LFM2.5 Q4_0: 23.19 / 37.25)
-  #   tg128   8.39 t/s at -t 2 /  7.78 at -t 8   (LFM2.5 Q4_0: 10.43 /  9.13)
-  #   cold load 91 s (LFM2.5: 88 s), RSS 3.2 GB at 16k ctx and 3.26 GB at 32k —
-  #   +57 MB for double the context, because the KV is GQA and q8_0.
+  # 2 threads, one model resident, repack on / off:
+  #                 pp512        tg128
+  #   IQ4_XS         31.8 / 21.2   7.82 / 7.27   <- shipped
+  #   Q4_0 *         46.3 / 23.7  11.03 / 8.46   (built here from the repo's Q8_0)
+  #   IQ4_NL *       26.2 / --    11.12 / --     (built here from the repo's Q8_0)
+  #   Q4_K_M         31.5 / --     7.56 / 7.77
+  #   Q5_K_M         25.2 / --     6.91 / 7.16
+  # The two starred formats are 40-45 % faster because llama.cpp repacks Q4_0 and
+  # IQ4_NL into ARM-dotprod layouts at load time (--repack, on by default); the
+  # upstream repo ships neither, so both were built here for ~5 min each with
+  #   llama-quantize --allow-requantize Moon-Beam-8B-A1B-Q8_0.gguf \
+  #                  Moon-Beam-8B-A1B-<type>.gguf <type> 6      (4.5 GB output)
+  # and both were rejected on the tool battery, not on taste:
+  #   IQ4_XS 9/9  ·  Q4_0 8/9  ·  IQ4_NL 8/9
+  # The failing case is the same for both requants — `mem` ("Ricordati che il mio
+  # provider LLM preferito è Anthropic") never emits save_memory, 3/3 direct and
+  # 3/3 through the router, while IQ4_XS emits it 3/3 in 12 s. The model still
+  # answers the question and simply stops calling the tool. The 13-case factuality
+  # battery does not see this (8/13 on both Q4_0 and IQ4_XS, 12 s vs 19 s per
+  # call), which is exactly why the tool battery, not the factuality one, decides
+  # this seat. A requant made from Q8_0 is where that case dies.
+  # Memory: repack + mmap doubles the resident set on ARM (llama.cpp issue
+  # #19578, still open) — the Q4_0 built here measured 8.2 GB against 7.25 GB for
+  # IQ4_XS, most of it reclaimable page cache, and with the core pair that is
+  # 9.9 GB of 11 GB: another reason not to trade robustness for speed here.
+  # KV stays cheap: 16k -> 32k costs +57 MB, because the KV is GQA and q8_0.
   # The 9-case tool battery (scripts/toolcheck.py, seed 1234, temperature 0.6,
   # budget 32): 9/9 here, 8/9 for LFM2.5-8B-A1B Q4_0, 7/9 for LFM3-1.7B, 9/9 for
   # bolt at 3x the latency. Fewer tokens of thought per call also make it faster

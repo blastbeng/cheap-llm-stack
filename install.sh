@@ -221,7 +221,8 @@ fetch() { # repo remote_file local_file
         "${HF_BASE}/${repo}/resolve/main/${remote}" -o "${out}"
 }
 
-# Four models, nothing else. The list is also the prune whitelist (--prune-models).
+# Five models plus one mmproj, nothing else. The list is also the prune whitelist
+# (--prune-models), together with SPARE_MODELS below.
 REQUIRED_MODELS=(
     "Qwen3-Embedding-0.6B-Q8_0.gguf"       # embedding-model    (mandatory, always on)
     "LFM3-1.7B-QAD-Q4_0.gguf"              # router             (fast tier: chitchat / one-liners)
@@ -237,6 +238,13 @@ QUALITY_MODELS=(
 if [ "${WITH_QUALITY}" = 1 ]; then
     REQUIRED_MODELS+=("${QUALITY_MODELS[@]}")
 fi
+
+# Kept if present, never downloaded: the documented long-context alternative
+# (README, "Re-evaluation, 28 Nov 2026"). 1.2 GiB, and --prune-models must not
+# delete the one bench file the docs tell you to reach for.
+SPARE_MODELS=(
+    "Qwen3.5-2B-Q4_0.gguf"                 # 32k turns; not wired into config.yaml
+)
 
 if [ "${SKIP_MODELS}" = 0 ]; then
     log "Downloading models into ${MODELS_DIR} (long step, resumes if interrupted)..."
@@ -277,7 +285,7 @@ if [ "${PRUNE_MODELS}" = 1 ]; then
     for f in "${MODELS_DIR}"/*.gguf; do
         [ -e "${f}" ] || continue
         keep=0
-        for want in "${REQUIRED_MODELS[@]}"; do
+        for want in "${REQUIRED_MODELS[@]}" "${SPARE_MODELS[@]}"; do
             [ "$(basename "${f}")" = "${want}" ] && keep=1
         done
         if [ "${keep}" = 0 ]; then
