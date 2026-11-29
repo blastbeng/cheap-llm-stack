@@ -13,6 +13,10 @@ Environment=ROUTER_HOST=0.0.0.0
 Environment=ROUTER_PORT=10000
 Environment=LLAMA_SWAP_HOST=127.0.0.1
 Environment=LLAMA_SWAP_PORT=10001
+# Socket timeout toward llama-swap: covers the silent gap while llama.cpp
+# prefills a long prompt (per read, not the whole stream). Aligned with the
+# clients above it: Open WebUI 3600 s total, LiteLLM cheap/* 3600 s.
+Environment=ROUTER_UPSTREAM_TIMEOUT=3600
 Environment=PYTHONUNBUFFERED=1
 # Advertised window. Must match the `reasoner` --ctx-size in config.yaml: this is
 # what /v1/models and /health report, and what agent clients budget against.

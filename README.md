@@ -825,6 +825,37 @@ So, for every model that shadows a connection id (Workspace → Models, or
 4. Leave `chat.tool_search` and `chat.context_compaction` off — both add a pass
    over the prompt, and compaction cannot fit a 6k model anyway.
 
+### The timeout ladder: 3600 s end to end
+
+A `cheap/*` turn crosses three HTTP clients, so the effective budget is the
+shortest one, not the one the user can see:
+
+| layer | knob | value |
+| --- | --- | --- |
+| Open WebUI | `AIOHTTP_CLIENT_TIMEOUT` | 3600 s **total** for the whole response |
+| LiteLLM | `cheap/*` `timeout` + `litellm_settings.request_timeout` | 3600 s |
+| llm-router | `ROUTER_UPSTREAM_TIMEOUT` (`_upstream`) | 3600 s socket timeout |
+| llama-swap | `healthCheckTimeout: 300` | model *load* only, not generation |
+
+Two properties matter. `AIOHTTP_CLIENT_TIMEOUT` is a **total across every tool
+hop** of one answer, not a per-hop limit, and Open WebUI's stream idle timeout is
+left unset (`AIOHTTP_CLIENT_STREAM_IDLE_TIMEOUT` empty = no cap between chunks).
+The router's timeout is a **socket read** timeout: it caps the silent gap while
+llama.cpp prefills, then tokens arrive far inside it.
+
+The old hardcoded `timeout=900` in the router was the first wall. At 21-35 tok/s
+a 24k-token prompt needs more than 900 s of prefill, so the router dropped the
+connection before Open WebUI (1800 s then) or LiteLLM could matter; and a
+multi-hop agentic turn at high context could exhaust Open WebUI's 1800 s total
+even when each hop was fine. Raising the ladder buys patience, not speed: the
+prefill cost on this board is unchanged, so keeping the prompt small (flat tools,
+capped tool results) is still the real lever. The router needs `systemctl restart
+llm-router` (a router-only restart does not touch a loaded model). LiteLLM reads
+its bind-mounted `config.yaml` on a container restart. Open WebUI's value is an
+environment variable, so a plain `docker compose restart` is **not** enough: it
+reuses the old container config and the change lands only on
+`docker compose up -d` (recreate).
+
 ### One surface, flat tools next to the meta-tools (`mcp-tools-lite`)
 
 The meta-tool surface is a good trade for a large model: 678 prompt tokens buy

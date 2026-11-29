@@ -84,6 +84,15 @@ UPSTREAM_PORT = int(os.environ.get("LLAMA_SWAP_PORT", "10001"))
 LISTEN_HOST = os.environ.get("ROUTER_HOST", "0.0.0.0")
 LISTEN_PORT = int(os.environ.get("ROUTER_PORT", "10000"))
 
+# Socket timeout of the proxy -> llama-swap connection, i.e. the longest silent
+# gap tolerated while a prompt is prefilled (llama.cpp sends the SSE headers and
+# then nothing until the first token). It is per read, not a total: once tokens
+# flow they arrive far inside it. It has to sit at or above the client's own
+# total (Open WebUI 3600 s, LiteLLM 3600 s), otherwise the router cuts a long
+# prefill before either layer can: at 21-35 tok/s a 24k-token prompt needs more
+# than 900 s, which was the old hardcoded value.
+UPSTREAM_TIMEOUT = float(os.environ.get("ROUTER_UPSTREAM_TIMEOUT", "3600"))
+
 # ROUTER_DEBUG_BODY=1 logs the exact JSON handed upstream. It exists for one job:
 # a tool-call case that passes straight at the MoE and fails through this proxy is
 # only explainable by what the proxy changed in the payload, and guessing that is a
@@ -1279,7 +1288,7 @@ class Handler(BaseHTTPRequestHandler):
         return self.rfile.read(length) if length else b""
 
     def _upstream(self, method: str, path: str):
-        conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=900)
+        conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=UPSTREAM_TIMEOUT)
         fwd = {"Content-Type": self.headers.get("Content-Type", "application/json")}
         for h in ("Accept", "Authorization"):
             if self.headers.get(h):
@@ -1304,6 +1313,7 @@ class Handler(BaseHTTPRequestHandler):
                     "deep_min_words": DEEP_MIN_WORDS,
                     "deep_escalate": DEEP_ESCALATE,
                     "context_length": CONTEXT_LENGTH,
+                    "upstream_timeout": UPSTREAM_TIMEOUT,
                     "prototypes_ready": PROTO.ready.is_set()}
             if not upstream_ok("/health"):
                 body["status"] = "degraded"
