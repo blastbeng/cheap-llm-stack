@@ -315,8 +315,9 @@ So **no seat moved.** A model that calls Telegram on "ciao" cannot hold the
 `assistant` route, and the fast tier is already faster per call with the same
 score. Qwen3.5-2B/Q4_0 stays on the board as the documented long-context
 alternative (`models/Qwen3.5-2B-Q4_0.gguf`, deliberately not wired into
-`config.yaml`); the 4B and 9B are kept only as re-bench material — a plain quant,
-not the `UD-*` dynamic ones, because the upcast layers cost CPU speed.
+`config.yaml`); the 4B and 9B were bench material only and are gone now (both plain
+Q4_0 — the `UD-*` dynamic variants measured slower here on 29 Nov, see below, so a
+re-bench should use the plain quant).
 
 The knobs, measured on Moon-Beam at d2048 unless said otherwise:
 
@@ -423,6 +424,102 @@ workhorse and the next MoE request pays the cold load again. So:
   `synthweb` case now turns the synthesis turn into another `web_search` at the
   default seed, reproducible, and its routing is unchanged), and a short tool
   question is still ~24 s.
+
+### Custom quants and speculative decoding, 29 Nov 2026
+
+The question this pass started from: are there formats or quants *outside* the ones
+the model repos ship that make this board faster, and does the web already know?
+Sources: the model cards on HF (including the `blobs=true` API view, which shows the
+exact file list and sizes), r/LocalLLaMA threads on 4-bit ARM inference, and the
+llama.cpp discussions that argue about the kernels. Two things came out of it — one
+that pays, one that does not — and five candidates that were downloaded and measured
+on the board before being thrown away.
+
+**Runtime repacking is the lever, and it is already on.** llama.cpp permutes Q4_0,
+Q8_0, Q1_0, IQ4_NL and the K-quants (Q2_K..Q6_K) into ARM-dotprod interleaved
+layouts at load time (`--repack`, default **on**; the discussion is llama.cpp #164).
+Measured on the MoE, same file, repack on/off: **pp512 46.3 → 23.7, tg128
+11.03 → 8.46** — +30 % decode and ~2× prefill for a load-time permutation and no
+RAM. The formats it does *not* cover are `IQ*_XS/XXS/S`, so IQ4_XS is the shipped
+tier because it scores 9/9, not because it is fast. It is deliberately not spelled
+out in `gen_args`: naming a default is how it gets turned off by accident.
+
+**Self-quantized 4-bit is faster and still loses the seat.** The upstream repo ships
+IQ4_XS, Q4_K_M, Q5_K_M and Q8_0 but neither Q4_0 nor IQ4_NL — the two formats the
+repack covers best. Both were built here from the Q8_0 with
+`llama-quantize --allow-requantize … <type> 6` (~5 min each, 4.2 GiB out) and run
+through the same harness (production KV, flash-attn, `-t 2`, core models unloaded):
+
+| requant of the same weights | size | pp512 (repack on/off) | tg128 (on/off) | `toolcheck.py` |
+| --- | --- | --- | --- | --- |
+| **IQ4_XS** (shipped) | 4.66 GiB | 31.8 / 21.2 | 7.82 / 7.27 | **9/9** |
+| Q4_0 | 4.21 GiB | **46.3** / 23.7 | **11.03** / 8.46 | 8/9 |
+| IQ4_NL | 4.24 GiB | 26.2 / — | **11.12** / — | 8/9 |
+| Q4_K_M | 4.60 GiB | 31.5 / — | 7.56 / 7.77 | — |
+| Q5_K_M | 5.46 GiB | 25.2 / — | 6.91 / 7.16 | — |
+
+40 % more decode and 45 % more prefill is a real prize, and it was not taken,
+because both requants fail **the same tool case** — `mem` ("Ricordati che il mio
+provider LLM preferito è Anthropic") never emits `save_memory`, 3/3 direct and 3/3
+through the router, while IQ4_XS emits it 3/3 in 12 s. The model answers the
+question and simply stops calling the tool. The 13-case factuality battery
+(`scripts/factcheck.py`) does *not* see it — 8/13 for both, 12 s (Q4_0) vs 19 s
+(IQ4_XS) per call — which is exactly why the tool battery decides this seat and the
+factuality one only guards against regressions. A requant made from Q8_0 is where
+that case dies: the imatrix behind the shipped file is worth more than 45 % of
+prefill. Memory agrees: repack + mmap doubles the resident set on ARM (llama.cpp
+#19578, still open) — the Q4_0 measured **8.2 GB** against **7.25 GB** for IQ4_XS,
+mostly reclaimable page cache, and with the core pair resident that is 9.9 GB of 11.
+
+**The five candidates the web proposed, measured and dropped:**
+
+| candidate | file | t2 pp512 / tg128 | verdict |
+| --- | --- | --- | --- |
+| gemma-4-E4B-it **QAT** Q4_0 | 4.80 GiB | 23.8 / 3.66 | ~2× slower than the MoE; factuality 8/13 at 94 s/call; no tool edge |
+| gemma-4-E4B-it **UD-Q2_K_XL** | 3.00 GiB | 11.9 / 1.87 | Unsloth dynamic quant: 1.8 GiB smaller than QAT and *half* the speed — on a CPU it upcasts the wrong layers |
+| gemma-4-E2B QAT + mmproj | 3.12 + 0.92 GiB | — | 2B-class vision nothing the LFM3-VL tier does not already do |
+| granite-4.0-tiny Q4_K_M / Q8_0 | 3.77 / 6.61 GiB | — | 8/9 battery at best, Q8_0 −40 % decode: no seat |
+| Nemotron-Bolt **UD-Q4_K_XL** | 4.71 GiB | 12.4 / 2.28 | 1 GiB smaller than the shipped Q4_K_M imatrix and 25 % slower — same dynamic-quant effect |
+
+External candidates were rejected on size or kernels before any download: the
+ternary/1-bit community quants (Prism `PTQ1_0`/`PQ2_0`) need the Prism fork's
+kernels and the plain-GGUF build is 7.67 GB; ISTA-DASLab's `GSQ-RCO` smallest file
+is 8.42 GB; `Inkling-2-Mini` starts at 7.76 GB; `smolmaxxing` needs a patched
+llama.cpp, which would sit outside the weekly master build and its battery gate.
+This build also refuses `MXFP4` outright (`invalid ftype 'MXFP4'`). Nothing in that
+list fits under 8 GB *and* runs on vanilla kernels.
+
+**Speculative decoding: one real gain, on the wrong model.** Google's MTP checkpoints
+(`gemma-4-E4B` + a 0.06 GiB head, `--spec-type draft-mtp`) do work here: baseline
+3.57 / 3.56 tok/s, `n=4` drafts **4.13 / 5.24** (+16 % / +47 %), `n=2` worse than
+baseline. That is the only speculative configuration measured on this board that
+beats its own baseline by a margin worth a flag — and it belongs to a model 2.3×
+slower than the incumbent, so it buys nothing. The reasoner cannot use it: the MTP
+head is released for Moon-Beam, but the target GGUF carries no MTP layers
+(`context type MTP requested but model doesn't contain MTP layers`), and an n-gram
+drafter was already rejected on 28 Nov (−11 % on prose). `dflash` behind Bolt was
+mixed and costs 0.4 GiB the quality tier does not have. MoE + batch 1 is also where
+Google's own doc says MTP gains are thinnest.
+
+**`--mlock` is a trap on this board, learned the hard way.** `-lm mlock` on the
+5.76 GiB Bolt file with the core models resident took the machine out: SSH died
+mid-banner and the board rebooted. That is not a benchmark result, it is why
+`load-mode` is `mmap+mlock` only for the two small always-resident models and plain
+`mmap` for everything ≥ 5 GiB.
+
+**Threads and context were re-checked at the same time** and did not move. Decode is
+memory-bandwidth bound and saturates at one thread per A76 (`-t 2`); `-t 8` is only
+worth it for prefill, which is why `--threads-batch 8` exists; `-t 4` is +19 %
+prefill and −15 % decode, i.e. a loss on every real turn (28 Nov table, above). The
+window stays 16384: 32k costs **+57 MB** of KV and a 16k prompt is a ~10-minute
+prefill anyway. The embedding model (`Qwen3-Embedding-0.6B`, Q8_0, 4096 ctx,
+`mmap+mlock`) was left exactly as it was: it is always resident, 0.64 GiB, and it is
+not where the time goes.
+
+Net: **no seat moved on 29 Nov.** The shipped files are the same five as before and
+the two weeks of downloads are deleted (`install.sh --prune-models` has the same
+list); what the pass added is the reason the default quant is the one that scores
+9/9 rather than the one that benches highest.
 
 ## Measured settings
 
@@ -576,8 +673,9 @@ check — `tools` wins before the model is picked.
 The tool payload is passed through verbatim (`tools`, `tool_choice`,
 `parallel_tool_calls`), no system prompt is injected (it would shift the cached
 prefix), the answer ceiling is raised to at least 800 tokens so a client's
-`max_tokens: 200` cannot truncate the call instead of the prose, and **temperature
-is raised to 0.6** (see below). The thinking budget is **96** when the model has
+`max_tokens: 200` cannot truncate the call instead of the prose, **temperature is
+raised to 0.6** on the turn that emits a call and **capped at 0.2** on the turn that
+writes the answer from the result (see below). The thinking budget is **96** when the model has
 to *emit* a call and **256** when the last message is a tool result and it has to
 *write the answer* (`ROUTER_BUDGET_TOOLS_SYNTH`); the end-of-turn markers are
 appended to `stop` so the GGUF's literal `</|end_of_sentence|>` cannot leak into
@@ -604,6 +702,49 @@ its value. `ROUTER_TOOLS_MIN_TEMPERATURE=0` disables it, which is also what make
 "5/7 direct, 7/7 through the router" a reproducible A/B:
 `scripts/toolcheck.py --only tg,none --url http://127.0.0.1:10001 --model reasoner`
 bypasses the router, and therefore the floor, on purpose.
+
+#### The answer turn: cold, and with a note
+
+The floor above is for the turn that has to *emit* a call. The turn that has to
+*write* the answer out of a tool result is the opposite job — fidelity, not
+exploration — and two levers change it. Both live in `apply_route_knobs`, both are
+opt-out, and both were measured because the incumbent invented facts that were
+sitting contradicted in the same conversation ("Gerry Scotti nacque il 14 gennaio
+1961", "Partito Democratico della Sinistra", "nel 1991 la conduceva Corrado
+Guzzanti", against a snippet that said 7 agosto 1956 / PSI di Craxi / Mike
+Bongiorno):
+
+* **a grounding note** — one extra `role: "user"` message, the same mechanism the
+  loop guard already uses, so the cached prefix survives: *"i risultati dei tool
+  sono già in questa conversazione: rispondi ora con quelli, senza chiamare altri
+  tool … se un dettaglio manca, dillo"*. `ROUTER_TOOLS_GROUNDING=0` turns it off
+  (or the text is replaced with `ROUTER_TOOLS_GROUNDING_NOTE`).
+* **a temperature ceiling of 0.2** on that turn instead of the 0.6 floor — 0.6 on
+  this turn is what sends the model back to the tool. `ROUTER_TOOLS_ANSWER_TEMPERATURE=0`
+  disables the ceiling.
+
+Measured with `scripts/factcheck.py` on its four grounded items, through the
+router, seeds 1234 and 7:
+
+| note | answers produced | score | per call |
+| --- | --- | --- | --- |
+| off | **1 of 4** — the other three turned into another `web_search` | 1/4 · 1/4 | 10 s · 14 s |
+| on | 4 of 4 | **3/4 · 3/4** | 73 s · 49 s |
+
+The "off" runs look four times faster and are useless: the model never answers. In
+the A/B above the failure that survives the note is `gap` — it reports the two facts
+the payload contains and does not say that the courier is missing from it.
+
+The whole 13-case battery through the router on 29 Nov (production path, `model:
+auto`, seed 1234): **11/13, 41 s per call**, and `toolcheck.py` still **9/9**. The
+two failures are `gs-memory` — the memory-only case, where there is no tool result
+to ground on and the fix therefore does not apply; it is the case that started this,
+and it is what the quality tier is for — and `know-num`, where a 4-digit number gets
+rounded. The price of the fix is on the clock: the grounded items now take 32-124 s
+each, because they write an answer instead of starting a second search.
+`scripts/factcheck.py` (13 cases, memory and grounded, `--json` to save answers,
+`--rescore` to re-apply the gold rules to a saved run so a matcher fix does not cost
+a board run) is what guards the rest.
 
 ### Routing guards
 
@@ -1058,6 +1199,7 @@ sudo ./scripts/tune.sh --apply    # swappiness, noatime, governor, zram checks
 ./healthcheck.sh                  # quick liveness of both tiers
 ./healthcheck.sh --tools          # + the 9-case tool-calling battery
 ./scripts/toolcheck.py            # tool calling on its own (--quick, --stream, --model)
+./scripts/factcheck.py            # 13-case factuality battery (memory + grounded, --json, --rescore)
 ./benchmark.sh --all              # pp/tg per model, embedding latency
 sudo ./update-llama.cpp.sh        # rebuild llama.cpp at the tip of master (the timer runs it weekly)
 sudo LLAMA_CPP_SOURCE=release ./update-llama.cpp.sh   # newest release tag instead
@@ -1135,10 +1277,11 @@ not the cause (look at the model files, the config, or the router).
 ```
 /opt/cheap-llm-stack
 ├── bin/            llama-server, llama-bench, llama-swap
-├── models/         GGUF weights and the mmproj projector (4 models, nothing else)
+├── models/         GGUF weights + one mmproj: 5 configured models, 14 GB, nothing else
+│                   (the Qwen3.5-2B long-context spare is the only bench file kept)
 ├── llama.cpp/      pinned source tree used for the build
 ├── router/         llm_router.py   (the orchestrator)
-├── scripts/        tune.sh, toolcheck.py
+├── scripts/        tune.sh, toolcheck.py, factcheck.py
 ├── config.yaml     llama-swap config
 └── systemd units   installed to /etc/systemd/system
 ```
