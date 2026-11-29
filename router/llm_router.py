@@ -154,6 +154,26 @@ TOOL_RESULT_MAX_CHARS = int(os.environ.get("ROUTER_TOOL_RESULT_MAX_CHARS", "1500
 # Below this the MoE answers a tool request in prose instead of emitting the call.
 # Measured, see apply_route_knobs. 0 disables the floor.
 TOOLS_MIN_TEMPERATURE = float(os.environ.get("ROUTER_TOOLS_MIN_TEMPERATURE", "0.6"))
+# The synthesis turn — the one that has to write the answer from a tool result — is a
+# fidelity job, not a sampling job. Measured with scripts/factcheck.py, 28 Nov 2026, on
+# replayed web_search turns: the incumbent MoE answered from its own memory three times
+# in a row ("Gerry Scotti nacque il 14 gennaio 1961", "Partito Democratico della
+# Sinistra", "nel 1991 la conduceva Corrado Guzzanti") while the snippet in the same
+# turn said 7 agosto 1956 / PSI di Craxi / Mike Bongiorno. Two cheap levers, both here:
+#   * append one instruction to answer only from the results and to say what is missing
+#     (TOOLS_GROUNDING_NOTE) — same mechanism as the loop guard, cached prefix intact;
+#   * do not raise the temperature to 0.6 on this turn; cap it at 0.2 instead
+#     (TOOLS_ANSWER_TEMPERATURE, 0 disables the cap).
+# ROUTER_TOOLS_GROUNDING=0 turns the note off, for an A/B or for a client that brings
+# its own grounding policy.
+TOOLS_GROUNDING = os.environ.get("ROUTER_TOOLS_GROUNDING", "1") == "1"
+TOOLS_GROUNDING_NOTE = os.environ.get(
+    "ROUTER_TOOLS_GROUNDING_NOTE",
+    "[router] I risultati dei tool sono già in questa conversazione: rispondi ora con "
+    "quelli, senza chiamare altri tool. Puoi combinare, confrontare e calcolare i dati "
+    "che ci sono; non aggiungere invece fatti che nei risultati non compaiono — se un "
+    "dettaglio manca, dillo.")
+TOOLS_ANSWER_TEMPERATURE = float(os.environ.get("ROUTER_TOOLS_ANSWER_TEMPERATURE", "0.2"))
 # Loop guard. An 8B model on a slow host can keep asking for "one more page":
 # measured on Open WebUI chat 1f7d4872 (web_search -> web_url_read EN -> IT,
 # 55 s per turn) it never stopped because every result was page chrome, and the
@@ -992,7 +1012,8 @@ def apply_route_knobs(body: dict, route: str) -> dict:
                 body["tool_choice"] = "auto"
             guarded = True
             log("loop guard: %d tool results already, answering with the schemas kept" % used)
-    if route == "tools" and (guarded or awaiting_tool_answer(msgs)):
+    synth = route == "tools" and (guarded or awaiting_tool_answer(msgs))
+    if synth:
         # Budget is only injected when the client has not chosen one, same rule as
         # every other route.
         if "reasoning_budget_tokens" not in body and "thinking_budget_tokens" not in body:
@@ -1001,6 +1022,17 @@ def apply_route_knobs(body: dict, route: str) -> dict:
         budget = ROUTE_BUDGET.get(route)
         if budget is not None:
             body["reasoning_budget_tokens"] = budget
+    if synth and TOOLS_GROUNDING and not guarded:
+        # Measured with scripts/factcheck.py on 28 Nov (replayed web_search turns): the
+        # incumbent MoE called the tool AGAIN in 3 of 7 grounded items instead of
+        # answering from the result it already had, and when it did answer it overrode
+        # the result with its memory ("nel 1991 conduceva La ruota della fortuna",
+        # contradicted by the snippet in the same turn). One appended user message —
+        # the mechanism the loop guard already uses, so the cached prefix survives —
+        # is the cheapest lever that does not cost a bigger model.
+        if not (msgs and str(msgs[-1].get("content", "")).strip() == TOOLS_GROUNDING_NOTE):
+            body["messages"] = list(msgs) + [{"role": "user", "content": TOOLS_GROUNDING_NOTE}]
+            log("grounding note appended on the synthesis turn")
     if route == "tools" or (route == "deep" and body.get("tools")):
         # A cold sampler (0.2, the usual client default) collapses this model onto the
         # prose continuation instead of the tool-call branch: measured on the 7-case
@@ -1008,8 +1040,19 @@ def apply_route_knobs(body: dict, route: str) -> dict:
         # 32/64/96/192, while 0.6 scored 7/7 at budget 32 — the Telegram case emitted
         # no call at all and the joke case called web_search. So raise, never lower:
         # a client that asks for 0.8 or 1.0 keeps it.
+        #
+        # The synthesis turn is the opposite job. There the call is already made and
+        # what is being graded is fidelity to the evidence, and 0.6 is exactly what
+        # makes a small model drift off the snippet (scripts/factcheck.py, 28 Nov:
+        # the same items at 0.2 vs 0.6). So the floor stays on the CALL turn only, and
+        # the answer turn gets a ceiling instead — 0 disables it.
         temp = body.get("temperature")
-        if isinstance(temp, (int, float)) and temp < TOOLS_MIN_TEMPERATURE:
+        if synth and TOOLS_ANSWER_TEMPERATURE > 0:
+            if isinstance(temp, (int, float)) and temp > TOOLS_ANSWER_TEMPERATURE:
+                body["temperature"] = TOOLS_ANSWER_TEMPERATURE
+                log("lowered temperature %.2f -> %.2f on the answer turn"
+                    % (float(temp), TOOLS_ANSWER_TEMPERATURE))
+        elif isinstance(temp, (int, float)) and temp < TOOLS_MIN_TEMPERATURE:
             body["temperature"] = TOOLS_MIN_TEMPERATURE
             log("raised temperature %.2f -> %.2f on a tool turn"
                 % (float(temp), TOOLS_MIN_TEMPERATURE))
