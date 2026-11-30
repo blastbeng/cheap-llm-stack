@@ -61,6 +61,29 @@ Environment=ROUTER_META_ARGS_MODEL=rag
 # when the arguments fit a real schema, dropped otherwise; a `Tool X not found`
 # reply is removed from the history instead of being summarised.
 Environment=ROUTER_CALL_GUARD=1
+# Deterministic agent plans (30 Nov 2026): a shopping/research instruction and a
+# "send me a picture of X" request are driven by the router, not by the 1.2B.
+# The plan derives queries and constraints from the prompt, emits the tool calls
+# itself (one batch per turn: Open WebUI runs them all before the next hop),
+# extracts price/depth/class with a regex, and composes the answer. Measured on
+# the dryers automation: today it is one search_and_read and a copied example
+# line; with the plan it is 5 hops / 8 calls and three verified products.
+# 0 disables: the old one-hop path stays as the fallback.
+Environment=ROUTER_AGENT=1
+Environment=ROUTER_RESEARCH_MAX_HOPS=14
+Environment=ROUTER_RESEARCH_MAX_READS=9
+# Amazon's readable text is only menus (measured: 5953 chars, no price), so the
+# browser is the only way to read a page there. Six navigations per run: each is
+# ~10-18 s on this board, and every product costs two (navigate + evaluate).
+Environment=ROUTER_RESEARCH_BROWSER_PAGES=6
+# A read shorter than this is a bot wall, not a spec sheet (measured: ePrice and
+# Trovaprezzi answer 72 chars with a 403). It is remembered as "tried" and left
+# to the browser instead of being retried.
+Environment=ROUTER_RESEARCH_PAGE_MIN=80
+# Tool results are cut at 1500 chars for a single fact, but a product page keeps
+# the spec table past that point. An agent plan raises the cap (it extracts
+# fields, it never dumps the page into a prompt).
+Environment=ROUTER_RESEARCH_RESULT_CHARS=9000
 ExecStart=/usr/bin/python3 /opt/cheap-llm-stack/router/llm_router.py
 Restart=always
 RestartSec=3

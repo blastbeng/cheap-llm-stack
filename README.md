@@ -80,19 +80,53 @@ model is not asked to remember facts; it is asked to read the evidence in front 
 
 ## Request pipeline
 
-1. **Hygiene** — tool results are capped (`ROUTER_TOOL_RESULT_MAX_CHARS`), truncated
+1. **Hygiene** — tool results are capped (`ROUTER_TOOL_RESULT_MAX_CHARS`, raised to
+   `ROUTER_RESEARCH_RESULT_CHARS` while an agent plan is active), truncated
    tool-call JSON in the history is closed, text-emitted calls are repaired.
-2. **Intent** — deterministic rules first (tools present, image, translation, extract,
-   code, chit-chat), then embedding similarity against route prototypes. No model call.
-3. **Tool surface** — if the request carries tools, the router keeps the
+2. **Agent plans** — before any model runs, a deterministic plan recognises two
+   shapes the small models cannot drive:
+   * **research** — a shopping/comparison instruction (*"find the best compact
+     tumble dryers, class A-C, max 55 cm, send them to Telegram"*). The plan is a
+     function of the prompt: category, numeric constraints, shops, brands, how many
+     results. It emits **one batch of tool calls per turn** (Open WebUI executes
+     every call before asking again), reads the pages, extracts price / depth /
+     capacity / energy class with a regex (schema.org JSON-LD when a page exposes
+     it), filters the candidates against the constraints, and then **composes the
+     answer itself** — one line per product, the real URL, the real price — and
+     sends it with `send_message` when the instruction asks for Telegram.
+     Nothing is invented: a page without a readable price or depth is reported as
+     incomplete, never completed. Measured with fixtures: 4–8 hops and 7–17 calls,
+     the oversized model excluded, the Telegram message sent. Measured live on
+     30 Nov 2026: the plan drives the loop and reads real pages (Unieuro specs in
+     mm, Euronics, Amazon through Chromium), but the search backend was serving
+     off-domain results for every query (DuckDuckGo a bot challenge, Bing a shell,
+     the keyless SearXNG engines MDN/Notepad++ pages), so the honest answer that
+     day was *"the search engine returned no shop pages"*. The loop is right; the
+     index it depends on is outside this repository.
+   * **image** — *"send me a picture of X"*: one shell hop fetches a free image
+     (Wikipedia then Wikimedia Commons) into `/tmp/llm-img-*.jpg`, the next hop
+     sends it with `send_photo` through `run_tool`, the answer confirms it.
+   The browser is used only where the readable text is worthless (Amazon: 5 953
+   chars of menus, no price — measured), at most
+   `ROUTER_RESEARCH_BROWSER_PAGES` pages per run.
+3. **Intent** — deterministic rules first, then embedding similarity against route
+   prototypes. No model call. A schema in the request **does not** mean this turn
+   needs a tool: Open WebUI attaches its MCP surface to every message, and before
+   this rule the 1.2 B answered *"cosa sai fare?"* with a `web_search` for "things
+   to do at home". Meta questions get a capability answer built from the tools
+   actually connected; chit-chat, explanations and rewriting go to a text route
+   with the schemas removed; Open WebUI's background jobs (`### Task:` + chat
+   transcript: titles, tags, follow-ups) are forwarded untouched, with thinking
+   off, and are never refused.
+4. **Tool surface** — if the turn really is a tool turn, the router keeps the
    most relevant `ROUTER_TOOLS_MAX` schemas plus any tool already used in the loop.
    31 MCP schemas are 7 640 prompt tokens on this board; dynamic retrieval is reported
    to improve call accuracy by 23–104 % (arXiv 2512.17052).
-4. **Tool forcing** — for intents with exactly one right tool (weather, memory save,
+5. **Tool forcing** — for intents with exactly one right tool (weather, memory save,
    vector search, web search, read URL) the policy layer picks the tool, exposes it
    first with one neighbour, and calls at temperature 0. Measured on the 9-case
    battery: the 1.2 B model alone scored 6/9; with forcing it is 9/9.
-5. **MCP meta-tools** — a client can expose ten flat tools plus `find_tool`/
+6. **MCP meta-tools** — a client can expose ten flat tools plus `find_tool`/
    `run_tool` over a catalogue of 116. The 1.2 B cannot drive that indirection
    (measured 0/3 on each hop: it answers in prose with `tool_choice` forced), so the
    router drives it: it derives the capability from the question, **emits the
@@ -101,32 +135,58 @@ model is not asked to remember facts; it is asked to read the evidence in front 
    `run_tool` call itself**. The tool runs on the MCP server the client owns — math is
    computed by SymPy there, never in this stack. `scripts/mcpcheck.py` is the client
    that proves the loop end to end.
-6. **Call guard** — every tool call the model emits is checked against the schemas
-   the client actually sent. A plausible invention (`research`, `calculator`,
-   `telegram`) is remapped when its arguments fit the real tool; an unfixable name is
-   dropped and the turn is re-issued with the forced schema. A `Tool "X" not found`
-   reply is removed from the history instead of being summarised. Measured cause: a
-   scheduled Open WebUI run asked for `research`, got "tool not found", and the
-   synthesis wrote a manual guide — no search, no Telegram message.
-7. **Evidence ledger** — every `role: tool` message becomes numbered `[S1]…[Sn]` lines
+7. **Call guard and file contract** — every tool call the model emits is checked
+   against the schemas the client actually sent. A plausible invention (`research`,
+   `calculator`, `telegram`) is remapped when its arguments fit the real tool; an
+   unfixable name is dropped and the turn is re-issued with the forced schema. A
+   `Tool "X" not found` reply is removed from the history instead of being
+   summarised. Every path argument then goes through `router/files.py` (next
+   section), and a file produced by one tool but invisible to the others is copied
+   into `/tmp/llm-*` by a call emitted **before** the tool that needs it.
+8. **Evidence ledger** — every `role: tool` message becomes numbered `[S1]…[Sn]` lines
    (URLs kept for the verifier, hidden from the model: it copied the footer into
    answers). The synthesis turn is rebuilt as *context + question* — the shape a RAG
    model was trained on — instead of forwarding the raw tool JSON.
-8. **Synthesis** — `rag` with thinking disabled, temperature 0.2, min 400 tokens,
+9. **Synthesis** — `rag` with thinking disabled, temperature 0.2, min 400 tokens,
    one citation per factual sentence. When the ledger holds a `calculation result`
    line, the prompt says that line *is* the requested quantity.
-9. **Verification** — `router/grounding.py` splits the answer into claims and checks
+10. **Verification** — `router/grounding.py` splits the answer into claims and checks
    each one against the ledger: embedding similarity to its best evidence sentence
    (or to the whole ledger), every number present, most proper nouns present, and —
    on role claims (*"X è il corriere"*) — the role **and** the value in the same
    evidence line. A relation error alone triggers the rewrite; two or more failures
-   leave an explicit *"⚠️ Verifica automatica"* caveat and `X-Verify: caveat`.
-10. **Refusal** — a question about a named entity, with no tool surface and no
-   evidence, is answered by a **deterministic refusal in 0 ms** rather than by a
-   model's memory (measured: the models invent, even with a prompt instruction). A
-   role the question asks for and no evidence states gets one deterministic closing
-   line (*"Nei risultati non è indicato: corriere."*) — the verifier just proved the
+   leave an explicit *"⚠️ Verifica automatica"* caveat and `X-Verify: caveat`. An
+   answer with claims and no `[S#]` gets a deterministic source footer instead of a
+   second 100-second regeneration (measured: a grounded 6/6 answer shipped with zero
+   citations).
+11. **Refusal** — a **factual** question about a named entity, with no tool surface
+   and no evidence, is answered by a **deterministic refusal in 0 ms** rather than by
+   a model's memory. The gate is narrow on purpose: an action (*"send me…"*), a
+   meta question, a translation and a background task are never refused. A role the
+   question asks for and no evidence states gets one deterministic closing line
+   (*"Nei risultati non è indicato: corriere."*) — the verifier just proved the
    absence, so nothing is invented.
+
+### Shared files
+
+Clients and MCP servers run in different containers. Only three host trees are
+bind-mounted at the same path everywhere: **`/tmp`** (rw for open-terminal,
+playwright, chrome-devtools, telegram-notify, local-image-reader and Open WebUI),
+**`/opt/projects`** and **`/opt/docker/compose`**. Everything else is a name that
+exists in one container only.
+
+`router/files.py` makes the difference invisible:
+
+| written by the client | the path every MCP server can open |
+|---|---|
+| `/app/backend/data/uploads/<id>_<name>` | `/tmp/openwebui-uploads/<id>_<name>` |
+| `/app/backend/data/<x>` | `/opt/docker/compose/openwebui/data/<x>` |
+| `../../tmp/page-….yml#L1` (playwright artifact) | `/tmp/page-….yml` |
+| anything else private (`/home/user/…`) | `/tmp/llm-<hash>-<name>` (one `cp` first) |
+
+Measured: `read_image` on the Open WebUI container path answers
+`Error: File not found`; the same bytes under `/tmp/openwebui-uploads/` are read
+correctly. `scripts/filecheck.py` is the battery.
 
 Response headers: `X-Route`, `X-Route-Model`, `X-Route-By`, `X-Route-Ms`,
 `X-Route-Budget`, `X-Verify`, `X-Verify-Ratio`, `X-Verify-Claims`.
@@ -198,6 +258,11 @@ Everything is an environment variable on `llm-router.service` (defaults in
 | `ROUTER_METATOOLS` | `1` | drive `find_tool`/`run_tool` from the router |
 | `ROUTER_META_ARGS_MODEL` | `rag` | model that compiles the tool arguments |
 | `ROUTER_CALL_GUARD` | `1` | validate/remap/drop names the client cannot execute |
+| `ROUTER_AGENT` | `1` | deterministic research/image plans (router emits the calls) |
+| `ROUTER_RESEARCH_MAX_HOPS` | `14` | tool batches before the plan answers |
+| `ROUTER_RESEARCH_MAX_READS` | `9` | pages read per research run |
+| `ROUTER_RESEARCH_BROWSER_PAGES` | `6` | navigations through Chromium (JS shops) |
+| `ROUTER_RESEARCH_RESULT_CHARS` | `9000` | tool-result cap while a plan is active |
 | `ROUTER_SYNTH_AFTER` | `2` | tool results before the turn becomes synthesis |
 | `ROUTER_SYNTH_TEMPERATURE` | `0.2` | synthesis sampling |
 | `ROUTER_TOOL_RESULT_MAX_CHARS` | `1500` | cap per tool result |
@@ -220,6 +285,8 @@ Board: Orange Pi Zero 3W, kernel 6.18, llama.cpp 1.1.0 (`-fa on`, KV `q8_0`,
 | MCP end to end, 4-case battery | `tools`→`synth` | **4/4** (`find_tool`→`run_tool`→answer, incl. 128×2 via SymPy) | 25–60 s/case |
 | grounded answers, 7-case battery | `synth` | **6/7** | 9–85 s/call |
 | named entity, no tools | `assistant` | deterministic refusal | **0 ms** |
+| capability question | `assistant` | answer built from the connected surface | **0 ms** |
+| research plan, fixtures | `agent` | 4–8 hops, constraints respected, Telegram sent | instant (no model) |
 | general question | `assistant` | correct, cited-less | 4–10 s |
 | image + OCR | `vision` | on demand | seconds after load |
 | resident set | — | **3.8 GB** + 1.25 GB when vision is loaded | — |
@@ -245,6 +312,8 @@ scripts/factcheck.py                     # memory + grounded
 scripts/factcheck.py --condition grounded
 scripts/factcheck.py --only gap,multihop
 scripts/mcpcheck.py --token "$MCP_GATEWAY_AUTH_TOKEN"   # the whole MCP loop
+scripts/researchcheck.py --url http://127.0.0.1:10999   # agent plans (no model needed)
+scripts/filecheck.py                                    # shared-filesystem contract
 benchmark.sh --all
 ```
 
@@ -254,7 +323,11 @@ arguments and the negative case; `mcpcheck.py` is a real MCP client — it lists
 tools from the proxy, executes every call the router returns (`find_tool`,
 `run_tool`, `web_search`) and feeds the results back, so it grades the loop that a
 single-turn battery cannot (capability discovery, argument compilation, the final
-answer).
+answer). `researchcheck.py` drives the real router while *it* executes the tool
+calls from fixtures: the research loop, the image chain, the capability answer,
+the background-task passthrough and the refusal gate are all graded offline, with
+no internet and no llama.cpp. `filecheck.py` pins the path mapping and the
+staging rule.
 
 ---
 
@@ -289,6 +362,24 @@ answer).
 - **No vLLM/SGLang.** They need AVX/GPU; llama.cpp is the right runtime here.
 - **Closed-book facts are refused on purpose.** If the client sends no tools and asks
   about a named entity, the answer is "I cannot verify this" — by design.
+- **Research is deterministic, not open-ended.** The agent plan understands a
+  shopping/comparison instruction (a product category, numeric constraints, shops,
+  brands, "top N"), and it can only report the fields it could extract: price,
+  depth, capacity, energy class, brand. It cannot judge build quality, read a
+  review's argument or compare five sources on an abstract topic — for that, the
+  request stays on the one-hop path and the answer says less.
+- **A verified price needs a page that states one.** Measured on the shops this
+  plan reads: Unieuro publishes the full spec table (depth in millimetres) but
+  renders the price with JavaScript; ePrice is behind Akamai (403 for both the
+  reader and Chromium); Amazon opens in Chromium but its `innerText` mixes
+  carousels, instalments and other products, so its price is not used. The plan
+  therefore reports specs without a price as *incomplete*, quotes a price from a
+  shop's own search snippet only for a product URL and marks it `(*)`, and never
+  falls back to "the first euro amount on the page" (measured: it was an
+  accessory's price).
+- **The browser fallback is slow.** A Chromium navigation is ~18 s on this board, so
+  the two pages per run are a real cost. Without them an Amazon price is simply
+  unavailable: `web_url_read` returns 5 953 characters of menus and no price.
 - **microSD.** Cold loads and swap are slow; a USB SSD is the single best hardware
   upgrade for this board.
 
@@ -301,10 +392,16 @@ config.yaml               llama-swap: macros, groups, model commands, aliases
 router/llm_router.py      the orchestrator (stdlib only)
 router/grounding.py       evidence ledger, claim verification, tool selection
 router/metatools.py       find_tool -> run_tool driven by the router, not the model
+router/policy.py          intent policy: task prompts, capability, tool need, refusal
+router/research.py        deterministic research/image plans (plan -> calls -> report)
+router/extract.py         price / depth / class extraction, product records
+router/files.py           shared-filesystem contract (client path -> /tmp, staging)
 systemd/                  llama-swap, llm-router, update timer
 scripts/toolcheck.py      9-case tool-calling battery
 scripts/factcheck.py      memory + grounded factuality battery
 scripts/mcpcheck.py       end-to-end MCP client battery (finds + runs real tools)
+scripts/researchcheck.py  agent-plan battery (research loop, image chain, policy)
+scripts/filecheck.py      shared-filesystem contract battery
 scripts/bench_models.py   per-model throughput probe
 install.sh                install, build, download, tune, prune
 update-llama.cpp.sh       weekly rebuild + gate

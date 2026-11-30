@@ -32,6 +32,8 @@ from __future__ import annotations
 import json
 import re
 
+import files
+
 # ---------------------------------------------------------------- capabilities
 # (pattern, probe suffixes, find_tool query)
 #
@@ -274,8 +276,10 @@ def arguments_prompt(matched: list[dict], question: str, limit: int = 2,
                         "; ".join(params) or "none",
                         ("\n  required: " + ", ".join(required)) if required else ""))
     context = ("\n\nContext:\n%s" % evidence.strip()[:2400]) if evidence.strip() else ""
+    # The path contract travels with the compiler prompt: a tool that opens a
+    # file must receive the path every container can see.
     return [
-        {"role": "system", "content": ARGS_SYSTEM},
+        {"role": "system", "content": ARGS_SYSTEM + "\n\n" + files.blurb()},
         {"role": "user", "content": "Available tools:\n%s%s\n\nQuestion:\n%s\n\n"
                                     "Reply with the JSON only."
          % ("\n".join(lines), context, question)},

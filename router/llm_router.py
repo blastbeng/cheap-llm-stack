@@ -77,8 +77,11 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import files as FILES
 import grounding as G
 import metatools as MT
+import policy as POLICY
+import research as RESEARCH
 
 UPSTREAM_HOST = os.environ.get("LLAMA_SWAP_HOST", "127.0.0.1")
 UPSTREAM_PORT = int(os.environ.get("LLAMA_SWAP_PORT", "10001"))
@@ -281,6 +284,17 @@ META_ARGS_TOKENS = int(os.environ.get("ROUTER_META_ARGS_TOKENS", "200"))
 # the arguments fit, and dropped otherwise (a client answers "Tool X not found"
 # and the whole turn dies). 0 disables.
 CALL_GUARD = os.environ.get("ROUTER_CALL_GUARD", "1") == "1"
+# Deterministic agent plans (research on shops, "send me a picture of X"): the
+# router emits the tool calls itself, because a 1.2B answers a deep instruction
+# with one search and then the synthesis invents the rest. Measured on the
+# dryers automation: one `search_and_read`, a 403 comparator, and a final answer
+# copied from the example line of the prompt. 0 disables.
+AGENT = os.environ.get("ROUTER_AGENT", "1") == "1"
+# Tool results are cut before they reach the ledger. A single fact fits in 1500
+# chars; a product page whose price and depth sit in a spec table does not, so
+# an agent plan raises the cap (the plan reads fields, it never dumps the page
+# into a prompt).
+RESEARCH_RESULT_CHARS = int(os.environ.get("ROUTER_RESEARCH_RESULT_CHARS", "9000"))
 
 DEFAULT_ROUTE = "assistant"
 
@@ -1268,6 +1282,15 @@ def coerce_calls(message: dict, schemas: dict, forced: str | None) -> int:
             log("remapped tool call %r -> %r" % (name, target))
             fn["name"] = target
             changed += 1
+        # A client path (`/app/backend/data/uploads/...`) exists only inside the
+        # client container: rewrite it to the shared tree the MCP children
+        # mount, or `read_image` answers "File not found" (measured).
+        mapped = FILES.rewrite_args(str(target or name), clean)
+        if mapped != clean:
+            log("rewrote file path(s) in %s: %s" % (target or name,
+                  json.dumps(mapped, ensure_ascii=False)[:200]))
+            clean = mapped
+            changed += 1
         if clean != args:
             fn["arguments"] = json.dumps(clean, ensure_ascii=False)
             changed += 1
@@ -1525,6 +1548,16 @@ def decide(body: dict, headers, client_ip: str) -> tuple[str, str]:
     # just a remembered route; if a second tier returns, a switch would cost
     # ~100 s of reload plus the prompt cache, and a follow-up ("ok, e il caso
     # n=3?") is the same job as the turn before it.
+    ask = last_user_text(msgs)
+
+    # Open WebUI's background jobs (title, tags, follow-ups) are not a
+    # conversation: they are a `### Task:` block over a transcript. The router
+    # used to answer them with its anti-hallucination refusal (measured: HTTP
+    # 200 + X-Verify: refused on a title request), which broke titles and burned
+    # a turn. Let them through untouched.
+    if POLICY.is_task_prompt(ask):
+        return "assistant", "task"
+
     sticky = sticky_get(key)
     if sticky == "deep" and DEEP_ENABLED:
         return "deep", "sticky-deep"
@@ -1553,6 +1586,20 @@ def decide(body: dict, headers, client_ip: str) -> tuple[str, str]:
         #     weather question with `telegram_send_message` when both were visible.
         if awaiting_tool_answer(msgs) or (SYNTH_AFTER and tool_result_count(msgs) >= SYNTH_AFTER):
             return "synth", "tool-result"
+        # The client stopped offering schemas but the conversation used tools:
+        # nothing can be called any more, so answer with what is already known.
+        if not has_tools(body):
+            return "assistant", "no-tools-offered"
+        # Intent first, surface second. A schema in the request does not mean
+        # this turn needs a tool: Open WebUI attaches its MCP surface to every
+        # message, and the 1.2B asked "cosa sai fare?" answered with a web
+        # search for "things to do at home". Meta questions, chit-chat, task
+        # prompts and pure rewriting go to a text route with the schemas gone
+        # (the caller pops them, see Handler.do_POST).
+        if not POLICY.needs_tools(ask, msgs, body):
+            route, reason = _decide_cold(msgs, text, body)
+            sticky_put(key, route)
+            return route, reason
         # The deep gate is judged on the last user turn, not on the concatenation:
         # Open WebUI sends a long system prompt with the tool surface on every turn,
         # so `text` is always over any length threshold and always mentions HTTP,
@@ -1767,9 +1814,15 @@ class Handler(BaseHTTPRequestHandler):
                             if isinstance(c, dict) and \
                                     ((c.get("function") or {}).get("name") == find_name):
                                 meta_ids.add(str(c.get("id")))
-            cut = cap_tool_results(body.get("messages") or [], keep_ids=meta_ids)
+            # An agent plan reads structured fields out of a product page, so it
+            # needs the spec table that a 1500-char cut removes. Nothing here is
+            # forwarded to a model: the plan extracts, then formats.
+            agent_plan = RESEARCH.plan_for(body.get("messages") or []) if AGENT else None
+            limit = RESEARCH_RESULT_CHARS if agent_plan else TOOL_RESULT_MAX_CHARS
+            cut = cap_tool_results(body.get("messages") or [], limit=limit,
+                                   keep_ids=meta_ids)
             if cut:
-                log("capped %d tool result(s) at %d chars" % (cut, TOOL_RESULT_MAX_CHARS))
+                log("capped %d tool result(s) at %d chars" % (cut, limit))
             fixed = sanitize_tool_calls(body.get("messages") or [])
             if fixed:
                 log("sanitized %d tool call argument(s) in the history" % fixed)
@@ -1817,7 +1870,23 @@ class Handler(BaseHTTPRequestHandler):
             msgs = body.get("messages") or []
             question = last_user_text(msgs)
             client_stream = bool(body.get("stream"))
+            client_tools = list(body.get("tools") or [])
             forced_name = None
+            # Agent plans run before any model: research over shops ("find the
+            # best compact dryers at a price, today") and image requests ("send
+            # me a picture of X"). The plan emits the calls, extracts the fields
+            # and composes the answer, so the 1.2B is not asked to plan and the
+            # 1.7B is not asked to invent a price.
+            if agent_plan is not None:
+                step = RESEARCH.state(msgs, body.get("tools") or [], agent_plan)
+                if step and step.get("action") == "calls":
+                    return self._emit_tool_calls("agent", "%s-%s" % (
+                        agent_plan.mode, step.get("why") or "step"),
+                        step["calls"], client_stream, t0, client_tools)
+                if step and step.get("action") == "final":
+                    return self._emit_text("agent", "%s-%s" % (
+                        agent_plan.mode, step.get("why") or "final"),
+                        step.get("text") or "", client_stream, t0)
             # MCP meta-tools: when the capability the question needs is not in the
             # client's flat surface but find_tool/run_tool are, the router drives
             # the two hops itself. The tool model cannot (0/3 on both), the RAG
@@ -1831,14 +1900,14 @@ class Handler(BaseHTTPRequestHandler):
                 if meta and meta["action"] == "discover":
                     return self._emit_tool_call("tools", "mcp-discover", meta["find"],
                                                 {"query": meta["query"]},
-                                                client_stream, t0)
+                                                client_stream, t0, client_tools)
                 if meta and meta["action"] == "invoke":
                     found = self._meta_arguments(meta, question)
                     if found:
                         name, args = found
                         return self._emit_tool_call("tools", "mcp-invoke", meta["run"],
                                                     {"name": name, "arguments": args},
-                                                    client_stream, t0)
+                                                    client_stream, t0, client_tools)
                     log("meta: nessun argomento valido per %s, sintesi senza tool"
                         % ", ".join(i.get("name") or "?" for i in meta["matched"][:2]))
             route, why = decide(body, self.headers, self.address_string())
@@ -1847,15 +1916,37 @@ class Handler(BaseHTTPRequestHandler):
             # The synthesis turn was decided from the history before the knobs ran;
             # tell apply_route_knobs through the route itself (it strips the schemas).
             body = apply_route_knobs(body, route)
+            # A chat turn that does not need a tool must not carry the schemas:
+            # Open WebUI attaches its MCP surface to every message, and a model
+            # offered a tool keeps looking for a reason to call it (measured:
+            # "cosa sai fare?" -> web_search for "things to do at home").
+            if route in ("fast", "assistant", "reason", "rag", "synth"):
+                body.pop("tools", None)
+                body.pop("tool_choice", None)
             if route not in ("fast", "synth", "extract"):
                 body = add_stop_markers(normalize_reasoning(body))
             if route == "fast":
                 body = keep_language(body)
 
+            # "What can you do?" is a question about this surface, not about the
+            # world: answer it from the tools the client actually connected.
+            if AGENT and POLICY.is_meta(question):
+                return self._emit_text(route, "capability",
+                                       POLICY.capability_text(client_tools, question),
+                                       client_stream, t0)
+
             items = []
+            if why == "task":
+                # A title/tags job must emit JSON, not think: the chat model's
+                # 32-token thought block ate the whole budget and the task
+                # produced prose (measured on the refused title requests).
+                body["reasoning_budget_tokens"] = 0
+                body.setdefault("chat_template_kwargs", {})["enable_thinking"] = False
+                body["temperature"] = 0
             if GROUNDING and route in ("synth", "tools", "assistant", "reason", "rag"):
                 items = G.evidence_items(msgs, skip_ids=meta_ids)[:GROUNDING_MAX_ITEMS]
-            if route in ("assistant", "reason") and GROUNDING and not items and not has_tools(body):
+            if route in ("assistant", "reason") and GROUNDING and why != "task" \
+                    and not items and not has_tools(body):
                 # No tool surface and no evidence: this is the closed-book case that
                 # produced the Gerry Scotti answers. A prompt note alone was not
                 # enough (measured: the 1.7B invented "politico del PD, nato nel
@@ -1863,7 +1954,7 @@ class Handler(BaseHTTPRequestHandler):
                 # ignores a system turn after the user one). So the note goes FIRST,
                 # and a question about a named entity with no tool surface is
                 # answered with a deterministic refusal instead of a model call.
-                if STRICT_FACTS and has_proper_noun(question) and "?" in question:
+                if STRICT_FACTS and POLICY.refusal_allowed(question):
                     return self._refuse(path, model, route, why, elapsed=0.0,
                                         stream=bool(body.get("stream")))
                 body["messages"] = [{"role": "system", "content": (
@@ -2217,6 +2308,21 @@ class Handler(BaseHTTPRequestHandler):
                 content = (str(content).rstrip() + "\n\n"
                            + G.denial_text(absent, question))
                 extra["X-Verify"] = "%s+denial" % extra.get("X-Verify", "pass")
+        # An answer with claims and no [S#] reads as if it came from memory even
+        # when every sentence is grounded (measured on "chi è Gerry Scotti?":
+        # 6/6 supported, zero citations). One full regeneration costs ~100 s on
+        # this board, so the sources are attached deterministically instead.
+        if result["total"] and G.citation_count(content) == 0 and items:
+            sources = []
+            for item in items:
+                url = (item.get("source") or "").strip()
+                if url and url not in sources:
+                    sources.append(url)
+            if sources:
+                head = "\n\nFonti:\n" if POLICY.language(question) == "it" else "\n\nSources:\n"
+                content = str(content).rstrip() + head + "\n".join(
+                    "- %s" % url for url in sources[:4])
+                extra["X-Verify"] = "%s+sources" % extra.get("X-Verify", "pass")
         message["content"] = content
         payload["choices"][0]["message"] = message
         return json.dumps(payload, ensure_ascii=False).encode(), extra
@@ -2372,33 +2478,77 @@ class Handler(BaseHTTPRequestHandler):
             log("meta: arguments attempt %d invalid: %s" % (attempt + 1, content[:160]))
         return None
 
-    def _emit_tool_call(self, route: str, why: str, name: str, args: dict,
-                        stream: bool, t0: float):
-        """Answer with the tool call the model should have emitted."""
-        seed = "%s|%s|%s" % (time.time(), name, json.dumps(args, sort_keys=True))
-        ident = "call_" + hashlib.sha1(seed.encode()).hexdigest()[:24]
+    def _emit_tool_calls(self, route: str, why: str, calls: list, stream: bool,
+                         t0: float, tools: list | None = None):
+        """Answer with the tool call(s) the client has to execute.
+
+        One turn can carry several calls: Open WebUI runs every call in the
+        assistant message before asking for the next turn, so three searches
+        cost one model hop instead of three. Arguments go through the shared
+        filesystem contract first (see router/files.py), so a path the client
+        can see is rewritten to the path the MCP server can see.
+        """
+        built = []
+        flat = {str((c.get("function") or c).get("name") or ""): True
+                for c in (tools or [])}
+        for call in calls or []:
+            if not isinstance(call, dict):
+                continue
+            name = str(call.get("name") or "")
+            args = call.get("args") or call.get("arguments") or {}
+            if not name:
+                continue
+            args = args if isinstance(args, dict) else {}
+            # A file one tool produced but no other container can see is
+            # copied into /tmp first: the copy is another call in the same
+            # turn, so the client runs it before the tool that needs it.
+            staged, copies = FILES.stage_plan(name, args)
+            for source, target, command in copies:
+                terminal = next((n for n in flat
+                                 if n == "openterminal_run"
+                                 or n.endswith("_openterminal_run")), "")
+                if terminal:
+                    seed = "%s|cp|%s" % (time.time(), target)
+                    ident = "call_" + hashlib.sha1(seed.encode()).hexdigest()[:24]
+                    built.append({"id": ident, "type": "function",
+                                  "function": {"name": terminal, "arguments":
+                                               json.dumps({"command": command,
+                                                           "wait": 30})}})
+                    log("staged %s -> %s before %s" % (source, target, name))
+                else:
+                    log("cannot stage %s: no terminal tool in the surface" % target)
+            args = staged
+            mapped = FILES.rewrite_args(name, args)
+            seed = "%s|%s|%s" % (time.time(), name, json.dumps(mapped, sort_keys=True))
+            ident = "call_" + hashlib.sha1(seed.encode()).hexdigest()[:24]
+            built.append({"id": ident, "type": "function",
+                          "function": {"name": name,
+                                       "arguments": json.dumps(mapped,
+                                                               ensure_ascii=False)}})
+        if not built:
+            return None
+        ident = built[0]["id"]
         payload = {
             "id": "chatcmpl-router-" + ident[-12:], "object": "chat.completion",
             "created": int(time.time()), "model": "auto",
             "choices": [{"index": 0, "finish_reason": "tool_calls",
                          "message": {"role": "assistant", "content": None,
-                                     "tool_calls": [{"id": ident, "type": "function",
-                                                     "function": {
-                                                         "name": name,
-                                                         "arguments": json.dumps(
-                                                             args, ensure_ascii=False)}}]}}],
+                                     "tool_calls": built}}],
             "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
         }
         data = json.dumps(payload, ensure_ascii=False).encode()
         ms = (time.time() - t0) * 1000.0
         bump(route)
-        log("route=%s by=%s %.0fms meta call %s %s" % (
-            route, why, ms, name, json.dumps(args, ensure_ascii=False)[:200]))
+        log("route=%s by=%s %.0fms agent call(s) %s" % (
+            route, why, ms,
+            ", ".join("%s %s" % (c["function"]["name"], c["function"]["arguments"][:120])
+                      for c in built)))
+        names = ", ".join(c["function"]["name"] for c in built)
         if stream:
             data = self._sse_bytes(data, "auto")
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
-            self._route_headers(route, "auto", why, ms, None, {"X-Meta": name})
+            self._route_headers(route, "auto", why, ms, None, {"X-Meta": names})
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
             self.close_connection = True
@@ -2407,7 +2557,42 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
-        self._route_headers(route, "auto", why, ms, None, {"X-Meta": name})
+        self._route_headers(route, "auto", why, ms, None, {"X-Meta": names})
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _emit_tool_call(self, route: str, why: str, name: str, args: dict,
+                        stream: bool, t0: float, tools: list | None = None):
+        return self._emit_tool_calls(route, why, [{"name": name, "args": args}],
+                                     stream, t0, tools)
+
+    def _emit_text(self, route: str, why: str, text: str, stream: bool, t0: float):
+        """Answer with a text the router composed itself (no model call)."""
+        payload = {"id": "chatcmpl-router-text", "object": "chat.completion",
+                   "created": int(time.time()), "model": "auto",
+                   "choices": [{"index": 0, "finish_reason": "stop",
+                                "message": {"role": "assistant", "content": text}}],
+                   "usage": {"prompt_tokens": 0, "completion_tokens": 0,
+                             "total_tokens": 0}}
+        data = json.dumps(payload, ensure_ascii=False).encode()
+        ms = (time.time() - t0) * 1000.0
+        bump(route)
+        log("route=%s by=%s %.0fms text %d chars" % (route, why, ms, len(text or "")))
+        if stream:
+            data = self._sse_bytes(data, "auto")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self._route_headers(route, "auto", why, ms, None, {"X-Meta": why})
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.close_connection = True
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self._route_headers(route, "auto", why, ms, None, {"X-Meta": why})
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
