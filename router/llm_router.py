@@ -78,6 +78,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import grounding as G
+import metatools as MT
 
 UPSTREAM_HOST = os.environ.get("LLAMA_SWAP_HOST", "127.0.0.1")
 UPSTREAM_PORT = int(os.environ.get("LLAMA_SWAP_PORT", "10001"))
@@ -178,10 +179,10 @@ TOOLS_MIN_TEMPERATURE = float(os.environ.get("ROUTER_TOOLS_MIN_TEMPERATURE", "0.
 TOOLS_GROUNDING = os.environ.get("ROUTER_TOOLS_GROUNDING", "1") == "1"
 TOOLS_GROUNDING_NOTE = os.environ.get(
     "ROUTER_TOOLS_GROUNDING_NOTE",
-    "[router] I risultati dei tool sono già in questa conversazione: rispondi ora con "
-    "quelli, senza chiamare altri tool. Puoi combinare, confrontare e calcolare i dati "
-    "che ci sono; non aggiungere invece fatti che nei risultati non compaiono — se un "
-    "dettaglio manca, dillo.")
+    "[router] The tool results are already in this conversation: answer now with "
+    "them, without calling another tool. You may combine, compare and calculate the "
+    "data that is there; do not add facts that the results do not contain — if a "
+    "detail is missing, say so.")
 TOOLS_ANSWER_TEMPERATURE = float(os.environ.get("ROUTER_TOOLS_ANSWER_TEMPERATURE", "0.2"))
 # Loop guard. A slow model can keep asking for "one more page":
 # measured on Open WebUI chat 1f7d4872 (web_search -> web_url_read EN -> IT,
@@ -268,6 +269,18 @@ STRICT_FACTS = os.environ.get("ROUTER_STRICT_FACTS", "1") == "1"
 # the courier name in the wrong slot. Two samples cost ~10 s and remove most of
 # that variance; 1 disables it.
 SYNTH_SAMPLES = int(os.environ.get("ROUTER_SYNTH_SAMPLES", "1"))
+# MCP meta-tools (find_tool -> run_tool). A 1.2B cannot drive that indirection
+# (measured 0/3 on both hops), so the router emits the two calls and the RAG
+# model only fills the JSON arguments. 0 disables.
+METATOOLS = os.environ.get("ROUTER_METATOOLS", "1") == "1"
+# The model that compiles tool arguments: Qwen3-1.7B follows a schema 2/2 where
+# LFM2-Tool answers in prose. It is the same model the synth turn uses.
+META_ARGS_MODEL = os.environ.get("ROUTER_META_ARGS_MODEL", "rag")
+META_ARGS_TOKENS = int(os.environ.get("ROUTER_META_ARGS_TOKENS", "200"))
+# Unknown tool names emitted by the model are remapped onto a real schema when
+# the arguments fit, and dropped otherwise (a client answers "Tool X not found"
+# and the whole turn dies). 0 disables.
+CALL_GUARD = os.environ.get("ROUTER_CALL_GUARD", "1") == "1"
 
 DEFAULT_ROUTE = "assistant"
 
@@ -277,10 +290,10 @@ DEFAULT_ROUTE = "assistant"
 # quality escalation and an agent tier.
 ROUTE_MODEL = {
     "fast": "chat",            # LFM3-1.7B, general chat, 10 tok/s
-    "assistant": "router",     # general chat: LFM3-1.7B, 10 tok/s
-    "reason": "router",
+    "assistant": "chat",       # general chat: LFM3-1.7B, 10 tok/s
+    "reason": "chat",
     "tools": "tool",           # LFM2-1.2B-Tool, 14 tok/s, non-thinking FC
-    "synth": "rag",            # LFM2-1.2B-RAG, answers only from the ledger
+    "synth": "rag",            # Qwen3-1.7B, answers only from the ledger
     "extract": "extract",      # LFM2-350M-Extract, 42 tok/s
     "vision": "vision",        # LFM3-VL-2B, on demand
     "vision-docs": "vision",
@@ -703,7 +716,7 @@ def deep_mark(key: str) -> None:
 # --------------------------------------------------------------- language -----
 # Small models drift between languages: the 0.6B tier asked "grazie, sei gentile"
 # in Italian answered in Spanish. One short system line fixes it, ~20 prompt tokens.
-LANG_HINT = "Rispondi nella stessa lingua dell'utente. Sii breve e concreto."
+LANG_HINT = "Answer in the user's language. Be brief and concrete."
 
 
 def keep_language(body: dict) -> dict:
@@ -869,14 +882,18 @@ def tool_result_count(messages: list[dict]) -> int:
     return total
 
 
-def cap_tool_results(messages: list[dict], limit: int = TOOL_RESULT_MAX_CHARS) -> int:
+def cap_tool_results(messages: list[dict], limit: int = TOOL_RESULT_MAX_CHARS,
+                     keep_ids: set | None = None) -> int:
     """Trim `role: tool` payloads in place; returns how many were cut.
 
     Nothing is invented: a head/tail excerpt plus an explicit marker, so the model
     knows text is missing and can ask the tool again with a narrower query.
+    `keep_ids` are replies the router itself has to parse (find_tool returns
+    JSON schemas): a cut there is not a narrower prompt, it is an unparsable one.
     """
     if limit <= 0:
         return 0
+    keep_ids = keep_ids or set()
     cut = 0
 
     def _cap(value):
@@ -892,6 +909,8 @@ def cap_tool_results(messages: list[dict], limit: int = TOOL_RESULT_MAX_CHARS) -
 
     for m in messages:
         if not isinstance(m, dict) or m.get("role") not in ("tool", "function"):
+            continue
+        if str(m.get("tool_call_id")) in keep_ids:
             continue
         content = m.get("content")
         if isinstance(content, str):
@@ -1057,6 +1076,24 @@ def force_tool(tools: list, text: str) -> str | None:
     return None
 
 
+def schema_tools(body: dict) -> set:
+    """Tool names the client can execute *right now* (the schema only, no history).
+
+    `known_tools` also includes names seen in the history, which is right for
+    repairing a text call but wrong for judging a call: a hallucinated name that
+    already sits in the history would otherwise validate itself.
+    """
+    names = set()
+    for entry in body.get("tools") or []:
+        fn = (entry or {}).get("function") or {}
+        if isinstance(fn.get("name"), str):
+            names.add(fn["name"])
+    for entry in body.get("functions") or []:
+        if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+            names.add(entry["name"])
+    return names
+
+
 def known_tools(body: dict) -> set:
     """Tool names this conversation may call: the schema, plus what it already did."""
     names = set()
@@ -1075,6 +1112,174 @@ def known_tools(body: dict) -> set:
             if isinstance(fn.get("name"), str):
                 names.add(fn["name"])
     return names
+
+
+# A 1.2B invents plausible tool names even under `tool_choice=function` (measured
+# 30 Nov 2026: the daily-dryers automation emitted `research` for a forced
+# `mcp-tools-lite_web_search`, Open WebUI answered "Tool research not found", and
+# the synthesis turn then wrote a manual guide instead of searching). The names
+# below are the ones this model actually reaches for; each maps to the real tool
+# it means, and the remap only happens when the arguments fit that tool's schema.
+ALIASES = {
+    "research": ("search_and_read", "web_search", "search_web"),
+    "websearch": ("web_search", "search_and_read"),
+    "search": ("web_search", "search_and_read"),
+    "google": ("web_search",),
+    "fetch": ("web_url_read", "read_url"),
+    "read_url": ("web_url_read",),
+    "open_url": ("web_url_read",),
+    "browse": ("web_url_read", "navigate_page"),
+    "calculator": ("math_eval", "calculate"),
+    "calc": ("math_eval", "calculate"),
+    "compute": ("math_eval",),
+    "telegram": ("send_message",),
+    "send": ("send_message",),
+    "message": ("send_message",),
+    "memory": ("chroma_query_documents", "query_vector_db"),
+    "vector": ("chroma_query_documents", "query_vector_db"),
+    "recall": ("chroma_query_documents",),
+    "shell": ("openterminal_run", "terminal_run"),
+    "terminal": ("openterminal_run", "terminal_run"),
+    "run_command": ("openterminal_run", "terminal_run"),
+    "file": ("openterminal_file", "terminal_file"),
+    "image": ("read_image",),
+    "ocr": ("read_image",),
+}
+NOT_FOUND_RE = re.compile(r'Tool\s+["`\']?([\w.:-]+)["`\']?\s+not found', re.I)
+
+
+def schemas_of(tools: list) -> dict:
+    """{name: parameters schema} for the client's tool surface."""
+    out = {}
+    for entry in tools or []:
+        fn = (entry or {}).get("function") or entry or {}
+        name = fn.get("name")
+        if isinstance(name, str):
+            params = fn.get("parameters") or fn.get("inputSchema") or {}
+            out[name] = params if isinstance(params, dict) else {}
+    return out
+
+
+def _base(name: str) -> str:
+    """`mcp-tools-lite_web_search` -> `web_search` (the client prefix is arbitrary)."""
+    low = name.lower()
+    for known in ALIASES:
+        if low == known or low.endswith("_" + known):
+            return known
+    return name.rsplit("_", 1)[-1] if "_" in name else name
+
+
+def resolve_name(name: str, schemas: dict) -> str | None:
+    """The real schema name this (possibly invented) name refers to."""
+    if name in schemas:
+        return name
+    base = _base(name)
+    for real in schemas:
+        if real == base or real.endswith("_" + base) or base.endswith("_" + real.rsplit("_", 1)[-1]):
+            return real
+    for candidate in ALIASES.get(base, ()):
+        for real in schemas:
+            if real == candidate or real.endswith("_" + candidate):
+                return real
+    return None
+
+
+def strip_failed_calls(messages: list, allowed: set) -> int:
+    """Drop calls that name a tool the client cannot execute, and their replies.
+
+    Two shapes: a name absent from the schema (`research`) and a client error
+    message (`Tool "research" not found.`). Keeping either poisons the next turn:
+    the history then "proves" a tool exists, and the synthesizer describes the
+    failure instead of doing the work.
+    """
+    if not allowed:
+        return 0
+    failed = set()
+    # Pass 1: a client that answered "Tool X not found" names the call to drop.
+    for message in messages or []:
+        if isinstance(message, dict) and message.get("role") == "tool":
+            text = message.get("content") if isinstance(message.get("content"), str) else ""
+            if NOT_FOUND_RE.search(text or ""):
+                failed.add(str(message.get("tool_call_id")))
+    # Pass 2: names no schema can execute.
+    for message in messages or []:
+        if isinstance(message, dict):
+            for call in message.get("tool_calls") or []:
+                if isinstance(call, dict) and \
+                        ((call.get("function") or {}).get("name") or "") not in allowed:
+                    failed.add(str(call.get("id")))
+    if not failed:
+        return 0
+    kept, removed = [], 0
+    for message in messages or []:
+        if not isinstance(message, dict):
+            kept.append(message)
+            continue
+        if message.get("role") == "tool" and str(message.get("tool_call_id")) in failed:
+            removed += 1
+            continue
+        calls = [c for c in (message.get("tool_calls") or []) if isinstance(c, dict)]
+        if calls:
+            good = [c for c in calls if str(c.get("id")) not in failed]
+            if not good:
+                removed += 1
+                continue
+            if len(good) != len(calls):
+                # A call left without its reply breaks the template, so both go.
+                removed += 1
+                message["tool_calls"] = good
+        kept.append(message)
+    if removed:
+        messages[:] = kept
+    return removed
+
+
+def coerce_calls(message: dict, schemas: dict, forced: str | None) -> int:
+    """Rename or drop the tool calls of one assistant message, in place.
+
+    Returns the number of calls changed. A call whose arguments fit a real
+    schema (the forced one, or the tool its name maps to) is renamed; anything
+    else is dropped, because forwarding it ends with the client refusing to run
+    it and the whole turn degrading to prose.
+    """
+    calls = message.get("tool_calls")
+    if not isinstance(calls, list) or not calls:
+        return 0
+    changed, keep = 0, []
+    for call in calls:
+        if not isinstance(call, dict):
+            continue
+        fn = call.get("function") or {}
+        name = str(fn.get("name") or "")
+        try:
+            args = json.loads(fn.get("arguments") or "{}")
+        except Exception:
+            args = None
+        target = resolve_name(name, schemas) if name else None
+        if target is None and forced and forced in schemas:
+            target = forced
+        clean = MT.validate_args(schemas.get(target) or {}, args) if target else None
+        if target is None or clean is None:
+            log("dropped tool call %r: no schema among %s accepts its arguments"
+                % (name or "?", ", ".join(sorted(schemas)[:6])))
+            changed += 1
+            continue
+        if target != name:
+            log("remapped tool call %r -> %r" % (name, target))
+            fn["name"] = target
+            changed += 1
+        if clean != args:
+            fn["arguments"] = json.dumps(clean, ensure_ascii=False)
+            changed += 1
+        call["function"] = fn
+        keep.append(call)
+    if keep:
+        message["tool_calls"] = keep
+    else:
+        message.pop("tool_calls", None)
+        if not str(message.get("content") or "").strip():
+            message["content"] = ""
+    return changed
 
 
 def _arg_value(raw: str):
@@ -1548,20 +1753,43 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.loads(raw or b"{}")
             except Exception:
                 return self._json(400, {"error": {"message": "invalid json"}})
-            cut = cap_tool_results(body.get("messages") or [])
+            # find_tool replies are JSON the router parses, not text the model
+            # reads: a 1500-char cut turns the schema list into a broken object
+            # and the run_tool hop can never be built.
+            meta_ids = set()
+            if METATOOLS:
+                find_name = MT.suffix_name(body.get("tools") or [], "find_tool")
+                if find_name:
+                    for m in body.get("messages") or []:
+                        if not isinstance(m, dict):
+                            continue
+                        for c in m.get("tool_calls") or []:
+                            if isinstance(c, dict) and \
+                                    ((c.get("function") or {}).get("name") == find_name):
+                                meta_ids.add(str(c.get("id")))
+            cut = cap_tool_results(body.get("messages") or [], keep_ids=meta_ids)
             if cut:
                 log("capped %d tool result(s) at %d chars" % (cut, TOOL_RESULT_MAX_CHARS))
             fixed = sanitize_tool_calls(body.get("messages") or [])
             if fixed:
                 log("sanitized %d tool call argument(s) in the history" % fixed)
-            # A concrete model id is normally forwarded byte-identical, but not
-            # when the two hygiene passes above have changed the body: dropping
-            # those edits was why a pinned `cheap/reasoner` chat kept failing
-            # even with the cap/sanitizer in place.
-            edited = json.dumps(body).encode() if (cut or fixed) else raw
             # Names the answer may legitimately turn back into a call (see
             # parse_text_calls); empty means no repair for this request.
             allowed = known_tools(body) if REPAIR_TEXT_CALLS else set()
+            # A call the client cannot execute ("research", or a reply that says
+            # `Tool "research" not found`) is removed from the forwarded history.
+            # Left in, it makes the next turn look like a loop with a valid tool,
+            # and the synthesizer writes about the failure instead of retrying.
+            dropped = 0
+            if CALL_GUARD:
+                dropped = strip_failed_calls(body.get("messages") or [], schema_tools(body))
+                if dropped:
+                    log("dropped %d unexecutable call(s) from the history" % dropped)
+            # A concrete model id is normally forwarded byte-identical, but not
+            # when any hygiene pass above has changed the body: dropping those
+            # edits was why a pinned `cheap/reasoner` chat kept failing even with
+            # the cap/sanitizer in place.
+            edited = json.dumps(body).encode() if (cut or fixed or dropped) else raw
             requested = str(body.get("model") or "auto")
             if requested and requested.lower() not in ("auto", "router", "orchestrator"):
                 # A concrete id is forwarded verbatim (that is how a client debugs one
@@ -1588,6 +1816,31 @@ class Handler(BaseHTTPRequestHandler):
             t0 = time.time()
             msgs = body.get("messages") or []
             question = last_user_text(msgs)
+            client_stream = bool(body.get("stream"))
+            forced_name = None
+            # MCP meta-tools: when the capability the question needs is not in the
+            # client's flat surface but find_tool/run_tool are, the router drives
+            # the two hops itself. The tool model cannot (0/3 on both), the RAG
+            # model can fill the JSON arguments (2/2). See router/metatools.py.
+            if METATOOLS:
+                evidence = "\n".join(
+                    m.get("content") for m in msgs[-4:]
+                    if isinstance(m, dict) and m.get("role") == "tool"
+                    and isinstance(m.get("content"), str))[:3000]
+                meta = MT.state(msgs, body.get("tools") or [], question, evidence)
+                if meta and meta["action"] == "discover":
+                    return self._emit_tool_call("tools", "mcp-discover", meta["find"],
+                                                {"query": meta["query"]},
+                                                client_stream, t0)
+                if meta and meta["action"] == "invoke":
+                    found = self._meta_arguments(meta, question)
+                    if found:
+                        name, args = found
+                        return self._emit_tool_call("tools", "mcp-invoke", meta["run"],
+                                                    {"name": name, "arguments": args},
+                                                    client_stream, t0)
+                    log("meta: nessun argomento valido per %s, sintesi senza tool"
+                        % ", ".join(i.get("name") or "?" for i in meta["matched"][:2]))
             route, why = decide(body, self.headers, self.address_string())
             model = ROUTE_MODEL.get(route, ROUTE_MODEL["assistant"])
             body["model"] = model
@@ -1599,10 +1852,9 @@ class Handler(BaseHTTPRequestHandler):
             if route == "fast":
                 body = keep_language(body)
 
-            client_stream = bool(body.get("stream"))
             items = []
             if GROUNDING and route in ("synth", "tools", "assistant", "reason", "rag"):
-                items = G.evidence_items(msgs)[:GROUNDING_MAX_ITEMS]
+                items = G.evidence_items(msgs, skip_ids=meta_ids)[:GROUNDING_MAX_ITEMS]
             if route in ("assistant", "reason") and GROUNDING and not items and not has_tools(body):
                 # No tool surface and no evidence: this is the closed-book case that
                 # produced the Gerry Scotti answers. A prompt note alone was not
@@ -1615,10 +1867,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self._refuse(path, model, route, why, elapsed=0.0,
                                         stream=bool(body.get("stream")))
                 body["messages"] = [{"role": "system", "content": (
-                    "Non hai documenti né risultati di ricerca per questa domanda. "
-                    "Se la risposta richiede un fatto verificabile, dichiara che non "
-                    "puoi verificarlo e suggerisci di cercarlo; non inventare date, "
-                    "nomi, cifre o fonti.")}] + list(body.get("messages") or [])
+                    "You have no documents and no search results for this question. "
+                    "If the answer needs a verifiable fact, state that you cannot "
+                    "verify it and suggest searching for it; never invent dates, "
+                    "names, numbers or sources.")}] + list(body.get("messages") or [])
             if route == "synth" and items:
                 # The RAG model was trained on "context + question" in ONE user
                 # turn, not on a trailing system message: with the note appended
@@ -1631,21 +1883,31 @@ class Handler(BaseHTTPRequestHandler):
                          if m.get("role") == "user" and isinstance(m.get("content"), str)]
                 follow = ""
                 if len(prior) > 1:
-                    follow = ("\nDomanda precedente: %s" % prior[-2]["content"][:400])
+                    follow = ("\nPrevious question: %s" % prior[-2]["content"][:400])
+                # A computed item is the answer to a quantity question: say so,
+                # because a 1.7B will otherwise quote the inputs and stop (the
+                # measured `multihop` failure: both snippets, no product).
+                computed = [i for i in items if str(i.get("text", "")).startswith(
+                    "calculation result")]
+                computed_rule = ""
+                if computed:
+                    computed_rule = (" The context contains a calculation result "
+                                     "([%s]): the requested quantity IS that number, "
+                                     "report it as the answer and cite it."
+                                     % computed[-1]["id"])
                 body["messages"] = [
                     {"role": "system", "content": (
-                        "Rispondi SOLO usando il contesto fornito. Ogni frase che afferma "
-                        "un fatto, un numero, una data o un nome deve finire con la "
-                        "citazione [S#] dell'evidenza da cui viene. Rispondi in modo "
-                        "completo: se la domanda chiede più dati e il contesto li contiene, "
-                        "riportali tutti; se la domanda chiede un dato che il contesto non "
-                        "contiene, dichiara esplicitamente che non è indicato. Se serve un "
-                        "calcolo, fallo "
-                        "sui numeri del contesto. Rispondi nella stessa lingua della "
-                        "domanda (italiano per una domanda italiana).")},
+                        "Answer ONLY from the context provided. Every sentence that "
+                        "states a fact, a number, a date or a name must end with the "
+                        "[S#] citation of the evidence it comes from. Answer fully: "
+                        "if the question asks for several data points and the context "
+                        "has them, report them all; if the question asks for something "
+                        "the context does not contain, say explicitly that it is not "
+                        "stated. If a calculation is needed, do it on the numbers in "
+                        "the context. Answer in the language of the question.") + computed_rule},
                     {"role": "user", "content": (
-                        "Usa il seguente contesto per rispondere alla domanda.\n\n"
-                        "%s\n\nDomanda: %s%s" % (G.evidence_block(items), question, follow))},
+                        "Use the following context to answer the question.\n\n"
+                        "%s\n\nQuestion: %s%s" % (G.evidence_block(items), question, follow))},
                 ]
                 # Buffer the answer so the verifier can act on it; the client still
                 # gets SSE (see _forward) if that is what it asked for.
@@ -1687,8 +1949,17 @@ class Handler(BaseHTTPRequestHandler):
                     body["temperature"] = 0
                     body["max_tokens"] = 192
                     body["max_completion_tokens"] = 192
+                    forced_name = forced
                     log("forced tool_choice=%s, %d-schema surface, temp 0"
                         % (forced, len(kept)))
+                    # Buffer the call so the name and the arguments can be checked
+                    # against the schema before the client runs them (SSE is
+                    # re-emitted below). A tool-call turn renders no text, so the
+                    # user pays nothing for it — and an unknown name costs the
+                    # whole turn, not a token.
+                    if CALL_GUARD and body.get("stream"):
+                        body["stream"] = False
+                        client_stream = True
                 elif TOOLS_DYNAMIC:
                     used = tool_names_used(msgs)
                     kept, dropped = G.select_tools(body.get("tools") or [], question, embed,
@@ -1708,7 +1979,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._forward(json.dumps(body).encode(), path, model, route, why, elapsed,
                                  body.get("reasoning_budget_tokens"), allowed,
                                  verify_items=(items if (VERIFY and route == "synth") else None),
-                                 question=question, client_stream=client_stream)
+                                 question=question, client_stream=client_stream,
+                                 schemas=(schemas_of(body.get("tools") or [])
+                                          if CALL_GUARD else None),
+                                 forced=forced_name)
 
         # everything else: transparent
         return self._forward(raw, path, "passthrough", "passthrough", "passthrough", 0.0)
@@ -1756,7 +2030,8 @@ class Handler(BaseHTTPRequestHandler):
     # -- proxying --------------------------------------------------------------
     def _forward(self, raw: bytes, path: str, model: str, route: str, why: str, ms: float,
                  budget=None, allowed: set | None = None, verify_items=None,
-                 question: str = "", client_stream: bool = False):
+                 question: str = "", client_stream: bool = False, schemas=None,
+                 forced: str | None = None):
         conn, headers = self._upstream("POST", path)
         try:
             conn.request("POST", path, body=raw, headers=headers)
@@ -1805,6 +2080,8 @@ class Handler(BaseHTTPRequestHandler):
         conn.close()
         if allowed is not None:
             data = self._repair_json(data, allowed)
+        if schemas:
+            data = self._coerce_json(data, schemas, forced)
 
         extra = {}
         if verify_items is not None:
@@ -1899,8 +2176,16 @@ class Handler(BaseHTTPRequestHandler):
         extra = {"X-Verify": "pass" if result["ratio"] >= VERIFY_MIN_RATIO else "fail",
                  "X-Verify-Ratio": "%.2f" % result["ratio"],
                  "X-Verify-Claims": "%d/%d" % (result["supported"], result["total"])}
+        # One unsupported sentence is normally tolerated (a paraphrase can read
+        # badly to a cosine), but a wrong RELATION is not: "X è il corriere" over
+        # a payload that never says it is a confident fabrication even when every
+        # name in it is real. That one sentence justifies the repair turn alone.
+        relation_error = bool(result.get("relations"))
+        flagged_roles = set()
+        for claim in result.get("relations") or []:
+            flagged_roles |= G.roles_of(claim)
         if (result["ratio"] < VERIFY_MIN_RATIO and result["unsupported"]
-                and (result["total"] - result["supported"]) >= 2):
+                and (relation_error or (result["total"] - result["supported"]) >= 2)):
             if VERIFY_REPAIR:
                 rewritten = self._repair_answer(question, content, items,
                                                 result["unsupported"], model, path)
@@ -1911,12 +2196,27 @@ class Handler(BaseHTTPRequestHandler):
                     extra["X-Verify-Ratio"] = "%.2f" % second["ratio"]
                     extra["X-Verify-Claims"] = "%d/%d" % (second["supported"], second["total"])
             missing = result["total"] - result["supported"]
-            if missing >= 2 and result["ratio"] < VERIFY_MIN_RATIO:
+            if (missing >= 2 or result.get("relations")) and result["ratio"] < VERIFY_MIN_RATIO:
                 content = (str(content).rstrip() +
                            "\n\n> ⚠️ Verifica automatica: %d di %d frasi non trovano conferma "
                            "nelle fonti di questa risposta. Trattale come non verificate."
                            % (missing, result["total"]))
                 extra["X-Verify"] = "caveat"
+        # A role the question asks for and no evidence states is an answer, not a
+        # gap: the user asked "which courier?", and "not stated" is the truthful
+        # reply. Two ways to get here — the model invented the role and the repair
+        # removed it, or it silently dropped the question. Both are covered, and
+        # neither adds a fact: the check just proved the role is absent from every
+        # evidence item.
+        asked = G.roles_of(question) | flagged_roles
+        if asked and not result.get("relations"):
+            absent = [role for role in sorted(asked)
+                      if role not in str(content).lower()
+                      and not any(role in (i.get("text") or "").lower() for i in items)]
+            if absent:
+                content = (str(content).rstrip() + "\n\n"
+                           + G.denial_text(absent, question))
+                extra["X-Verify"] = "%s+denial" % extra.get("X-Verify", "pass")
         message["content"] = content
         payload["choices"][0]["message"] = message
         return json.dumps(payload, ensure_ascii=False).encode(), extra
@@ -1927,7 +2227,7 @@ class Handler(BaseHTTPRequestHandler):
             "model": model,
             "messages": [
                 {"role": "system", "content": G.grounding_note(items)},
-                {"role": "user", "content": question or "Rispondi usando solo le evidenze."},
+                {"role": "user", "content": question or "Answer using only the evidence."},
                 {"role": "assistant", "content": answer},
                 {"role": "user", "content": G.repair_note(unsupported, items)},
             ],
@@ -1950,7 +2250,9 @@ class Handler(BaseHTTPRequestHandler):
     def _sse_bytes(self, data: bytes, model: str) -> bytes:
         try:
             payload = json.loads(data or b"{}")
-            content = payload["choices"][0]["message"].get("content") or ""
+            message = payload["choices"][0]["message"]
+            content = message.get("content") or ""
+            calls = message.get("tool_calls") or []
             ident = payload.get("id") or "chatcmpl-router"
             created = payload.get("created") or int(time.time())
         except Exception:
@@ -1965,6 +2267,22 @@ class Handler(BaseHTTPRequestHandler):
                 ensure_ascii=False).encode() + b"\n\n"
 
         out = [event({"role": "assistant", "content": ""})]
+        if calls:
+            # A buffered tool call has to be re-emitted as SSE tool_calls: the
+            # client (Open WebUI) executes what it reads in the stream, and a
+            # `content` field would just be printed as text.
+            emitted = []
+            for i, call in enumerate(calls):
+                if not isinstance(call, dict):
+                    continue
+                fn = dict(call.get("function") or {})
+                emitted.append({"index": i, "id": call.get("id") or "call_%d" % i,
+                                "type": call.get("type") or "function", "function": fn})
+            if emitted:
+                out.append(event({"tool_calls": emitted}))
+            out.append(event({}, "tool_calls"))
+            out.append(b"data: [DONE]\n\n")
+            return b"".join(out)
         for start in range(0, len(content), 60):
             out.append(event({"content": content[start:start + 60]}))
         out.append(event({}, "stop"))
@@ -2000,6 +2318,99 @@ class Handler(BaseHTTPRequestHandler):
         if not (fired or closed):
             return data
         return json.dumps(payload, ensure_ascii=False).encode()
+
+    def _coerce_json(self, data: bytes, schemas: dict, forced: str | None) -> bytes:
+        """Validate the names/arguments of the model's own tool calls, in place."""
+        try:
+            payload = json.loads(data or b"{}")
+            choice = payload["choices"][0]
+            message = choice["message"]
+        except Exception:
+            return data
+        if not coerce_calls(message, schemas, forced):
+            return data
+        if not message.get("tool_calls") and choice.get("finish_reason") == "tool_calls":
+            choice["finish_reason"] = "stop"
+        return json.dumps(payload, ensure_ascii=False).encode()
+
+    # -- MCP meta-tools: the two calls the router emits itself ------------------
+    def _meta_arguments(self, meta: dict, question: str):
+        """(tool, args) for the run_tool hop, compiled by the RAG model."""
+        matched = meta.get("matched") or []
+        if not matched:
+            return None
+        for attempt in range(2):
+            body = {"model": META_ARGS_MODEL,
+                    "messages": MT.arguments_prompt(matched, question,
+                                                    evidence=meta.get("evidence") or ""),
+                    "temperature": 0, "max_tokens": META_ARGS_TOKENS,
+                    "stream": False, "reasoning_budget_tokens": 0,
+                    "chat_template_kwargs": {"enable_thinking": False}}
+            conn, headers = self._upstream("POST", "/v1/chat/completions")
+            try:
+                conn.request("POST", "/v1/chat/completions",
+                             body=json.dumps(body).encode(), headers=headers)
+                resp = conn.getresponse()
+                payload = json.loads(resp.read() or b"{}")
+                content = payload["choices"][0]["message"].get("content") or ""
+            except Exception as exc:
+                log("meta: arguments turn failed: %s" % exc)
+                return None
+            finally:
+                conn.close()
+            found = MT.pick(MT.extract_json(content), matched)
+            if found and found[0].endswith("math_eval"):
+                expr = str((found[1] or {}).get("expression") or "")
+                if not any(ch.isdigit() for ch in expr):
+                    # `length_of_bridge` is a symbol, not a calculation: the
+                    # model wrote a placeholder instead of the numbers.
+                    log("meta: math_eval without digits (%r), retry" % expr)
+                    found = None
+            if found:
+                log("meta: %s(%s)" % (found[0], json.dumps(found[1], ensure_ascii=False)[:160]))
+                return found
+            log("meta: arguments attempt %d invalid: %s" % (attempt + 1, content[:160]))
+        return None
+
+    def _emit_tool_call(self, route: str, why: str, name: str, args: dict,
+                        stream: bool, t0: float):
+        """Answer with the tool call the model should have emitted."""
+        seed = "%s|%s|%s" % (time.time(), name, json.dumps(args, sort_keys=True))
+        ident = "call_" + hashlib.sha1(seed.encode()).hexdigest()[:24]
+        payload = {
+            "id": "chatcmpl-router-" + ident[-12:], "object": "chat.completion",
+            "created": int(time.time()), "model": "auto",
+            "choices": [{"index": 0, "finish_reason": "tool_calls",
+                         "message": {"role": "assistant", "content": None,
+                                     "tool_calls": [{"id": ident, "type": "function",
+                                                     "function": {
+                                                         "name": name,
+                                                         "arguments": json.dumps(
+                                                             args, ensure_ascii=False)}}]}}],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        }
+        data = json.dumps(payload, ensure_ascii=False).encode()
+        ms = (time.time() - t0) * 1000.0
+        bump(route)
+        log("route=%s by=%s %.0fms meta call %s %s" % (
+            route, why, ms, name, json.dumps(args, ensure_ascii=False)[:200]))
+        if stream:
+            data = self._sse_bytes(data, "auto")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self._route_headers(route, "auto", why, ms, None, {"X-Meta": name})
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.close_connection = True
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self._route_headers(route, "auto", why, ms, None, {"X-Meta": name})
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
     def _relay_repair(self, resp, allowed: set) -> None:
         """SSE relay that rewrites a leaked `<tool_call>` block into a real call.

@@ -25,8 +25,19 @@ from __future__ import annotations
 import json
 import re
 
-CITATION_RE = re.compile(r"\[S(\d{1,3})\]")
+CITATION_RE = re.compile(r"\[[SC]\d{1,3}\]")
 NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)*")
+# A tool that returns a bare number (`math_eval` -> "256") is the answer, not
+# chrome: the 40-char floor below would drop it and the synthesis turn would
+# then be asked a calculation with no number in the ledger.
+RESULT_RE = re.compile(r"^-?\d+(?:[.,]\d+)?$")
+# Relationship words: "X è il corriere", "il fornitore è X". A claim with one of
+# these must find the role AND the value in the SAME evidence item, otherwise it
+# is binding two true entities with a relation the sources never stated.
+ROLES = {"corriere", "spedizioniere", "trasportatore", "vettore", "venditore",
+         "fornitore", "produttore", "autore", "gestore", "proprietario",
+         "titolare", "distributore", "importatore", "installatore", "manutentore"}
+ROLE_WORD_RE = re.compile(r"[A-Za-zÀ-ÿ]+")
 WORD_RE = re.compile(r"[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ'’-]{2,}")
 SENTENCE_RE = re.compile(r"(?<=[.!?])\s+|\n+")
 URL_RE = re.compile(r"https?://[^\s\"'<>]+")
@@ -92,22 +103,34 @@ def tool_text(message: dict) -> str:
     return raw
 
 
-def evidence_items(messages: list[dict]) -> list[dict]:
+def evidence_items(messages: list[dict], skip_ids: set | None = None) -> list[dict]:
     """Build the [S#] ledger from tool results, newest last.
 
     One item per meaningful line, so a claim can be tied to a specific
     sentence instead of a 6 kB blob. `source` keeps the first URL seen in the
-    same tool message, which is what a citation footer needs.
+    same tool message, which is what a citation footer needs. `skip_ids` are
+    replies that are not evidence (a find_tool result is a list of schemas:
+    its numbers are examples, not facts).
     """
     items: list[dict] = []
+    skip_ids = skip_ids or set()
     for message in messages:
         if message.get("role") != "tool":
+            continue
+        if str(message.get("tool_call_id")) in skip_ids:
             continue
         text = tool_text(message)
         source = ""
         found = URL_RE.search(text)
         if found:
             source = found.group(0).rstrip(".,);")
+        short = " ".join(text.split())
+        if len(short) <= 24 and RESULT_RE.match(short):
+            items.append({"id": "S%d" % (len(items) + 1),
+                          "text": "calculation result: " + short, "source": source})
+            if len(items) >= MAX_EVIDENCE_ITEMS:
+                return items
+            continue
         for line in text.splitlines():
             line = " ".join(line.split())
             if len(line) < MIN_EVIDENCE_CHARS:
@@ -142,13 +165,13 @@ def evidence_block(items: list[dict]) -> str:
 
 def grounding_note(items: list[dict]) -> str:
     return (
-        "EVIDENZE DISPONIBILI (unico materiale attendibile per questa risposta):\n"
+        "AVAILABLE EVIDENCE (the only trustworthy material for this answer):\n"
         "%s\n\n"
-        "REGOLE: ogni frase che afferma un fatto, un numero, una data o un nome "
-        "deve finire con la citazione dell'evidenza da cui viene, per esempio "
-        "[S2]. Non usare conoscenza tua: se un dato non compare nelle evidenze, "
-        "scrivi che non è disponibile. Non inventare cifre: riporta solo quelle "
-        "presenti. Rispondi nella lingua dell'utente."
+        "RULES: every sentence that states a fact, a number, a date or a name must "
+        "end with the citation of the evidence it comes from, for example [S2]. Do "
+        "not use your own knowledge: if a datum is not in the evidence, write that "
+        "it is unavailable. Never invent figures: report only the ones present. "
+        "Answer in the user's language."
     ) % evidence_block(items)
 
 
@@ -229,14 +252,14 @@ def verify(answer: str, items: list[dict], embed_fn, threshold: float = 0.55) ->
     # it, which is what catches a wrong date even when the paraphrase matches.
     block = " ".join(texts)
     block_vec = embed_fn([block])[0]
-    supported, unsupported = 0, []
+    supported, unsupported, relations = 0, [], []
     for claim, vec in zip(claims_, claim_vectors):
         best, score = _best(claim, items, vectors, vec)
         ok = score >= threshold or _cosine(vec, block_vec) >= (threshold - 0.1)
+        # The citation marker is not a fact: "[S1]" contributed the number
+        # 1 to the check and made a correct sentence look unsupported.
+        bare = CITATION_RE.sub(" ", claim)
         if ok:
-            # The citation marker is not a fact: "[S1]" contributed the number
-            # 1 to the check and made a correct sentence look unsupported.
-            bare = CITATION_RE.sub(" ", claim)
             haystack = (block + " " + " ".join(i["source"] for i in items)).lower()
             missing_numbers = {n for n in _numbers(bare) if n and n not in haystack}
             if missing_numbers:
@@ -249,24 +272,68 @@ def verify(answer: str, items: list[dict], embed_fn, threshold: float = 0.55) ->
                 if names:
                     present = {n for n in names if n.lower() in haystack}
                     ok = len(present) >= max(1, len(names) - 1)
-        if ok:
+        # A wrong NUMBER is caught above; a wrong RELATION between two true
+        # entities is not. On the `gap` case every name existed in the payload
+        # ("Forniture Elvel" is the shop in the result title) but the payload
+        # never said it was the courier. Bind role and value in one item.
+        rel_ok = _relation_ok(bare, items)
+        if ok and rel_ok:
             supported += 1
         else:
             unsupported.append(claim)
+            if not rel_ok:
+                relations.append(claim)
     return {"total": len(claims_), "supported": supported,
-            "unsupported": unsupported,
+            "unsupported": unsupported, "relations": relations,
             "ratio": supported / float(len(claims_))}
+
+
+ITALIAN_HINT_RE = re.compile(
+    r"\b(il|lo|la|le|gli|che|quale|quanto|quanti|come|dove|perché|del|della|dei|"
+    r"sono|è|non|con|per|una|un|nel|nella)\b", re.I)
+
+
+def denial_text(roles, question: str) -> str:
+    """The deterministic "not stated" line, in the language of the question."""
+    roles = ", ".join(sorted(roles))
+    italian = len(ITALIAN_HINT_RE.findall(question or "")) >= 2
+    if italian:
+        return "Nei risultati non è indicato: %s." % roles
+    return "Not stated in the results: %s." % roles
+
+
+def roles_of(claim: str) -> set:
+    """Relationship words a claim asserts ("corriere", "fornitore", ...)."""
+    return {w.lower() for w in ROLE_WORD_RE.findall(claim or "")} & ROLES
+
+
+def _relation_ok(claim: str, items: list[dict]) -> bool:
+    """True when a role claim ("X è il corriere") is stated by one evidence item."""
+    roles = roles_of(claim)
+    if not roles:
+        return True
+    # A denial ("il corriere non è indicato") asserts no relation: nothing to bind.
+    if re.search(r"\b(non|nessun[oa]?|sconosciut[oa])\b", claim, re.I):
+        return True
+    names = _capitalized(claim)
+    for item in items:
+        text = (item.get("text") or "").lower()
+        if not any(role in text for role in roles):
+            continue
+        if not names or any(name.lower() in text for name in names):
+            return True
+    return False
 
 
 def repair_note(unsupported: list[str], items: list[dict]) -> str:
     flagged = "\n".join("- %s" % c for c in unsupported[:6])
     return (
-        "La risposta precedente contiene frasi non supportate dalle evidenze:\n"
+        "The previous answer contains sentences the evidence does not support:\n"
         "%s\n\n"
-        "Riscrivila per intero usando SOLO le evidenze qui sotto. Ogni frase "
-        "fattuale deve citare [S#]. Elimina i dettagli che non trovi, non "
-        "sostituirli con altri. Se la risposta non è nelle evidenze, dillo in "
-        "una frase.\n\n%s"
+        "Rewrite it in full using ONLY the evidence below. Every factual sentence "
+        "must cite [S#]. Remove the details you cannot find, do not replace them "
+        "with others. If the answer is not in the evidence, say so in one "
+        "sentence.\n\n%s"
     ) % (flagged, evidence_block(items))
 
 

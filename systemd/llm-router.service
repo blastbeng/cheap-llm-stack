@@ -50,6 +50,17 @@ Environment=ROUTER_TOOL_FORCE=1
 Environment=ROUTER_SYNTH_AFTER=2
 # Greedy synthesis: the RAG card recommends it and it makes verification reproducible.
 Environment=ROUTER_SYNTH_TEMPERATURE=0
+# MCP meta-tools (30 Nov 2026). On a client like Open WebUI the flat surface is
+# ten tools plus find_tool/run_tool; the 1.2B cannot drive that indirection
+# (measured 0/3 on both hops), so the router emits the two calls itself and the
+# RAG model only compiles the JSON arguments. Nothing is computed here: the
+# tool runs on the MCP server the client is connected to. 0 disables.
+Environment=ROUTER_METATOOLS=1
+Environment=ROUTER_META_ARGS_MODEL=rag
+# Unknown tool names the model emits ("research" for web_search) are remapped
+# when the arguments fit a real schema, dropped otherwise; a `Tool X not found`
+# reply is removed from the history instead of being summarised.
+Environment=ROUTER_CALL_GUARD=1
 ExecStart=/usr/bin/python3 /opt/cheap-llm-stack/router/llm_router.py
 Restart=always
 RestartSec=3

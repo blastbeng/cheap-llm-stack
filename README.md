@@ -92,20 +92,41 @@ model is not asked to remember facts; it is asked to read the evidence in front 
    vector search, web search, read URL) the policy layer picks the tool, exposes it
    first with one neighbour, and calls at temperature 0. Measured on the 9-case
    battery: the 1.2 B model alone scored 6/9; with forcing it is 9/9.
-5. **Evidence ledger** — every `role: tool` message becomes numbered `[S1]…[Sn]` lines
+5. **MCP meta-tools** — a client can expose ten flat tools plus `find_tool`/
+   `run_tool` over a catalogue of 116. The 1.2 B cannot drive that indirection
+   (measured 0/3 on each hop: it answers in prose with `tool_choice` forced), so the
+   router drives it: it derives the capability from the question, **emits the
+   `find_tool` call itself**, reads the returned schemas, asks the RAG model only for
+   the JSON arguments (`{"expression": "128*2"}`, 2/2), validates them and **emits the
+   `run_tool` call itself**. The tool runs on the MCP server the client owns — math is
+   computed by SymPy there, never in this stack. `scripts/mcpcheck.py` is the client
+   that proves the loop end to end.
+6. **Call guard** — every tool call the model emits is checked against the schemas
+   the client actually sent. A plausible invention (`research`, `calculator`,
+   `telegram`) is remapped when its arguments fit the real tool; an unfixable name is
+   dropped and the turn is re-issued with the forced schema. A `Tool "X" not found`
+   reply is removed from the history instead of being summarised. Measured cause: a
+   scheduled Open WebUI run asked for `research`, got "tool not found", and the
+   synthesis wrote a manual guide — no search, no Telegram message.
+7. **Evidence ledger** — every `role: tool` message becomes numbered `[S1]…[Sn]` lines
    (URLs kept for the verifier, hidden from the model: it copied the footer into
    answers). The synthesis turn is rebuilt as *context + question* — the shape a RAG
    model was trained on — instead of forwarding the raw tool JSON.
-6. **Synthesis** — `rag` with thinking disabled, temperature 0.2, min 400 tokens,
-   one citation per factual sentence.
-7. **Verification** — `router/grounding.py` splits the answer into claims and checks
+8. **Synthesis** — `rag` with thinking disabled, temperature 0.2, min 400 tokens,
+   one citation per factual sentence. When the ledger holds a `calculation result`
+   line, the prompt says that line *is* the requested quantity.
+9. **Verification** — `router/grounding.py` splits the answer into claims and checks
    each one against the ledger: embedding similarity to its best evidence sentence
-   (or to the whole ledger), every number present, most proper nouns present. If two
-   or more claims fail, one bounded rewrite is requested; if it still fails, the
-   answer keeps an explicit *"⚠️ Verifica automatica"* caveat and `X-Verify: caveat`.
-8. **Refusal** — a question about a named entity, with no tool surface and no
+   (or to the whole ledger), every number present, most proper nouns present, and —
+   on role claims (*"X è il corriere"*) — the role **and** the value in the same
+   evidence line. A relation error alone triggers the rewrite; two or more failures
+   leave an explicit *"⚠️ Verifica automatica"* caveat and `X-Verify: caveat`.
+10. **Refusal** — a question about a named entity, with no tool surface and no
    evidence, is answered by a **deterministic refusal in 0 ms** rather than by a
-   model's memory (measured: the models invent, even with a prompt instruction).
+   model's memory (measured: the models invent, even with a prompt instruction). A
+   role the question asks for and no evidence states gets one deterministic closing
+   line (*"Nei risultati non è indicato: corriere."*) — the verifier just proved the
+   absence, so nothing is invented.
 
 Response headers: `X-Route`, `X-Route-Model`, `X-Route-By`, `X-Route-Ms`,
 `X-Route-Budget`, `X-Verify`, `X-Verify-Ratio`, `X-Verify-Claims`.
@@ -174,6 +195,9 @@ Everything is an environment variable on `llm-router.service` (defaults in
 | `ROUTER_TOOLS_DYNAMIC` | `1` | trim the tool surface to the relevant schemas |
 | `ROUTER_TOOLS_MAX` | `4` | schemas kept per request |
 | `ROUTER_TOOL_FORCE` | `1` | policy picks the tool for single-intent requests |
+| `ROUTER_METATOOLS` | `1` | drive `find_tool`/`run_tool` from the router |
+| `ROUTER_META_ARGS_MODEL` | `rag` | model that compiles the tool arguments |
+| `ROUTER_CALL_GUARD` | `1` | validate/remap/drop names the client cannot execute |
 | `ROUTER_SYNTH_AFTER` | `2` | tool results before the turn becomes synthesis |
 | `ROUTER_SYNTH_TEMPERATURE` | `0.2` | synthesis sampling |
 | `ROUTER_TOOL_RESULT_MAX_CHARS` | `1500` | cap per tool result |
@@ -193,15 +217,19 @@ Board: Orange Pi Zero 3W, kernel 6.18, llama.cpp 1.1.0 (`-fa on`, KV `q8_0`,
 | workload | route | result | latency |
 |---|---|---|---|
 | tool calling, 9-case battery | `tools` | **9/9** (one argument warning: collection name typo) | 4.3–23 s/case |
-| grounded answers, 7-case battery | `synth` | **5/7** | 21 s/call |
+| MCP end to end, 4-case battery | `tools`→`synth` | **4/4** (`find_tool`→`run_tool`→answer, incl. 128×2 via SymPy) | 25–60 s/case |
+| grounded answers, 7-case battery | `synth` | **6/7** | 9–85 s/call |
 | named entity, no tools | `assistant` | deterministic refusal | **0 ms** |
 | general question | `assistant` | correct, cited-less | 4–10 s |
 | image + OCR | `vision` | on demand | seconds after load |
 | resident set | — | **3.8 GB** + 1.25 GB when vision is loaded | — |
 
 Full 9-case tool battery: `telegram`, `web`, `mem`, `vec`, `wx`, `multi`, `none`,
-`synth`, `synthweb`. Full grounded battery: 5/7 — the two failures are known and
-listed under *Limitations*.
+`synth`, `synthweb`. The 7-case grounded battery is `gs-grounded`, `gap`,
+`conflict`, `middle`, `multihop`, `verbatim`, `length`: only `multihop` fails, and
+only because that battery is a **single turn** — with no MCP surface there is no
+`math_eval` to call. The same fixture, played through a real client, is
+`mcpcheck.py math_evidence` and passes.
 
 Cold load with the page cache warm: 4–10 s per model. From a cold microSD: 20–90 s.
 
@@ -216,12 +244,17 @@ scripts/toolcheck.py --url http://127.0.0.1:10001 --model tool   # one tier dire
 scripts/factcheck.py                     # memory + grounded
 scripts/factcheck.py --condition grounded
 scripts/factcheck.py --only gap,multihop
+scripts/mcpcheck.py --token "$MCP_GATEWAY_AUTH_TOKEN"   # the whole MCP loop
 benchmark.sh --all
 ```
 
-Both batteries talk plain OpenAI. `factcheck.py` scores exact facts and refuses to
+All three talk plain OpenAI. `factcheck.py` scores exact facts and refuses to
 score a missing detail as correct; `toolcheck.py` checks the emitted call, its
-arguments and the negative case.
+arguments and the negative case; `mcpcheck.py` is a real MCP client — it lists the
+tools from the proxy, executes every call the router returns (`find_tool`,
+`run_tool`, `web_search`) and feeds the results back, so it grades the loop that a
+single-turn battery cannot (capability discovery, argument compilation, the final
+answer).
 
 ---
 
@@ -239,14 +272,18 @@ arguments and the negative case.
 
 ## Limitations (measured, not hypothetical)
 
-- **Entity mis-binding on long payloads.** On the `gap` case the synthesizer wrote
-  *"il corriere usato è Forniture Elvel"* — a name that exists elsewhere in the
-  payload but is not the courier. Number and date errors are caught by the verifier;
-  a wrong *relation* between two true entities is not. A trained entailment checker
-  (MiniCheck / HHEM) is the next step; it needs ONNX + tokenizers on aarch64.
-- **Arithmetic across snippets.** `128 × 2 = 256` is not produced reliably by a 1.7 B
-  synthesizer. Numbers belong to a calculator tool; the router cannot add one on the
-  client's behalf.
+- **Role relations are checked by a lexicon, not by entailment.** The verifier now
+  requires the role (*corriere*, *fornitore*, *produttore*…) and the value in the
+  same evidence line, and otherwise appends a deterministic *"not stated"* line; the
+  `gap` case went from a confident wrong name to a correct denial. A relation
+  expressed with a synonym outside that lexicon, or spread over two sentences, is
+  still invisible. A trained entailment checker (MiniCheck / HHEM) remains the next
+  step and needs ONNX + tokenizers on aarch64.
+- **Arithmetic needs the MCP surface.** `128 × 2 = 256` is never computed by a model
+  here: the router discovers `math_eval`, has the RAG model write the expression and
+  emits the `run_tool` call, so SymPy computes it. That requires the client to expose
+  `find_tool`/`run_tool` (or `math_*` directly). A single-turn API call with no MCP
+  surface still cannot compute, and says so instead of guessing.
 - **No NPU.** The A733 has a 3 TOPS NPU, but there is no driver in this kernel
   (`dmesg` is silent) and the mainline work covers the GPU, not the NPU.
 - **No vLLM/SGLang.** They need AVX/GPU; llama.cpp is the right runtime here.
@@ -263,9 +300,11 @@ arguments and the negative case.
 config.yaml               llama-swap: macros, groups, model commands, aliases
 router/llm_router.py      the orchestrator (stdlib only)
 router/grounding.py       evidence ledger, claim verification, tool selection
+router/metatools.py       find_tool -> run_tool driven by the router, not the model
 systemd/                  llama-swap, llm-router, update timer
 scripts/toolcheck.py      9-case tool-calling battery
 scripts/factcheck.py      memory + grounded factuality battery
+scripts/mcpcheck.py       end-to-end MCP client battery (finds + runs real tools)
 scripts/bench_models.py   per-model throughput probe
 install.sh                install, build, download, tune, prune
 update-llama.cpp.sh       weekly rebuild + gate
