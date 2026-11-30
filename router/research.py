@@ -34,8 +34,12 @@ import extract as X
 import metatools as MT
 import policy as P
 
-MAX_HOPS = int(os.environ.get("ROUTER_RESEARCH_MAX_HOPS", "14"))
-MAX_READS = int(os.environ.get("ROUTER_RESEARCH_MAX_READS", "9"))
+# A hop costs one tool result that the client resends forever: ~4-6 kB, i.e.
+# ~1.5 k tokens, plus the tool schemas (~2.4 k once). 11 hops is ~18 k of raw
+# history, which the proxy in front can fit; 14 was the run that hit the wall.
+# It is a cap, not a target: the plan stops as soon as it has enough products.
+MAX_HOPS = int(os.environ.get("ROUTER_RESEARCH_MAX_HOPS", "11"))
+MAX_READS = int(os.environ.get("ROUTER_RESEARCH_MAX_READS", "7"))
 MAX_BROWSER = int(os.environ.get("ROUTER_RESEARCH_BROWSER_PAGES", "6"))
 PAGE_CHARS = int(os.environ.get("ROUTER_RESEARCH_PAGE_CHARS", "6000"))
 
@@ -92,12 +96,19 @@ SHOP_SEARCH = {
     "trony.it": "https://www.trony.it/ricerca?q={q}",
 }
 
+# `text` is capped at 4000 chars on purpose (measured 30 Nov 2026). Every tool
+# result stays in the CLIENT's history and is resent on every hop, so this
+# payload is what made a 14-hop run reach 27 k tokens and die with HTTP 413 at
+# the proxy in front of the board. The price block of a JS shop sits above the
+# fold; the spec table is read with web_url_read or by this same evaluate on
+# the shop's own product page, never from the tail of innerText. 9000 chars of
+# menus cost 2 600 tokens per product and bought nothing.
 LINKS_JS = (
     "() => JSON.stringify({url: location.href,"
     " links: [...new Set([...document.querySelectorAll('a')].map(a => a.href)"
     " .filter(h => ['/dp/', '/d-', '/p/', '/product', '/-p-'].some(k => h.includes(k))))]"
     ".slice(0, 24),"
-    " text: (document.body ? document.body.innerText : '').slice(0, 9000)})"
+    " text: (document.body ? document.body.innerText : '').slice(0, 4000)})"
 )
 # The readable text of these is menus only, so the price needs the browser.
 PAGE_MIN_CHARS = int(os.environ.get("ROUTER_RESEARCH_PAGE_MIN", "80"))

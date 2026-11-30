@@ -90,8 +90,12 @@ Environment=ROUTER_CALL_GUARD=1
 # line; with the plan it is 5 hops / 8 calls and three verified products.
 # 0 disables: the old one-hop path stays as the fallback.
 Environment=ROUTER_AGENT=1
-Environment=ROUTER_RESEARCH_MAX_HOPS=14
-Environment=ROUTER_RESEARCH_MAX_READS=9
+# A hop leaves one tool result in the client's history forever (~1.5 k tokens),
+# and that history is what the proxy in front measures: 14 hops reached 27 k
+# tokens and died with HTTP 413 on 30 Nov 2026. 11 hops / 7 page reads still
+# covers 3-5 products with searches, specs and price checks.
+Environment=ROUTER_RESEARCH_MAX_HOPS=11
+Environment=ROUTER_RESEARCH_MAX_READS=7
 # Amazon's readable text is only menus (measured: 5953 chars, no price), so the
 # browser is the only way to read a page there. Six navigations per run: each is
 # ~10-18 s on this board, and every product costs two (navigate + evaluate).

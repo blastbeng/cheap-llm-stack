@@ -1785,9 +1785,49 @@ class Handler(BaseHTTPRequestHandler):
                                         "prototypes_ready": PROTO.ready.is_set()})
         return self._json(404, {"error": {"message": "not found", "type": "not_found"}})
 
+    # llama.cpp's tokenizer, exposed for the proxy above (LiteLLM's clamp).
+    # tiktoken over-counts this stack's Italian/JSON tool results by 2-5%
+    # (measured on a real SERP: 634 vs 603 tokens), and on a 16 k window those
+    # tokens decide between "the request starts" and HTTP 413 — which is how
+    # the 30 Nov automation died twice. The caller names the model it is about
+    # to use (`model`), defaulting to the chat tier; anything unknown is
+    # counted with `chat`, the largest tokenizer in the stack.
+    TOKENIZE_MODELS = ("chat", "tool", "rag", "deep", "vision", "extract",
+                       "embedding-model")
+
+    def _tokenize(self, raw: bytes):
+        try:
+            body = json.loads(raw or b"{}")
+        except Exception:
+            return self._json(400, {"error": {"message": "invalid json"}})
+        name = str(body.get("model") or "chat").split("/")[-1]
+        if name in ("auto", "orchestrator", "router", ""):
+            name = "chat"
+        if name not in self.TOKENIZE_MODELS:
+            name = "chat"
+        payload = json.dumps({"content": body.get("content") or ""}).encode()
+        try:
+            conn, headers = self._upstream("POST", "/upstream/%s/tokenize" % name)
+            conn.request("POST", "/upstream/%s/tokenize" % name, body=payload,
+                         headers=headers)
+            resp = conn.getresponse()
+            data = resp.read()
+            conn.close()
+        except Exception as exc:
+            return self._json(502, {"error": {"message": "tokenize: %s" % exc,
+                                              "type": "upstream_error"}})
+        self.send_response(resp.status)
+        self.send_header("Content-Type", resp.getheader("Content-Type", "application/json"))
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("X-Tokenize-Model", name)
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_POST(self):
         raw = self._read_body()
         path = self.path
+        if path.split("?")[0] in ("/tokenize", "/v1/tokenize"):
+            return self._tokenize(raw)
         if path.startswith("/v1/embeddings"):
             # embeddings always go to the always-on embedding model
             try:
