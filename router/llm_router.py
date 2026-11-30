@@ -7,60 +7,58 @@ It decides *which* model should answer a request, so that the expensive act of
 switching models happens rarely and always on purpose.
 
 Why a router and not "one big model":
-  * the text workhorse is a MoE (LFM2-8B-A1B): 8.4B of weights but only 1.1B active
-    per token, so it decodes at 10.7 tok/s — faster than the dense 2B (6.3) and far
-    faster than the dense 4B (2.9), while being better than both on blind grading;
+  * the text workhorse is Nemotron-3.5-Bolt-E4B (gemma4, dense per token, 5.74 GiB,
+    2.8 tok/s here). It is slow, but it is the model the stack chose for answer
+    quality after Moon-Beam-8B-A1B was retired on 30 Nov 2026, and on this board
+    only one 5-6 GB text model is resident anyway;
   * llama-swap can only swap by request *model name*, it cannot inspect content;
   * therefore content-aware routing belongs in this small proxy: keep the cheap,
     always-resident models for what they are good at, and pay a swap only when the
-    request genuinely needs the 5 GB MoE, the OCR VLM or the thinking model.
+    request genuinely needs the 5.7 GB workhorse, the OCR VLM or the embedding model.
 
 Decision cascade (fastest first):
-  0. tools in the request, or a tool result in the history -> tools (the MoE agent)
+  0. tools in the request, or a tool result in the history -> tools (bolt agent)
   1. explicit model in the request  -> pass through untouched (no routing at all)
   2. images present                 -> vision (single VLM) ; OCR hints only relabel it
   3. deterministic keyword rules     -> code / translate / summarize / reason / trivial
   4. embedding similarity            -> reuses the always-on embedding-model, 0 extra RAM
-  5. default                         -> reasoner (MoE workhorse)
+  5. default                         -> bolt (text workhorse)
 
 Tool calling is the reason step 0 exists. An agent client (Open WebUI, or anything
 that speaks OpenAI + MCP/tools) sends `tools` on every turn and expects the same
 model to keep interpreting its own tool results, so a tool conversation must never
 be downgraded to the fast tier and must never bounce between models: the split
-decision below is made once and re-pinned in the sticky table. Measured on the
-7-case battery (5 tools, parallel calls, one negative case, IT+EN) the MoE scores
-7/7 at reasoning_budget_tokens=32, while the old 0.6B tier scored 7/7 but mangled
-tool arguments and wrote poor prose, and the previous workhorse scored 1/7.
-`reasoning_budget_tokens` is injected per route because it is the one sampling knob
-that changes behaviour here: at 0 the MoE spills its thinking into `content`
-(5/7, 52 s per call), at 32 it is 7/7 in 17.9 s, at 96 still 7/7 but 24.1 s — so
-tool turns keep 32, while plain chat runs at 96 because at 32 a prompt that needs a
-real plan gets its thought cut mid-sentence and the leftover shows up in `content`.
+decision below is made once and re-pinned in the sticky table. Bolt scores 9/9 on
+the 9-case battery (5 tools, parallel calls, one negative case, two synthesis turns,
+IT+EN) — the same score the retired MoE had, at ~3x the wall clock.
 
-There is no "big model" escalation: on this board it would be a 4B at 2.9 tok/s,
-and a bounded thinking pass still costs 170 s (measured) — a tier nobody waits for.
-A six-question factual battery (MoE, Dante, 17*23, HTTP/2, first iPhone, RAM vs swap)
-came out equal on accuracy and ~2x faster on the MoE, with better Italian grammar,
-so the MoE is both the default and the quality tier.
+`reasoning_budget_tokens` is injected per route because it is the one sampling knob
+that changes behaviour here: at 0 the thinking leaks into `content`; the call turn
+needs ~90 tokens of thought, and the answer turn needs 256. At 2.8 tok/s every
+extra thought token costs 0.36 s, so the router keeps the budgets tight.
+
+There is no escalation any more: the quality tier *is* the default. The `deep`
+route and its sticky table stay as an alias for an explicit `model: deep`
+(which now resolves to bolt), but `auto` has nowhere higher to go.
 
 Every route is sticky per session (X-Session-Id header, else a hash of the first
 user message, else client IP+UA) for STICKY_TTL seconds, and the decision is made
 once, at the front of the loop: after a tool call has been issued the session keeps
 the model that issued it (`sticky-loop`), because a swap is the most expensive
-thing this router can do — 88-120 s of cold load on the 8B tiers, plus the prompt
-cache holding the tool-schema block. A switch happens only when it is unavoidable:
-an image turn for a model with no vision, the first tool turn of a session that
-started on another route, or a deep request (on its first turn, and once mid-chat
-when ROUTER_DEEP_ESCALATE=1).
+thing this router can do — ~100 s of cold load, plus the prompt cache holding the
+tool-schema block. A switch happens only when it is unavoidable: an image turn for
+a model with no vision, or the first tool turn of a session that started on the
+fast tier.
 
 Response headers: X-Route, X-Route-Model, X-Route-By, X-Route-Ms, X-Route-Budget.
 
 The router also advertises a synthetic model id, `auto`, in GET /v1/models. Without
-it a client can only pick a raw llama-swap id (router, reasoner, vision,
+it a client can only pick a raw llama-swap id (chat, rag, tool, vision,
 embedding-model), which is passed through verbatim and therefore *bypasses* every
 decision above. `auto`, `router` and `orchestrator` are the three magic ids that
 mean "route this request"; the fast tier also answers to `fast`, `tiny` and `lfm3`
-so it can still be addressed directly when debugging.
+so it can still be addressed directly when debugging, and `reasoner` remains an
+alias of bolt so old client configs do not break.
 """
 
 from __future__ import annotations
@@ -79,6 +77,8 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import grounding as G
+
 UPSTREAM_HOST = os.environ.get("LLAMA_SWAP_HOST", "127.0.0.1")
 UPSTREAM_PORT = int(os.environ.get("LLAMA_SWAP_PORT", "10001"))
 LISTEN_HOST = os.environ.get("ROUTER_HOST", "0.0.0.0")
@@ -94,7 +94,7 @@ LISTEN_PORT = int(os.environ.get("ROUTER_PORT", "10000"))
 UPSTREAM_TIMEOUT = float(os.environ.get("ROUTER_UPSTREAM_TIMEOUT", "3600"))
 
 # ROUTER_DEBUG_BODY=1 logs the exact JSON handed upstream. It exists for one job:
-# a tool-call case that passes straight at the MoE and fails through this proxy is
+# a tool-call case that passes straight at bolt and fails through this proxy is
 # only explainable by what the proxy changed in the payload, and guessing that is a
 # waste of an afternoon at 20 s per case. Off by default — a request body carries
 # user text.
@@ -160,7 +160,7 @@ TOOLS_SYNTH_BUDGET = int(os.environ.get("ROUTER_BUDGET_TOOLS_SYNTH", "256"))
 # "title / url / snippet" lines answer at budget 256. Keep head + tail but keep
 # it small: the head carries the match, the tail carries the date/source footer.
 TOOL_RESULT_MAX_CHARS = int(os.environ.get("ROUTER_TOOL_RESULT_MAX_CHARS", "1500"))
-# Below this the MoE answers a tool request in prose instead of emitting the call.
+# Below this the model answers a tool request in prose instead of emitting the call.
 # Measured, see apply_route_knobs. 0 disables the floor.
 TOOLS_MIN_TEMPERATURE = float(os.environ.get("ROUTER_TOOLS_MIN_TEMPERATURE", "0.6"))
 # The synthesis turn — the one that has to write the answer from a tool result — is a
@@ -183,7 +183,7 @@ TOOLS_GROUNDING_NOTE = os.environ.get(
     "che ci sono; non aggiungere invece fatti che nei risultati non compaiono — se un "
     "dettaglio manca, dillo.")
 TOOLS_ANSWER_TEMPERATURE = float(os.environ.get("ROUTER_TOOLS_ANSWER_TEMPERATURE", "0.2"))
-# Loop guard. An 8B model on a slow host can keep asking for "one more page":
+# Loop guard. A slow model can keep asking for "one more page":
 # measured on Open WebUI chat 1f7d4872 (web_search -> web_url_read EN -> IT,
 # 55 s per turn) it never stopped because every result was page chrome, and the
 # fourth turn spent its whole 256-token thinking budget planning another fetch
@@ -210,57 +210,91 @@ LOOP_GUARD_NOTE = os.environ.get(
     "[router] %d tool results are already in this turn and no further tool result "
     "will be available. Do not call a tool: answer now with what you have, and say "
     "explicitly what you could not verify.")
-# The quality tier (llama-swap model `bolt`, Nemotron-3.5-Bolt-E4B) is reached by
-# `auto` when a request is plainly a deep one: long *and* asking for reasoning,
-# judged on the last user turn (a client's system prompt is long and technical on
-# every turn, so the concatenation is not a signal). The session is then pinned
-# there (sticky-deep) so a follow-up does not pay the ~100 s reload back to the MoE.
-# With ROUTER_DEEP_ESCALATE=1 a session that started ordinary can still escalate
-# mid-chat, once, as long as no tool result is in flight and there is no image.
-# Measured on this board: 2.91 tok/s against the MoE's 10.4, 5.74 GiB of weights,
-# 412 s for one 800-token answer -- which is why the escalation is narrow and off
-# until the unit sets ROUTER_DEEP_TIER=1.
+# The `deep` route predates 30 Nov 2026, when `bolt` was an opt-in quality tier
+# reached by `auto` for long reasoning requests. Bolt is now the default and the
+# only text model, so there is nowhere to escalate to: DEEP_ENABLED defaults to 0
+# and the unit no longer sets it. The route, its thresholds and the sticky table
+# stay so that an explicit `model: deep` (a llama-swap alias of bolt) and a future
+# second text model do not need a code change.
 DEEP_ENABLED = os.environ.get("ROUTER_DEEP_TIER", "0") == "1"
-# The "long enough to be worth 3.5x the latency" bar, judged on the last user turn
-# only. 600 chars / 40 words was measured too high for Open WebUI: a real design
-# question ("progetta un indice semantico per 109 tool, quali trade-off...") is
-# ~30 words, so `auto` never left the MoE and `bolt` sat idle for 14 days.
-# Both numbers are knobs because the right value is a latency budget, not a fact:
-# raise them again and `auto` goes back to MoE-only, without a code change.
+# "Long enough to be worth an escalation", judged on the last user turn only.
 DEEP_MIN_CHARS = int(os.environ.get("ROUTER_DEEP_MIN_CHARS", "400"))
 DEEP_MIN_WORDS = int(os.environ.get("ROUTER_DEEP_MIN_WORDS", "25"))
-# Mid-chat escalation: a session pinned to `tools` because Open WebUI attaches the
-# flat surface to every request can still be asked a deep question on turn 3.
-# Off by default (it costs one cold load of 5.7 GB when it fires); the unit sets it.
+# Mid-chat escalation is off by default and unused with a single text model.
 DEEP_ESCALATE = os.environ.get("ROUTER_DEEP_ESCALATE", "0") == "1"
-# How long an escalated session is remembered *beyond* the sticky TTL, so that an
-# expiry cannot re-escalate the same chat and start a bolt <-> MoE swap loop
-# (~100 s each way on the microSD).
+# How long an escalated session is remembered beyond the sticky TTL.
 DEEP_SEEN_TTL = int(os.environ.get("ROUTER_DEEP_SEEN_TTL", "21600"))
 CONTEXT_LENGTH = int(os.environ.get("ROUTER_CONTEXT_LENGTH", "12288"))
+
+# --------------------------------------------------------------- grounding ---
+# Structural anti-hallucination. The router stopped trusting a text model to
+# "answer from the tool results": every tool message becomes a numbered ledger
+# ([S1]...), the ledger is injected as a system note, and the answer is checked
+# back against it sentence by sentence. See router/grounding.py for why this is
+# not a second LLM (a model judging a model propagates errors, arXiv 2606.07937).
+GROUNDING = os.environ.get("ROUTER_GROUNDING", "1") == "1"
+VERIFY = os.environ.get("ROUTER_VERIFY", "1") == "1"
+# Minimum embedding similarity between a claim and its best evidence sentence.
+VERIFY_MIN = float(os.environ.get("ROUTER_VERIFY_MIN", "0.55"))
+# Share of claims that must be supported for the answer to pass unchanged.
+VERIFY_MIN_RATIO = float(os.environ.get("ROUTER_VERIFY_MIN_RATIO", "0.9"))
+# One bounded rewrite when the verifier flags claims. 0 disables the retry.
+VERIFY_REPAIR = os.environ.get("ROUTER_VERIFY_REPAIR", "1") == "1"
+# How much evidence to inject, in claims' worth of text (grounding.py caps it).
+GROUNDING_MAX_ITEMS = int(os.environ.get("ROUTER_GROUNDING_MAX_ITEMS", "24"))
+# Dynamic tool surface: 31 MCP schemas are 7 640 prompt tokens on this board and
+# the model picks the wrong tool more often. Keep the k most relevant plus any
+# tool already used in the loop (arXiv 2512.17052: 23-104 % better call accuracy).
+TOOLS_DYNAMIC = os.environ.get("ROUTER_TOOLS_DYNAMIC", "1") == "1"
+TOOLS_MAX = int(os.environ.get("ROUTER_TOOLS_MAX", "4"))
+# Deterministic tool choice for intents that have exactly one right tool. A
+# 1.2B model does not reliably read "weather" or "remember this" as a tool call
+# (measured: 6/9 vs 9/9 for a 7.5B); the policy layer knows, the model only fills
+# the arguments. 0 disables.
+TOOL_FORCE = os.environ.get("ROUTER_TOOL_FORCE", "1") == "1"
+# After this many tool results in one turn, the next turn is synthesis: the RAG
+# model answers from the ledger instead of planning another call. 0 disables.
+SYNTH_AFTER = int(os.environ.get("ROUTER_SYNTH_AFTER", "2"))
+SYNTH_MIN_TOKENS = int(os.environ.get("ROUTER_SYNTH_MIN_TOKENS", "400"))
+SYNTH_TEMPERATURE = float(os.environ.get("ROUTER_SYNTH_TEMPERATURE", "0.2"))
+# A question about a named entity, with no tool surface and no evidence, gets a
+# deterministic "non posso verificarlo" instead of a model call. This is the one
+# place where refusing is the correct answer, and a 1.2-1.7B model asked to
+# self-assess does not refuse (measured twice). 0 disables.
+STRICT_FACTS = os.environ.get("ROUTER_STRICT_FACTS", "1") == "1"
+# Self-consistency on the synthesis turn: sample N answers and keep the one the
+# verifier supports best. A 1.2B model is not deterministic in quality — measured
+# on the same 7-case battery, one greedy run answered "Martedì" and the next put
+# the courier name in the wrong slot. Two samples cost ~10 s and remove most of
+# that variance; 1 disables it.
+SYNTH_SAMPLES = int(os.environ.get("ROUTER_SYNTH_SAMPLES", "1"))
 
 DEFAULT_ROUTE = "assistant"
 
 # route -> llama-swap model id
-# "assistant", "reason" and "tools" all land on the MoE: it is the best text model on
-# the board *and* the fastest of the big ones, so there is nothing to split between a
-# small default, a quality escalation and an agent tier for text.
+# "assistant", "reason", "tools" and "deep" all land on `bolt`: since 30 Nov 2026 it
+# is the only text model, so there is nothing left to split between a default, a
+# quality escalation and an agent tier.
 ROUTE_MODEL = {
-    "fast": "router",
-    "assistant": "reasoner",
-    "reason": "reasoner",
-    "tools": "reasoner",
-    "vision": "vision",
+    "fast": "chat",            # LFM3-1.7B, general chat, 10 tok/s
+    "assistant": "router",     # general chat: LFM3-1.7B, 10 tok/s
+    "reason": "router",
+    "tools": "tool",           # LFM2-1.2B-Tool, 14 tok/s, non-thinking FC
+    "synth": "rag",            # LFM2-1.2B-RAG, answers only from the ledger
+    "extract": "extract",      # LFM2-350M-Extract, 42 tok/s
+    "vision": "vision",        # LFM3-VL-2B, on demand
     "vision-docs": "vision",
-    "deep": "bolt",
+    "deep": "deep",
     "embedding": "embedding-model",
 }
 
 # The fast tier and every alias that resolves to it. A tool turn addressed to one of
-# these is redirected to the tools route (see Handler.do_POST): the MoE scores 9/9
-# on the 9-case battery and LFM3-1.7B 7/9, and per-call latency is within 2 s of each
-# other (7.6-11.3 s vs 5.9-12.6 s), so the MoE's accuracy is what decides.
-TINY_MODELS = {"router", "fast", "tiny", "lfm3"}
+# these is redirected to the tools route (see Handler.do_POST): a 1.2B chat model
+# must not be the one that reads a tool result, and the 1.2B Tool model is 4x
+# faster than the 7.5B dense it replaces at the same prompt length.
+TINY_MODELS = {"chat", "fast", "tiny", "lfm3", "lfm2", "general", "router"}
+# Model ids that are text-only chat: a turn carrying an image must never land here.
+TEXT_ONLY = {"chat", "tool", "rag", "extract", "fast", "tiny", "lfm3", "lfm2", "general", "router"}
 
 # --------------------------------------------------------------- prototypes ---
 # One short utterance per intent, in English and Italian (this stack is used in
@@ -334,6 +368,7 @@ REASON_RE = re.compile(
 )
 TRANSLATE_RE = re.compile(r"\b(translate|traduci|traduzione|in inglese|in italiano)\b", re.IGNORECASE)
 SUMMARY_RE = re.compile(r"\b(summar(y|ize|ise)|tl;?dr|riassum(i|ere|to)|sintesi)\b", re.IGNORECASE)
+EXTRACT_RE = re.compile(r"\b(estrai|estrarre|extract|in json|json con|schema|campi)\b", re.IGNORECASE)
 OCR_RE = re.compile(
     r"\b(ocr|screenshot|receipt|invoice|scanned|scan\b|table|spreadsheet|csv|form\b|document"
     r"|scontrino|ricevuta|fattura|tabella|foglio|modulo|documento"
@@ -464,7 +499,7 @@ def cosine(a: list[float], b: list[float]) -> float:
 # permanent false alarm in the only monitor this box has is worse than the
 # silence it replaces, and a preload hook cannot do the two jobs that matter:
 #   * it runs only when llama-swap itself starts. The weekly rebuild restarts
-#     llama-swap, so the first request after an update paid the MoE load: measured
+#     llama-swap, so the first request after an update paid the model load: measured
 #     93 s for the first tool case of the battery against 17 s for the rest.
 #   * `GET /` warms nothing but the process. A 1-token completion also warms the
 #     prompt cache and the KV slots, which is what makes a tools+system prefix
@@ -474,9 +509,10 @@ WARM_ENABLED = os.environ.get("ROUTER_WARM", "1") == "1"
 # between restarts the loop costs one /proc scan and one HTTP GET.
 WARM_POLL_SEC = int(os.environ.get("ROUTER_WARM_POLL", "20"))
 # Order matters: the embedding model is what Prototypes.build is waiting for, and
-# the MoE is the slow load, so it goes last and never blocks the front door.
-WARM_MODELS = ("embedding-model", "router", "reasoner")
-# A cold MoE read from microSD is minutes; a warm one is seconds.
+# bolt is the slow load (5.7 GB, ~100 s), so it goes last and never blocks the front
+# door.
+WARM_MODELS = ("embedding-model", "chat", "tool", "rag", "extract")
+# A cold bolt read from microSD is minutes; a warm one is seconds.
 WARM_TIMEOUT = float(os.environ.get("ROUTER_WARM_TIMEOUT", "900"))
 
 
@@ -538,7 +574,7 @@ def warm_loop() -> None:
     """Warm the resident set at boot and again every time the llama-swap process
     is replaced — a restart evicts every model, and that is the case a preload
     hook cannot cover: the weekly rebuild restarts llama-swap, and the update
-    gate's first tool case measured the MoE load (93 s) instead of the build
+    gate's first tool case measured the model load (93 s) instead of the build
     (17 s)."""
     seen = None
     while True:
@@ -766,13 +802,14 @@ def normalize_reasoning(body: dict) -> dict:
     return body
 
 
-# The MoE's chat template ends a turn with `</|end_of_sentence|>`, but its GGUF
-# carries that marker as ordinary text pieces rather than as a control token: on
-# a degenerate turn the model *writes* it into the answer. That is exactly what
+# A chat template can end a turn with `</|end_of_sentence|>` while its GGUF carries
+# that marker as ordinary text pieces rather than as a control token: on a
+# degenerate turn the model *writes* it into the answer. That is exactly what
 # Open WebUI stored on 26 Nov ("Cerca gerry scotti sul web e dimmi chi è</｜
 # end▁of▁sentence>") and showed to the user. A stop string is free and keeps the
 # garbage out of the client; it never fires on a well-formed turn because a real
-# tool call arrives as a parsed `tool_calls`, not as text.
+# tool call arrives as a parsed `tool_calls`, not as text. The markers are model
+# agnostic and harmless when the template does not use them.
 STOP_MARKERS = ("</|end_of_sentence|>", "</｜end▁of▁sentence>", "<|im_end|>")
 
 
@@ -962,6 +999,64 @@ TEXT_ARG_RE = re.compile(
     r"<arg_key>\s*(.*?)\s*</arg_key>\s*<arg_value>\s*(.*?)\s*</arg_value>", re.S)
 
 
+def tool_names_used(messages: list[dict]) -> set:
+    """Tool names already called in this conversation (native or legacy shape)."""
+    names = set()
+    for message in messages or []:
+        if not isinstance(message, dict):
+            continue
+        for call in message.get("tool_calls") or []:
+            if isinstance(call, dict):
+                fn = call.get("function") or {}
+                if fn.get("name"):
+                    names.add(str(fn["name"]))
+        if message.get("role") == "function" and message.get("name"):
+            names.add(str(message["name"]))
+    return names
+
+
+# Intents where exactly one tool is right. The policy layer picks the tool, the
+# 1.2B model only fills the arguments — measured on our 9-case battery, a 1.2B
+# tool model asked for the weather calls `telegram_send_message` when both
+# schemas are visible, and a memory instruction emits no call at all.
+FORCE_RULES = (
+    (re.compile(r"\b(ricordat\w*|ricordati|memorizz\w*|salva (?:pure |questo |che )?)\b", re.I),
+     ("save_memory", "memory", "add_memory", "chroma_add_documents")),
+    (re.compile(r"\b(meteo|tempo (?:fa|previsto)|che tempo|temperatura|piove|nevica)\b", re.I),
+     ("get_weather", "weather", "forecast")),
+    # The vector store wins over a generic "cerca": "cerca nel vector db" is a
+    # memory query, and on the 9-case battery the generic rule sent it to the web.
+    (re.compile(r"\b(vector(?:\s*db| store)?|vettoriale|chroma|memoria semantica|"
+                r"embeddings?|indice semantico|collection|collezione)\b", re.I),
+     ("query_vector_db", "query_documents", "chroma_query_documents", "search_memory")),
+    (re.compile(r"\b(leggi (?:la pagina|il link|questo url)|apri https?://)\b", re.I),
+     ("web_url_read", "read_url", "fetch_url")),
+    # Fresh facts (price, news, "who is") belong to the web, never to memory.
+    (re.compile(r"\b(cerca|cercami|search|trova (?:sul web|online)|chi è|cos'è|"
+                r"prezzo|quotazione|notizie|ultime|news|attuale)\b", re.I),
+     ("web_search", "search_web", "search")),
+)
+
+
+def force_tool(tools: list, text: str) -> str | None:
+    """Return the name of the one tool this intent is known to need, if present.
+
+    Matching is done on the suffix so it works with the MCP gateway's prefixed
+    names (`mcp-tools-lite_web_search`) as well as a client's bare ones.
+    """
+    if not text:
+        return None
+    for pattern, suffixes in FORCE_RULES:
+        if not pattern.search(text):
+            continue
+        for tool in tools or []:
+            fn = tool.get("function") or tool
+            name = str(fn.get("name") or "")
+            if any(name == s or name.endswith("_" + s) for s in suffixes):
+                return name
+    return None
+
+
 def known_tools(body: dict) -> set:
     """Tool names this conversation may call: the schema, plus what it already did."""
     names = set()
@@ -1086,6 +1181,28 @@ class TextCallSniffer:
 def apply_route_knobs(body: dict, route: str) -> dict:
     """Per-route sampling knobs: thinking budget, a token floor, a temperature floor."""
     msgs = body.get("messages") or []
+    if route == "synth":
+        # The synthesis turn is a fidelity job. The RAG model was trained on
+        # question + context, is not a tool caller and has no thinking mode, so
+        # the schemas go away (they are 600-7600 prompt tokens of noise here) and
+        # the sampling is cold. The token floor matters: a client that capped the
+        # answer at 120 tokens would cut the evidence walk in half.
+        body.pop("tools", None)
+        body.pop("tool_choice", None)
+        body["temperature"] = SYNTH_TEMPERATURE
+        # Qwen3 thinks by default; with a 400-token cap the whole budget went into
+        # the thought block and the answer came back empty (measured).
+        body["reasoning_budget_tokens"] = 0
+        body.setdefault("chat_template_kwargs", {})["enable_thinking"] = False
+        fields = [f for f in ("max_tokens", "max_completion_tokens") if f in body] or ["max_tokens"]
+        for field in fields:
+            value = body.get(field)
+            if not isinstance(value, int) or value < SYNTH_MIN_TOKENS:
+                body[field] = SYNTH_MIN_TOKENS
+        return body
+    if route == "extract":
+        body["temperature"] = 0
+        return body
     guarded = False
     if route in ("tools", "deep") and body.get("tools") and TOOL_LOOP_MAX_RESULTS > 0:
         used = tool_result_count(msgs)
@@ -1180,9 +1297,11 @@ def session_key(headers, body: dict, client_ip: str) -> str:
 def looks_deep(text: str) -> bool:
     """A request worth 3.5x the latency: long *and* asking for reasoning.
 
-    Short prompts are never escalated, however technical they look: at 2.91 tok/s
-    the quality tier costs 40 s before the first word, and a one-liner does not
-    need it. The thresholds match the `deep` rule in _decide_cold.
+    Dormant with a single text model (DEEP_ENABLED=0): it exists so a future
+    second tier can be reached without a code change. Short prompts would never
+    be escalated anyway — at 2.8 tok/s a thinking pass costs 40 s before the first
+    word, and a one-liner does not need it. The thresholds match the `deep` rule
+    in _decide_cold.
     """
     if not DEEP_ENABLED or not text:
         return False
@@ -1197,18 +1316,18 @@ def decide(body: dict, headers, client_ip: str) -> tuple[str, str]:
     text = message_text(msgs)
     key = session_key(headers, body, client_ip)
 
-    # A session that already went deep stays there. Switching back to the MoE
-    # re-reads 4.8 GB from storage and throws away the quality tier's prompt
-    # cache, and a follow-up ("ok, e il caso n=3?") is the same job as the turn
-    # before it.
+    # A session that already went deep stays there. With one text model this is
+    # just a remembered route; if a second tier returns, a switch would cost
+    # ~100 s of reload plus the prompt cache, and a follow-up ("ok, e il caso
+    # n=3?") is the same job as the turn before it.
     sticky = sticky_get(key)
     if sticky == "deep" and DEEP_ENABLED:
         return "deep", "sticky-deep"
 
     # 0a. an image turn goes to the vision tier even when the client attached
-    #     tools: LFM3-VL handles tools (6/7 on the battery), while neither text
-    #     model can see the picture at all -- before this branch Open WebUI's
-    #     global tool injection sent every image to the MoE, blind. A session
+    #     tools: LFM3-VL handles tools (6/7 on the battery), while bolt cannot see
+    #     the picture at all -- before this branch Open WebUI's global tool
+    #     injection sent every image to the text model, blind. A session
     #     that already ran tools stays where it is: the model that issued the
     #     call is the one that has to read the result back.
     if has_image(msgs) and not has_tool_history(msgs):
@@ -1222,6 +1341,13 @@ def decide(body: dict, headers, client_ip: str) -> tuple[str, str]:
     #    model that has to interpret its own tool results, and the one whose prompt
     #    cache holds the tool schema block).
     if has_tools(body) or has_tool_history(msgs):
+        # 0c. a tool result is in flight: this is the synthesis turn, not another
+        #     planning turn. It goes to the RAG model with the evidence ledger and
+        #     WITHOUT the schemas — a model trained to answer from context does not
+        #     need a tool surface, and the 1.2B tool model was measured answering a
+        #     weather question with `telegram_send_message` when both were visible.
+        if awaiting_tool_answer(msgs) or (SYNTH_AFTER and tool_result_count(msgs) >= SYNTH_AFTER):
+            return "synth", "tool-result"
         # The deep gate is judged on the last user turn, not on the concatenation:
         # Open WebUI sends a long system prompt with the tool surface on every turn,
         # so `text` is always over any length threshold and always mentions HTTP,
@@ -1230,11 +1356,10 @@ def decide(body: dict, headers, client_ip: str) -> tuple[str, str]:
         ask = last_user_text(msgs)
         # ...except the FIRST turn of a session that is plainly a deep reasoning
         # request: Open WebUI attaches the flat tool surface to every request, so
-        # without this branch `auto` would never reach the quality tier at all.
-        # Only on the first turn: once the session is pinned, the branch above
-        # keeps every further turn (tool results included) on the same model.
-        # An image request stays on the vision tier: `bolt` has no vision, and
-        # the deep rule would otherwise swallow the picture.
+        # without this branch `auto` would never reach a higher tier at all.
+        # Dormant while DEEP_ENABLED=0 (bolt is the default), kept for a future
+        # second text model. An image request stays on the vision tier: `bolt`
+        # has no vision, and the deep rule would otherwise swallow the picture.
         if (sticky is None and looks_deep(ask) and not has_tool_history(msgs)
                 and not has_image(msgs)):
             sticky_put(key, "deep")
@@ -1242,34 +1367,30 @@ def decide(body: dict, headers, client_ip: str) -> tuple[str, str]:
             return "deep", "deep-first-turn"
         # A loop that has already issued a call is not re-homed. The decision is
         # made once, at the front of the loop; after that a switch is the most
-        # expensive thing this router can do. Measured on this board: a cold load
-        # is 88-120 s per model (22 s only for the 1 GB fast tier), and switching
-        # also throws away the prompt cache that holds the tool-schema block, so
-        # the next turn re-reads ~1.5 k tokens at ~20 tok/s (~75 s) instead of the
-        # 4-6 s a warm continuation costs. The model that wrote the call is the one
-        # that has to read its result back.
+        # expensive thing this router can do. Bolt is core/persistent so it is not
+        # reloaded, but switching still throws away the prompt cache that holds
+        # the tool-schema block: the next turn re-reads ~1.5 k tokens at 14 tok/s
+        # (~107 s) instead of continuing warm. The model that wrote the call is
+        # the one that has to read its result back.
         if sticky and has_tool_history(msgs):
             return sticky, "sticky-loop"
-        # Mid-chat escalation. A chat whose earlier turns were ordinary ("ciao, che
-        # giorno e' oggi?") is pinned to the MoE, and Open WebUI's tool injection
-        # means the tools branch above owns every later turn: before this, a deep
-        # question on turn 4 could never reach `bolt`, only turn 1 could.
-        # Guarded on all four sides: it must still be the front of a turn (no tool
-        # result in flight -- that model has to read its own result back), no image
-        # (`bolt` is blind), the last user message itself must be the deep one, and
-        # each session may escalate only once, so a TTL expiry cannot start a
-        # bolt <-> MoE swap loop.
+        # Mid-chat escalation. Dormant while DEEP_ENABLED=0; kept for a future
+        # second tier. If it returns, it must stay guarded on all four sides: the
+        # front of a turn (no tool result in flight -- that model has to read its
+        # own result back), no image (`bolt` is blind), the last user message
+        # itself must be the deep one, and one escalation per session so a TTL
+        # expiry cannot start a swap loop.
         if (DEEP_ESCALATE and sticky != "deep" and not has_tool_history(msgs)
                 and not has_image(msgs) and looks_deep(ask) and not deep_seen(key)):
             sticky_put(key, "deep")
             deep_mark(key)
-            log("escalating session %s: %s -> deep for this turn (one cold load, "
-                "~100 s, 2.9 tok/s from here)" % (key[:12], sticky or "cold"))
+            log("escalating session %s: %s -> deep for this turn (2.8 tok/s here)"
+                % (key[:12], sticky or "cold"))
             return "deep", "deep-escalation"
         if sticky and sticky != "tools":
             # First tool turn of a session that started elsewhere: this switch is
             # paid once per session, and it is the last one (sticky-loop holds).
-            log("switching session %s: %s -> tools (one cold load, ~90 s, and the "
+            log("switching session %s: %s -> tools (bolt is already resident; the "
                 "prompt cache is lost)" % (key[:12], sticky))
         sticky_put(key, "tools")
         return "tools", "tools"
@@ -1310,7 +1431,11 @@ def _decide_cold(msgs: list[dict], text: str, body: dict) -> tuple[str, str]:
     if REASON_RE.search(text) and (words > 18 or len(text) > 160):
         return "reason", "reasoning"
 
-    # 4. summarization of a long input
+    # 4. schema-shaped extraction -> the 350M specialist (42 tok/s, on demand)
+    if EXTRACT_RE.search(text) and not has_image(msgs) and "json" in text.lower():
+        return "extract", "extract-json"
+
+    # 4b. summarization of a long input
     if SUMMARY_RE.search(text) and (len(text) > 2500 or words > 400):
         return "reason", "summarize-long"
 
@@ -1343,7 +1468,7 @@ def _decide_cold(msgs: list[dict], text: str, body: dict) -> tuple[str, str]:
     if sem_route and score >= SEM_THRESHOLD and margin >= SEM_MIN_MARGIN:
         return sem_route, "semantic(%.2f/%.2f)" % (score, margin)
 
-    # 8. default: the MoE text workhorse (8.4B weights, 1.1B active, 10.7 tok/s)
+    # 8. default: the text workhorse (bolt, 5.74 GiB dense, 2.8 tok/s)
     return DEFAULT_ROUTE, "default"
 
 
@@ -1461,14 +1586,118 @@ class Handler(BaseHTTPRequestHandler):
                                      allowed)
 
             t0 = time.time()
+            msgs = body.get("messages") or []
+            question = last_user_text(msgs)
             route, why = decide(body, self.headers, self.address_string())
             model = ROUTE_MODEL.get(route, ROUTE_MODEL["assistant"])
             body["model"] = model
+            # The synthesis turn was decided from the history before the knobs ran;
+            # tell apply_route_knobs through the route itself (it strips the schemas).
             body = apply_route_knobs(body, route)
-            if route != "fast":
+            if route not in ("fast", "synth", "extract"):
                 body = add_stop_markers(normalize_reasoning(body))
             if route == "fast":
                 body = keep_language(body)
+
+            client_stream = bool(body.get("stream"))
+            items = []
+            if GROUNDING and route in ("synth", "tools", "assistant", "reason", "rag"):
+                items = G.evidence_items(msgs)[:GROUNDING_MAX_ITEMS]
+            if route in ("assistant", "reason") and GROUNDING and not items and not has_tools(body):
+                # No tool surface and no evidence: this is the closed-book case that
+                # produced the Gerry Scotti answers. A prompt note alone was not
+                # enough (measured: the 1.7B invented "politico del PD, nato nel
+                # 1885" with the note appended as a system message — this template
+                # ignores a system turn after the user one). So the note goes FIRST,
+                # and a question about a named entity with no tool surface is
+                # answered with a deterministic refusal instead of a model call.
+                if STRICT_FACTS and has_proper_noun(question) and "?" in question:
+                    return self._refuse(path, model, route, why, elapsed=0.0,
+                                        stream=bool(body.get("stream")))
+                body["messages"] = [{"role": "system", "content": (
+                    "Non hai documenti né risultati di ricerca per questa domanda. "
+                    "Se la risposta richiede un fatto verificabile, dichiara che non "
+                    "puoi verificarlo e suggerisci di cercarlo; non inventare date, "
+                    "nomi, cifre o fonti.")}] + list(body.get("messages") or [])
+            if route == "synth" and items:
+                # The RAG model was trained on "context + question" in ONE user
+                # turn, not on a trailing system message: with the note appended
+                # after the history it answered from its own memory (measured:
+                # Gerry Scotti's birth town from training data, 3/12 claims
+                # supported). Rebuild a compact turn instead of forwarding the
+                # raw tool JSON — fewer tokens, less context rot, and the shape
+                # the model actually saw during fine-tuning.
+                prior = [m for m in (body.get("messages") or [])
+                         if m.get("role") == "user" and isinstance(m.get("content"), str)]
+                follow = ""
+                if len(prior) > 1:
+                    follow = ("\nDomanda precedente: %s" % prior[-2]["content"][:400])
+                body["messages"] = [
+                    {"role": "system", "content": (
+                        "Rispondi SOLO usando il contesto fornito. Ogni frase che afferma "
+                        "un fatto, un numero, una data o un nome deve finire con la "
+                        "citazione [S#] dell'evidenza da cui viene. Rispondi in modo "
+                        "completo: se la domanda chiede più dati e il contesto li contiene, "
+                        "riportali tutti; se la domanda chiede un dato che il contesto non "
+                        "contiene, dichiara esplicitamente che non è indicato. Se serve un "
+                        "calcolo, fallo "
+                        "sui numeri del contesto. Rispondi nella stessa lingua della "
+                        "domanda (italiano per una domanda italiana).")},
+                    {"role": "user", "content": (
+                        "Usa il seguente contesto per rispondere alla domanda.\n\n"
+                        "%s\n\nDomanda: %s%s" % (G.evidence_block(items), question, follow))},
+                ]
+                # Buffer the answer so the verifier can act on it; the client still
+                # gets SSE (see _forward) if that is what it asked for.
+                body["stream"] = False
+                log("synth: %d evidence items, compact turn, verification on"
+                    % len(items))
+            elif route == "tools" and has_tools(body):
+                forced = None
+                if TOOL_FORCE and not has_tool_history(msgs):
+                    forced = force_tool(body.get("tools") or [], question)
+                if forced:
+                    # Measured on this board, 3 runs per case, temperature 0:
+                    #   * four schemas + tool_choice=function -> wrong tool
+                    #     (telegram for the weather), the forcing is advisory;
+                    #   * the forced schema ALONE -> 5/5 on a single-intent
+                    #     question, but 0/3 on "cerca e poi mandamelo", where the
+                    #     model declines a job it cannot finish;
+                    #   * forced schema + the one other relevant tool -> 3/3 on
+                    #     weather, memory and vector, 3/3 web_search on the
+                    #     two-step prompt.
+                    # So: the forced tool plus its nearest neighbour, temperature
+                    # 0 (the model card's setting for calls) and a 192-token cap.
+                    # A system nudge was tried and is worse: appended after the
+                    # user turn it derails this chat template (0/5).
+                    tools_all = body.get("tools") or []
+                    if TOOLS_DYNAMIC:
+                        kept, _ = G.select_tools(tools_all, question, embed, 2, {forced})
+                    else:
+                        kept = tools_all
+                    # Order is not cosmetic: this template emits a call for the
+                    # FIRST tool when the choice is ambiguous. Measured, 3/3 vs
+                    # 0/3 on the same weather question with the forced schema
+                    # first or second.
+                    kept = sorted(kept, key=lambda t: 0 if ((t.get("function") or t)
+                                                            .get("name") == forced) else 1)
+                    body["tools"] = kept
+                    body["tool_choice"] = {"type": "function",
+                                           "function": {"name": forced}}
+                    body["temperature"] = 0
+                    body["max_tokens"] = 192
+                    body["max_completion_tokens"] = 192
+                    log("forced tool_choice=%s, %d-schema surface, temp 0"
+                        % (forced, len(kept)))
+                elif TOOLS_DYNAMIC:
+                    used = tool_names_used(msgs)
+                    kept, dropped = G.select_tools(body.get("tools") or [], question, embed,
+                                                   TOOLS_MAX, used)
+                    if dropped:
+                        body["tools"] = kept
+                        log("tool surface: kept %d/%d schemas, dropped %s"
+                            % (len(kept), len(kept) + len(dropped), ", ".join(dropped[:6])))
+
             elapsed = (time.time() - t0) * 1000.0
             bump(route)
             log("route=%s model=%s by=%s budget=%s max_tokens=%s %.0fms"
@@ -1477,14 +1706,57 @@ class Handler(BaseHTTPRequestHandler):
             if DEBUG_BODY:
                 log("forwarded: %s" % json.dumps(body, ensure_ascii=False)[:2000])
             return self._forward(json.dumps(body).encode(), path, model, route, why, elapsed,
-                                 body.get("reasoning_budget_tokens"), allowed)
+                                 body.get("reasoning_budget_tokens"), allowed,
+                                 verify_items=(items if (VERIFY and route == "synth") else None),
+                                 question=question, client_stream=client_stream)
 
         # everything else: transparent
         return self._forward(raw, path, "passthrough", "passthrough", "passthrough", 0.0)
 
+    def _refuse(self, path: str, model: str, route: str, why: str, elapsed: float,
+                stream: bool):
+        """Deterministic refusal for a factual question with no evidence at all.
+
+        No model is called. It is the only way to guarantee that "chi è X?" with
+        no tool surface cannot be answered from a 1.2B model's memory — measured
+        twice, with the instruction in the prompt and even with tool results in
+        other turns, it answers confidently and wrongly.
+        """
+        text = ("Non posso verificare questa informazione: in questa richiesta non ci "
+                "sono risultati di ricerca o documenti da citare. Attiva il tool "
+                "web_search (o ripeti la domanda con i tool abilitati) e rispondo con "
+                "le fonti. Preferisco dirti che non lo so piuttosto che inventarlo.")
+        payload = {"id": "chatcmpl-router-refusal", "object": "chat.completion",
+                   "created": int(time.time()), "model": model,
+                   "choices": [{"index": 0, "finish_reason": "stop",
+                                "message": {"role": "assistant", "content": text}}],
+                   "usage": {"prompt_tokens": 0, "completion_tokens": 0,
+                             "total_tokens": 0}}
+        data = json.dumps(payload, ensure_ascii=False).encode()
+        log("route=%s model=%s by=%s refused: named entity, no evidence" % (route, model, why))
+        if stream:
+            data = self._sse_bytes(data, model)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self._route_headers(route, model, why, elapsed, None,
+                                {"X-Verify": "refused"})
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.close_connection = True
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self._route_headers(route, model, why, elapsed, None, {"X-Verify": "refused"})
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     # -- proxying --------------------------------------------------------------
     def _forward(self, raw: bytes, path: str, model: str, route: str, why: str, ms: float,
-                 budget=None, allowed: set | None = None):
+                 budget=None, allowed: set | None = None, verify_items=None,
+                 question: str = "", client_stream: bool = False):
         conn, headers = self._upstream("POST", path)
         try:
             conn.request("POST", path, body=raw, headers=headers)
@@ -1494,18 +1766,20 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(502, {"error": {"message": "llama-swap unreachable: %s" % exc,
                                               "type": "upstream_error"}})
 
-        self.send_response(resp.status)
         ctype = resp.getheader("Content-Type", "application/json")
-        self.send_header("Content-Type", ctype)
-        self.send_header("X-Route", route)
-        self.send_header("X-Route-Model", model)
-        self.send_header("X-Route-By", why)
-        self.send_header("X-Route-Ms", "%.1f" % ms)
-        if budget is not None:
-            self.send_header("X-Route-Budget", str(budget))
-        self.send_header("X-Accel-Buffering", "no")
         streaming = "text/event-stream" in ctype or resp.getheader("Transfer-Encoding") == "chunked"
-        if streaming:
+        if streaming and not verify_items:
+            # Pure relay, byte-identical: nothing to check (no ledger, or the
+            # client pinned a model).
+            self.send_response(resp.status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("X-Route", route)
+            self.send_header("X-Route-Model", model)
+            self.send_header("X-Route-By", why)
+            self.send_header("X-Route-Ms", "%.1f" % ms)
+            if budget is not None:
+                self.send_header("X-Route-Budget", str(budget))
+            self.send_header("X-Accel-Buffering", "no")
             # connection-close framing: simplest reliable way to relay SSE verbatim
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
@@ -1531,9 +1805,171 @@ class Handler(BaseHTTPRequestHandler):
         conn.close()
         if allowed is not None:
             data = self._repair_json(data, allowed)
+
+        extra = {}
+        if verify_items is not None:
+            data = self._best_sample(data, raw, path, verify_items)
+            data, extra = self._verify_payload(data, verify_items, question, model, path)
+            log("verify=%s ratio=%s claims=%s"
+                % (extra.get("X-Verify", "-"), extra.get("X-Verify-Ratio", "-"),
+                   extra.get("X-Verify-Claims", "-")))
+
+        if client_stream and not streaming:
+            # The answer was buffered so it could be verified; hand the client the
+            # SSE it asked for instead of a JSON body it cannot parse. One text
+            # delta per line keeps the renderer smooth without pretending to be a
+            # token stream.
+            body = self._sse_bytes(data, model)
+            self.send_response(resp.status)
+            self.send_header("Content-Type", "text/event-stream")
+            self._route_headers(route, model, why, ms, budget, extra)
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.close_connection = True
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        self.send_response(resp.status)
+        self.send_header("Content-Type", ctype)
+        self._route_headers(route, model, why, ms, budget, extra)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def _route_headers(self, route, model, why, ms, budget, extra):
+        self.send_header("X-Route", route)
+        self.send_header("X-Route-Model", model)
+        self.send_header("X-Route-By", why)
+        self.send_header("X-Route-Ms", "%.1f" % ms)
+        if budget is not None:
+            self.send_header("X-Route-Budget", str(budget))
+        for key, value in (extra or {}).items():
+            self.send_header(key, str(value))
+        self.send_header("X-Accel-Buffering", "no")
+
+    def _best_sample(self, data: bytes, raw: bytes, path: str, items) -> bytes:
+        """Draw SYNTH_SAMPLES-1 more answers and keep the best-supported one."""
+        if SYNTH_SAMPLES <= 1:
+            return data
+        try:
+            first = json.loads(data or b"{}")
+            first_text = first["choices"][0]["message"].get("content") or ""
+        except Exception:
+            return data
+        best, best_key = data, (0, 0.0)
+        r = G.verify(first_text, items, embed, VERIFY_MIN)
+        best_key = (r["supported"], r["ratio"])
+        for _ in range(SYNTH_SAMPLES - 1):
+            conn, headers = self._upstream("POST", path)
+            try:
+                conn.request("POST", path, body=raw, headers=headers)
+                resp = conn.getresponse()
+                candidate = resp.read()
+                text = json.loads(candidate)["choices"][0]["message"].get("content") or ""
+                r = G.verify(text, items, embed, VERIFY_MIN)
+                key = (r["supported"], r["ratio"])
+                if key > best_key:
+                    best, best_key = candidate, key
+            except Exception as exc:
+                log("extra sample failed: %s" % exc)
+            finally:
+                conn.close()
+        log("self-consistency: kept %d/%d supported" % best_key)
+        return best
+
+    def _verify_payload(self, data: bytes, items, question: str, model: str, path: str):
+        """Check the answer against the ledger, one bounded repair, then a caveat.
+
+        This is where the stack stops trusting the prose: `verify` returns the
+        sentences that no evidence supports. A repair turn is allowed only once
+        (a loop here would double the latency of every bad answer), and if the
+        rewrite is still ungrounded the client gets the answer with an explicit
+        warning instead of a confident fabrication.
+        """
+        try:
+            payload = json.loads(data or b"{}")
+            message = payload["choices"][0]["message"]
+            content = message.get("content") or ""
+        except Exception:
+            return data, {}
+        if message.get("tool_calls") or not str(content).strip():
+            return data, {"X-Verify": "skipped"}
+        result = G.verify(content, items, embed, VERIFY_MIN)
+        extra = {"X-Verify": "pass" if result["ratio"] >= VERIFY_MIN_RATIO else "fail",
+                 "X-Verify-Ratio": "%.2f" % result["ratio"],
+                 "X-Verify-Claims": "%d/%d" % (result["supported"], result["total"])}
+        if (result["ratio"] < VERIFY_MIN_RATIO and result["unsupported"]
+                and (result["total"] - result["supported"]) >= 2):
+            if VERIFY_REPAIR:
+                rewritten = self._repair_answer(question, content, items,
+                                                result["unsupported"], model, path)
+                if rewritten:
+                    second = G.verify(rewritten, items, embed, VERIFY_MIN)
+                    content, result = rewritten, second
+                    extra["X-Verify"] = "repaired"
+                    extra["X-Verify-Ratio"] = "%.2f" % second["ratio"]
+                    extra["X-Verify-Claims"] = "%d/%d" % (second["supported"], second["total"])
+            missing = result["total"] - result["supported"]
+            if missing >= 2 and result["ratio"] < VERIFY_MIN_RATIO:
+                content = (str(content).rstrip() +
+                           "\n\n> ⚠️ Verifica automatica: %d di %d frasi non trovano conferma "
+                           "nelle fonti di questa risposta. Trattale come non verificate."
+                           % (missing, result["total"]))
+                extra["X-Verify"] = "caveat"
+        message["content"] = content
+        payload["choices"][0]["message"] = message
+        return json.dumps(payload, ensure_ascii=False).encode(), extra
+
+    def _repair_answer(self, question: str, answer: str, items, unsupported, model: str,
+                       path: str):
+        body = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": G.grounding_note(items)},
+                {"role": "user", "content": question or "Rispondi usando solo le evidenze."},
+                {"role": "assistant", "content": answer},
+                {"role": "user", "content": G.repair_note(unsupported, items)},
+            ],
+            "temperature": SYNTH_TEMPERATURE,
+            "max_tokens": SYNTH_MIN_TOKENS,
+            "stream": False,
+        }
+        conn, headers = self._upstream("POST", path)
+        try:
+            conn.request("POST", path, body=json.dumps(body).encode(), headers=headers)
+            resp = conn.getresponse()
+            payload = json.loads(resp.read() or b"{}")
+            return (payload["choices"][0]["message"].get("content") or "").strip() or None
+        except Exception as exc:
+            log("repair turn failed: %s" % exc)
+            return None
+        finally:
+            conn.close()
+
+    def _sse_bytes(self, data: bytes, model: str) -> bytes:
+        try:
+            payload = json.loads(data or b"{}")
+            content = payload["choices"][0]["message"].get("content") or ""
+            ident = payload.get("id") or "chatcmpl-router"
+            created = payload.get("created") or int(time.time())
+        except Exception:
+            return b"data: [DONE]\n\n"
+        chunk_id = ident
+
+        def event(delta, finish=None):
+            return b"data: " + json.dumps(
+                {"id": chunk_id, "object": "chat.completion.chunk", "created": created,
+                 "model": model,
+                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]},
+                ensure_ascii=False).encode() + b"\n\n"
+
+        out = [event({"role": "assistant", "content": ""})]
+        for start in range(0, len(content), 60):
+            out.append(event({"content": content[start:start + 60]}))
+        out.append(event({}, "stop"))
+        out.append(b"data: [DONE]\n\n")
+        return b"".join(out)
 
     def _repair_json(self, data: bytes, allowed: set) -> bytes:
         """Non-streaming: `content` holding a text tool call becomes `tool_calls`.

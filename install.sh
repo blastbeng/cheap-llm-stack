@@ -17,7 +17,6 @@
 #   sudo ./install.sh --skip-build     # reuse the existing llama.cpp build
 #   sudo ./install.sh --tune           # also apply sysctl/IO/CPU tuning
 #   sudo ./install.sh --prune-models   # delete GGUFs that are not part of the stack
-#   sudo ./install.sh --with-quality   # also fetch the opt-in Nemotron quality tier
 #   sudo ./install.sh --dry-run        # print actions, change nothing
 #
 # Environment overrides:
@@ -51,7 +50,6 @@ SKIP_APT=0
 DO_TUNE=0
 DRY_RUN=0
 PRUNE_MODELS=0
-WITH_QUALITY=0
 for arg in "$@"; do
     case "${arg}" in
         --skip-build)   SKIP_BUILD=1 ;;
@@ -59,7 +57,6 @@ for arg in "$@"; do
         --no-apt)       SKIP_APT=1 ;;
         --tune)         DO_TUNE=1 ;;
         --prune-models) PRUNE_MODELS=1 ;;
-        --with-quality) WITH_QUALITY=1 ;;
         --dry-run)      DRY_RUN=1 ;;
         -h|--help)      sed -n '2,30p' "$0"; exit 0 ;;
         *) echo "unknown option: ${arg}" >&2; exit 2 ;;
@@ -221,23 +218,21 @@ fetch() { # repo remote_file local_file
         "${HF_BASE}/${repo}/resolve/main/${remote}" -o "${out}"
 }
 
-# Five models plus one mmproj, nothing else. The list is also the prune whitelist
-# (--prune-models), together with SPARE_MODELS below.
+# Six models plus one mmproj, nothing else: the whole pipeline is small.
+# The list is also the prune whitelist (--prune-models), together with
+# SPARE_MODELS below. Moon-Beam (5.0 GB) and Nemotron-Bolt (5.8 GB) were
+# removed on 30 Nov 2026: a single 7.5B text model could not answer facts
+# without inventing them, and it was 5x slower than the 1.2B specialists.
 REQUIRED_MODELS=(
-    "Qwen3-Embedding-0.6B-Q8_0.gguf"       # embedding-model    (mandatory, always on)
-    "LFM3-1.7B-QAD-Q4_0.gguf"              # router             (fast tier: chitchat / one-liners)
-    "Moon-Beam-8B-A1B-IQ4_XS.gguf"         # reasoner           (default + tool calling)
+    "Qwen3-Embedding-0.6B-Q8_0.gguf"       # embedding-model    (routing + RAG, always on)
+    "LFM3-1.7B-QAD-Q4_0.gguf"              # chat               (fast tier: chitchat / one-liners)
+    "LFM2-1.2B-Tool-Q4_0.gguf"             # tool               (emits tool calls, 14 tok/s)
+    "Qwen3-1.7B-Q4_K_M.gguf"               # rag                (grounded synthesis, 7.3 tok/s)
+    "Qwen3-4B-Instruct-2507-Q4_K_M.gguf"   # deep               (opt-in precision, 3.4 tok/s)
+    "LFM2-350M-Extract-Q4_0.gguf"          # extract            (JSON from text, 42 tok/s)
     "LFM3-VL-2B-QAD-Q4_0.gguf"             # vision             (images / OCR)
     "mmproj-LFM3-VL-2B-Q8_0.gguf"          # vision projector
 )
-# Opt-in quality tier (5.74 GiB, 2.91 tok/s): fetched only with --with-quality, and
-# added to the prune whitelist only then.
-QUALITY_MODELS=(
-    "Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf"    # bolt / quality / deep
-)
-if [ "${WITH_QUALITY}" = 1 ]; then
-    REQUIRED_MODELS+=("${QUALITY_MODELS[@]}")
-fi
 
 # Kept if present, never downloaded: the documented long-context alternative
 # (README, "Re-evaluation, 28 Nov 2026"). 1.2 GiB, and --prune-models must not
@@ -252,28 +247,33 @@ if [ "${SKIP_MODELS}" = 0 ]; then
     # mandatory: always-on embedding model (Qwen3-Embedding-0.6B, 1024 dims)
     fetch "Qwen/Qwen3-Embedding-0.6B-GGUF" "Qwen3-Embedding-0.6B-Q8_0.gguf"
 
-    # fast tier: greetings, one-liners, short translations. LFM3-1.7B decodes at the
-    # same 10.1 tok/s as the 8B MoE with 1.8x its prefill and 1 GB of weights, so it
-    # is the whole fast tier: the 0.6B it replaced kept nothing but 0.64 GB of disk.
+    # fast tier: greetings, one-liners, short translations. LFM3-1.7B decodes at
+    # ~10 tok/s with 1.8x the prefill of the retired 8B MoE and 1 GB of weights, so
+    # it is the whole fast tier.
     fetch "LiquidAI/LFM3-1.7B-GGUF" "LFM3-1.7B-QAD-Q4_0.gguf"
 
-    # text workhorse + tool calling: Moon-Beam-8B-A1B, bailingmoe3 7.89B total /
-    # 1.3B active per token, IQ4_XS. 9/9 on the 9-case tool battery against 8/9 for
-    # LFM2.5-8B-A1B Q4_0, and faster end to end (7.6-11.3 s per call vs 16.6-18.3 s)
-    # because it thinks less. Same sparse shape, so the RAM envelope is unchanged.
-    fetch "tablinum/Moon-Beam-8B-A1B-GGUF" "Moon-Beam-8B-A1B-IQ4_XS.gguf"
+    # the two halves of the agent loop, both 1.2B/Q4_0 (664 MB, 14 tok/s):
+    #   Tool  emits one native tool call, non-thinking, greedy;
+    #   RAG   answers only from the context it is given (the [S#] evidence pack).
+    # The router switches between them per turn; they are aliases of the old
+    # `bolt`/`reasoner` ids so existing client configs keep working.
+    fetch "LiquidAI/LFM2-1.2B-Tool-GGUF" "LFM2-1.2B-Tool-Q4_0.gguf"
+    # synthesis: Qwen3-1.7B with thinking disabled. LFM2-1.2B-RAG was faster
+    # (14 tok/s) but on the grounded battery it mis-bound entities and refused
+    # arithmetic; see README, "Synthesis".
+    fetch "Qwen/Qwen3-1.7B-GGUF" "Qwen3-1.7B-Q4_K_M.gguf"
+    # opt-in `deep` tier, loaded on demand only.
+    fetch "bartowski/Qwen_Qwen3-4B-Instruct-2507-GGUF" "Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
+
+    # 350M extraction specialist: schema-shaped JSON from a short text at 42 tok/s,
+    # on demand (0.21 GB). Arithmetic is not a model here — the 350M Math model
+    # garbles Italian, so numbers belong to a tool.
+    fetch "LiquidAI/LFM2-350M-Extract-GGUF" "LFM2-350M-Extract-Q4_0.gguf"
 
     # single vision model: descriptions, OCR, tables. Same transcript as Qwen3-VL-2B
     # in 24 s vs 113 s, at 1.25 GB instead of 2.4 GB.
     fetch "LiquidAI/LFM3-VL-2B-GGUF" "LFM3-VL-2B-QAD-Q4_0.gguf"
     fetch "LiquidAI/LFM3-VL-2B-GGUF" "mmproj-LFM3-VL-2B-Q8_0.gguf"
-
-    # opt-in quality tier: Nemotron-3.5-Bolt-E4B (gemma4, dense per token). Measured
-    # 2.91 tok/s and 5.74 GiB, so it swaps with the MoE instead of coexisting; it
-    # is not the default and `auto` does not reach it (ROUTER_DEEP_TIER=0).
-    if [ "${WITH_QUALITY}" = 1 ]; then
-        fetch "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB" "Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf"
-    fi
 else
     log "Skipping model downloads (--skip-models)"
 fi

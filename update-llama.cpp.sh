@@ -88,12 +88,12 @@ warm_stack() {
     # Warm the model the battery is about to use. The router does this too when it
     # sees llama-swap come back, and whoever gets there first does the load:
     # llama-swap queues the second request. Without a warm-up the first battery
-    # case measures the MoE load, not the build — measured 93 s for the first tool
+    # case measures the model load, not the build — measured 93 s for the first tool
     # case after an update against 17 s for the ones that follow.
     curl -fsS --max-time 900 -X POST -H 'content-type: application/json' \
-        -d '{"model":"reasoner","messages":[{"role":"user","content":"ok"}],"max_tokens":1,"reasoning_budget_tokens":0}' \
+        -d '{"model":"rag","messages":[{"role":"user","content":"ok"}],"max_tokens":1,"reasoning_budget_tokens":0}' \
         "http://127.0.0.1:${LLAMA_SWAP_PORT}/v1/chat/completions" >/dev/null 2>&1 \
-        || warn "warm-up of reasoner failed: the battery starts against a cold model"
+        || warn "warm-up of rag failed: the battery starts against a cold model"
 }
 
 backup_build() {
@@ -192,7 +192,7 @@ if ! curl -fsS --max-time 5 "${ROUTER_URL}/health" >/dev/null 2>&1; then
     die "build ${target} is installed but unverified; check systemctl status llm-router"
 fi
 
-log "warming reasoner for the battery"
+log "warming rag for the battery"
 warm_stack
 log "verifying tool calling on ${target} (${VERIFY_CASES}; ~2 min, all models warm)"
 if ! verify_tools; then

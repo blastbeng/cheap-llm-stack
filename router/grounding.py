@@ -1,0 +1,325 @@
+"""Evidence ledger and claim verification for the router.
+
+The router used to trust the model to "answer from the tool result". Two text
+models in a row (Moon-Beam, Nemotron-Bolt) showed that a 1-8B model on this
+board will happily answer a fact it never read, or read a number and write a
+different one. Prompt-level grounding is not a guarantee, so this module makes
+it structural:
+
+  * `evidence_items()` turns the `role: tool` messages of a conversation into a
+    numbered ledger ([S1], [S2], ...) that is injected in front of the model;
+  * `verify()` checks the answer back against that ledger, sentence by
+    sentence, with three cheap signals: embedding similarity against the best
+    evidence sentence, every number in the claim must appear in that evidence,
+    and a capitalized token may not appear out of nowhere;
+  * `repair_note()` builds the one retry prompt that asks for the flagged
+    sentences to be rewritten from the evidence or dropped.
+
+Nothing here is a model: it runs in milliseconds on the already-resident
+embedding model and cannot itself hallucinate a fact. That is the point — a
+second LLM judging the first is how error cascades happen (arXiv 2606.07937).
+"""
+
+from __future__ import annotations
+
+import json
+import re
+
+CITATION_RE = re.compile(r"\[S(\d{1,3})\]")
+NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)*")
+WORD_RE = re.compile(r"[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ'’-]{2,}")
+SENTENCE_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+URL_RE = re.compile(r"https?://[^\s\"'<>]+")
+
+# Lines shorter than this are chrome ("Home", "Menu", "3 results"), not evidence.
+MIN_EVIDENCE_CHARS = 40
+MAX_EVIDENCE_ITEMS = 24
+MAX_EVIDENCE_CHARS = 32000
+# A claim shorter than this is a connective ("Ecco cosa ho trovato:"), not a fact.
+MIN_CLAIM_CHARS = 20
+
+
+def _text_of(content) -> str:
+    """OpenAI message content is a string or a list of typed parts."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        out = []
+        for part in content:
+            if isinstance(part, dict):
+                if isinstance(part.get("text"), str):
+                    out.append(part["text"])
+            elif isinstance(part, str):
+                out.append(part)
+        return "\n".join(out)
+    return "" if content is None else str(content)
+
+
+def _walk_strings(value, depth: int = 0):
+    """Yield every string leaf of a tool result, whatever JSON shape it has."""
+    if depth > 6:
+        return
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _walk_strings(item, depth + 1)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _walk_strings(item, depth + 1)
+
+
+def tool_text(message: dict) -> str:
+    """Flatten a tool message to plain text, keeping URLs and field names.
+
+    A tool result is often `{"results": [{"title": ..., "url": ..., "snippet":
+    ...}]}`. Dropping the keys loses "url:" as a signal, so objects are
+    flattened as `key: value` rather than values alone.
+    """
+    content = message.get("content")
+    raw = _text_of(content)
+    if raw.lstrip().startswith(("{", "[")):
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            return raw
+        lines = []
+        for leaf in _walk_strings(parsed):
+            leaf = " ".join(leaf.split())
+            if leaf:
+                lines.append(leaf)
+        return "\n".join(lines)
+    return raw
+
+
+def evidence_items(messages: list[dict]) -> list[dict]:
+    """Build the [S#] ledger from tool results, newest last.
+
+    One item per meaningful line, so a claim can be tied to a specific
+    sentence instead of a 6 kB blob. `source` keeps the first URL seen in the
+    same tool message, which is what a citation footer needs.
+    """
+    items: list[dict] = []
+    for message in messages:
+        if message.get("role") != "tool":
+            continue
+        text = tool_text(message)
+        source = ""
+        found = URL_RE.search(text)
+        if found:
+            source = found.group(0).rstrip(".,);")
+        for line in text.splitlines():
+            line = " ".join(line.split())
+            if len(line) < MIN_EVIDENCE_CHARS:
+                continue
+            # A bare URL is the source of the item, not a fact: keeping it makes
+            # the ledger longer and lets a claim "match" the address instead of
+            # the sentence that supports it.
+            if URL_RE.fullmatch(line):
+                continue
+            if len(line) > 1200:
+                line = line[:1200]
+            items.append({"id": "S%d" % (len(items) + 1), "text": line, "source": source})
+            if len(items) >= MAX_EVIDENCE_ITEMS:
+                return items
+    # Budget is counted on the rendered block, not on item count: 24 snippets of
+    # 1.2 kB would still be a 28 kB prompt on a board that prefills at 40 tok/s.
+    keep, used = [], 0
+    for item in items:
+        used += len(item["text"])
+        if used > MAX_EVIDENCE_CHARS:
+            break
+        keep.append(item)
+    return keep
+
+
+def evidence_block(items: list[dict]) -> str:
+    # The source URL is deliberately NOT shown to the model: it copied the
+    # "— fonte: ..." suffix into its answers (measured on the multihop case).
+    # The ledger keeps it for the verifier and for the client footer.
+    return "\n".join("[%s] %s" % (item["id"], item["text"]) for item in items)
+
+
+def grounding_note(items: list[dict]) -> str:
+    return (
+        "EVIDENZE DISPONIBILI (unico materiale attendibile per questa risposta):\n"
+        "%s\n\n"
+        "REGOLE: ogni frase che afferma un fatto, un numero, una data o un nome "
+        "deve finire con la citazione dell'evidenza da cui viene, per esempio "
+        "[S2]. Non usare conoscenza tua: se un dato non compare nelle evidenze, "
+        "scrivi che non è disponibile. Non inventare cifre: riporta solo quelle "
+        "presenti. Rispondi nella lingua dell'utente."
+    ) % evidence_block(items)
+
+
+def claims(answer: str) -> list[str]:
+    """Split an answer into candidate factual sentences.
+
+    Markdown headings, table separators, list bullets with no verb and the
+    citation footer are dropped: they carry no claim to verify, and counting
+    them would make the verifier look worse than it is.
+    """
+    out = []
+    for chunk in SENTENCE_RE.split(answer or ""):
+        text = " ".join(chunk.split())
+        text = text.lstrip("#*-•> ").strip()
+        if len(text) < MIN_CLAIM_CHARS:
+            continue
+        if text.endswith("?") or text.endswith(":"):
+            continue
+        if set(text) <= set("-| :"):
+            continue
+        out.append(text)
+    return out
+
+
+def _numbers(text: str) -> set[str]:
+    # 1.250 and 1250 are the same number for this check; 1,5 and 1.5 too.
+    return {n.replace(".", "").replace(",", "") for n in NUMBER_RE.findall(text)}
+
+
+def _capitalized(text: str) -> set[str]:
+    stop = {"Il", "La", "Lo", "Le", "Gli", "I", "Un", "Una", "Uno", "E", "Ed", "O",
+            "Ma", "Se", "Non", "Nel", "Nella", "Per", "Con", "Da", "Del", "Della",
+            "The", "A", "An", "And", "Or", "But", "In", "On", "Of", "To", "It"}
+    return {w for w in WORD_RE.findall(text) if w[:1].isupper() and w not in stop}
+
+
+def _best(claim: str, items: list[dict], vectors: list[list[float]], claim_vec: list[float]):
+    best, best_score = None, -1.0
+    for item, vec in zip(items, vectors):
+        score = _cosine(claim_vec, vec)
+        if score > best_score:
+            best, best_score = item, score
+    return best, best_score
+
+
+def _cosine(a: list[float], b: list[float]) -> float:
+    if not a or not b:
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    na = sum(x * x for x in a) ** 0.5
+    nb = sum(y * y for y in b) ** 0.5
+    return dot / (na * nb) if na and nb else 0.0
+
+
+def verify(answer: str, items: list[dict], embed_fn, threshold: float = 0.55) -> dict:
+    """Check every claim against the ledger.
+
+    Returns `{"total", "supported", "unsupported": [claim...], "ratio"}`.
+    `ratio` is the supported share, so a caller can gate on it. The checks are
+    deliberately conservative: a claim whose numbers or proper nouns are absent
+    from its best evidence sentence is unsupported even when the embedding
+    similarity is high, because paraphrase similarity does not notice a wrong
+    date — which is exactly the failure this stack kept shipping.
+    """
+    claims_ = claims(answer)
+    if not claims_:
+        return {"total": 0, "supported": 0, "unsupported": [], "ratio": 1.0}
+    if not items:
+        return {"total": len(claims_), "supported": 0, "unsupported": claims_, "ratio": 0.0}
+
+    texts = [item["text"] for item in items]
+    vectors = embed_fn(texts)
+    claim_vectors = embed_fn(claims_)
+    # A sentence often combines two snippets ("nato il 7 agosto [S1]; deputato
+    # dal 1992 [S2]"), so the best single sentence is the wrong yardstick: on a
+    # correct answer the verifier flagged 2 of 3 sentences. The whole ledger is
+    # a second, looser support path — numbers and names still have to appear in
+    # it, which is what catches a wrong date even when the paraphrase matches.
+    block = " ".join(texts)
+    block_vec = embed_fn([block])[0]
+    supported, unsupported = 0, []
+    for claim, vec in zip(claims_, claim_vectors):
+        best, score = _best(claim, items, vectors, vec)
+        ok = score >= threshold or _cosine(vec, block_vec) >= (threshold - 0.1)
+        if ok:
+            # The citation marker is not a fact: "[S1]" contributed the number
+            # 1 to the check and made a correct sentence look unsupported.
+            bare = CITATION_RE.sub(" ", claim)
+            haystack = (block + " " + " ".join(i["source"] for i in items)).lower()
+            missing_numbers = {n for n in _numbers(bare) if n and n not in haystack}
+            if missing_numbers:
+                ok = False
+            if ok:
+                # A name that is nowhere in the evidence is the classic invented
+                # detail ("ha condotto La Ruota della Fortuna" when it was not
+                # there). Allow it only if most proper nouns do occur.
+                names = _capitalized(bare)
+                if names:
+                    present = {n for n in names if n.lower() in haystack}
+                    ok = len(present) >= max(1, len(names) - 1)
+        if ok:
+            supported += 1
+        else:
+            unsupported.append(claim)
+    return {"total": len(claims_), "supported": supported,
+            "unsupported": unsupported,
+            "ratio": supported / float(len(claims_))}
+
+
+def repair_note(unsupported: list[str], items: list[dict]) -> str:
+    flagged = "\n".join("- %s" % c for c in unsupported[:6])
+    return (
+        "La risposta precedente contiene frasi non supportate dalle evidenze:\n"
+        "%s\n\n"
+        "Riscrivila per intero usando SOLO le evidenze qui sotto. Ogni frase "
+        "fattuale deve citare [S#]. Elimina i dettagli che non trovi, non "
+        "sostituirli con altri. Se la risposta non è nelle evidenze, dillo in "
+        "una frase.\n\n%s"
+    ) % (flagged, evidence_block(items))
+
+
+def citation_count(answer: str) -> int:
+    return len(CITATION_RE.findall(answer or ""))
+
+
+def tool_blurb(tool: dict) -> str:
+    """Short text used to embed a tool schema for dynamic selection."""
+    fn = tool.get("function") if isinstance(tool, dict) else None
+    fn = fn or (tool or {})
+    name = str(fn.get("name") or "")
+    desc = str(fn.get("description") or "")
+    params = fn.get("parameters") or {}
+    props = params.get("properties") if isinstance(params, dict) else None
+    keys = " ".join(list(props)[:8]) if isinstance(props, dict) else ""
+    return ("%s %s %s" % (name, desc, keys)).strip()
+
+
+def select_tools(tools: list, text: str, embed_fn, keep: int = 4,
+                 always: set | None = None) -> tuple[list, list]:
+    """Keep the tool schemas that matter for this request.
+
+    Returns (kept, dropped_names). `always` holds names already used in the
+    conversation: dropping a tool the loop is mid-way through breaks the
+    history, and the model would then invent a call to a tool it cannot see.
+    Measured on this board, 31 MCP schemas are 7 640 prompt tokens — two
+    minutes of prefill before the first thought — and the literature on
+    dynamic tool retrieval reports 23-104 % better call accuracy with a short
+    relevant surface (arXiv 2512.17052).
+    """
+    if not tools:
+        return tools, []
+    always = always or set()
+    if len(tools) <= keep:
+        return tools, []
+    blurbs = [tool_blurb(t) for t in tools]
+    vectors = embed_fn(blurbs)
+    query = embed_fn([text or ""])[0]
+    scored = sorted(range(len(tools)), key=lambda i: _cosine(query, vectors[i]), reverse=True)
+    chosen, used = [], set()
+    for i, tool in enumerate(tools):
+        name = (tool.get("function") or tool).get("name")
+        if name in always:
+            chosen.append(i)
+            used.add(i)
+    for i in scored:
+        if len(chosen) >= keep:
+            break
+        if i not in used:
+            chosen.append(i)
+            used.add(i)
+    chosen.sort()
+    dropped = [(tools[i].get("function") or tools[i]).get("name")
+               for i in range(len(tools)) if i not in used]
+    return [tools[i] for i in chosen], dropped

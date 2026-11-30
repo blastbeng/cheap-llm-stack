@@ -18,9 +18,9 @@ Environment=LLAMA_SWAP_PORT=10001
 # clients above it: Open WebUI 3600 s total, LiteLLM cheap/* 3600 s.
 Environment=ROUTER_UPSTREAM_TIMEOUT=3600
 Environment=PYTHONUNBUFFERED=1
-# Advertised window. Must match the `reasoner` --ctx-size in config.yaml: this is
-# what /v1/models and /health report, and what agent clients budget against.
-Environment=ROUTER_CONTEXT_LENGTH=16384
+# Advertised window. Must match the largest `--ctx-size` in config.yaml (the
+# 1.2B tiers run 8192; the evidence pack is capped far below that on purpose).
+Environment=ROUTER_CONTEXT_LENGTH=8192
 # Loop guard: after 10 tool results a turn answers with what it has. The schemas
 # stay in the request — removing them (or tool_choice:"none", same thing) makes
 # llama.cpp stop parsing and the model's `<tool_call>` markup leak into `content`
@@ -30,20 +30,26 @@ Environment=ROUTER_TOOL_LOOP_MAX_RESULTS=10
 # Safety net for a client that strips `tools` on its synthesis turn, or a template
 # regression; 0 disables it.
 Environment=ROUTER_REPAIR_TEXT_CALLS=1
-# Quality tier escalation from `auto`: ON. A request that asks for reasoning and is
-# longer than ROUTER_DEEP_MIN_CHARS (400) chars or ROUTER_DEEP_MIN_WORDS (25) words
-# goes to Nemotron-3.5-Bolt for its whole session, including the turns that carry
-# tool results; everything else stays on the MoE. The bar is judged on the last user
-# turn only. 600/40 was measured too high: a real design question is ~30 words, so
-# `auto` never left the MoE in 14 days of logs. The cost is explicit: 2.91 tok/s
-# instead of 10.4 and ~100 s of reload the first time either model has to come back.
-Environment=ROUTER_DEEP_TIER=1
-Environment=ROUTER_DEEP_MIN_CHARS=400
-Environment=ROUTER_DEEP_MIN_WORDS=25
-# Mid-chat escalation: ON. A chat that started ordinary can move to the quality tier
-# once, when a later user turn is the deep one. Never mid tool-loop (that model has
-# to read its own result back) and never on an image turn (`bolt` is blind).
-Environment=ROUTER_DEEP_ESCALATE=1
+# Structural grounding (30 Nov 2026): every tool result becomes a numbered [S#]
+# ledger, the answer turn runs on the RAG specialist with the schemas stripped,
+# and each claim is verified against the ledger before the client sees it. One
+# bounded rewrite is allowed, then an explicit caveat. 0 disables each stage.
+Environment=ROUTER_GROUNDING=1
+Environment=ROUTER_VERIFY=1
+Environment=ROUTER_VERIFY_MIN=0.55
+Environment=ROUTER_VERIFY_MIN_RATIO=0.9
+Environment=ROUTER_VERIFY_REPAIR=1
+# Dynamic tool surface: keep the 4 most relevant schemas plus the ones already
+# used in the loop (31 MCP schemas are 7 640 prompt tokens on this board).
+Environment=ROUTER_TOOLS_DYNAMIC=1
+Environment=ROUTER_TOOLS_MAX=4
+# The policy layer picks the tool for intents with exactly one right answer and
+# forces tool_choice; the 1.2B model only fills the arguments.
+Environment=ROUTER_TOOL_FORCE=1
+# After 2 tool results in one turn the next turn is synthesis, not another plan.
+Environment=ROUTER_SYNTH_AFTER=2
+# Greedy synthesis: the RAG card recommends it and it makes verification reproducible.
+Environment=ROUTER_SYNTH_TEMPERATURE=0
 ExecStart=/usr/bin/python3 /opt/cheap-llm-stack/router/llm_router.py
 Restart=always
 RestartSec=3

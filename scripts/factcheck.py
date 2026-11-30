@@ -10,7 +10,7 @@ content, in Italian, with gold answers, and it is built around the three ways a 
 grounded model actually goes wrong in this stack:
 
   * it answers a factual question **from memory** and is wrong (the reason this script
-    exists: "chi è Gerry Scotti", checked 28 Nov 2026 — the incumbent reasoner said
+    exists: "chi è Gerry Scotti", checked 28 Nov 2026 — the then-incumbent Moon-Beam reasoner said
     3 March 1956 [7 August], Lega Nord [PSI, Craxi] and that he hosted La Ruota della
     Fortuna in 1991 [Mike Bongiorno hosted it until 2003; Gerry Scotti only from 2024] —
     three wrong answers, and it was confident);

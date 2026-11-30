@@ -25,9 +25,10 @@ Usage:
   scripts/toolcheck.py --stream              # same battery over SSE
   scripts/toolcheck.py --seed 0              # unseeded sampling (what users get)
   scripts/toolcheck.py --only tg,none         # the two cases that ever flip
-  scripts/toolcheck.py --url http://127.0.0.1:10001 --model reasoner --budget 96
-                                              # the same case straight at the MoE: the way
-                                              # to tell a router bug from a sampling draw
+  scripts/toolcheck.py --url http://127.0.0.1:10001 --model bolt --budget 96
+                                              # the same case straight at the text model:
+                                              # the way to tell a router bug from a sampling
+                                              # draw
   scripts/toolcheck.py --grammar-file /tmp/toolcall.gbnf
                                               # same battery with constrained decoding on
                                               # every request (the grammar lever)

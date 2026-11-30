@@ -45,7 +45,7 @@ try:
     ids = [m["id"] for m in json.load(sys.stdin)["data"]]
     for i in ids:
         print("  -", i)
-    missing = [m for m in ("embedding-model", "router", "reasoner", "vision")
+    missing = [m for m in ("embedding-model", "chat", "tool", "rag", "extract", "deep", "vision")
                if m not in ids]
     if missing:
         print("  [FAIL] not configured:", ", ".join(missing)); sys.exit(1)
@@ -60,7 +60,7 @@ try:
     d = json.load(sys.stdin)["data"]
     ids = [m["id"] for m in d]
     print("  -", ", ".join(sorted(ids)))
-    missing = [m for m in ("auto", "embedding-model", "router", "reasoner", "vision")
+    missing = [m for m in ("auto", "embedding-model", "chat", "tool", "rag", "extract", "deep", "vision")
                if m not in ids]
     if missing:
         print("  [FAIL] router is not advertising:", ", ".join(missing)); sys.exit(1)
