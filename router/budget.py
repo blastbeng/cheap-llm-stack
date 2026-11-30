@@ -1,0 +1,414 @@
+"""Deterministic prompt budget: the router never forwards a prompt that cannot fit.
+
+Why this module exists (measured 30 Nov 2026). A daily Open WebUI automation on
+`cheap/auto` accumulated six or seven raw `web_url_read` page dumps and died
+with
+
+    HTTP 413 prompt_too_large
+    overflow cheap/auto: ~12499 tok / ~13792 tok fedeli + 1024 > contesto 8192
+    D: nothing-droppable(1 blocchi) | T3: 4 messaggi troncati -> 8741
+    F: cascata esaurita -> 413
+
+The refusal was *correct* — the prompt did not fit an 8 192-token window — but
+it arrived one layer in front of this router, where the tool results had not
+been capped yet, and the whole turn was lost. The client cannot be taught to
+compact (it is a tool loop) and a bigger window alone is not a policy: the next
+loop is bigger. So the router owns the budget.
+
+Compaction order, cheapest and least destructive first:
+
+    1. tool results of earlier turns            -> 400-char head/tail excerpt
+    2. whole older turns                        -> one system note
+    3. current-turn results but the newest hop  -> 400-char excerpt
+    4. oldest exchanges of the current turn     -> one system note
+    5. the newest hop's results                 -> 400-char excerpt
+    6. the last user message                    -> marked truncation
+    7. everything but the newest exchange       -> dropped entirely
+
+The unit inside a turn is the *exchange* (one assistant reply plus the tool
+replies that answer it), not the turn: a tool loop is a single user turn with
+`[call, result] x N`, so dropping whole turns can never free space in the case
+this module exists for.
+
+Rules that must not be broken:
+
+  * an assistant message carrying `tool_calls` and the `tool` replies that
+    answer it travel together. llama.cpp (--jinja) re-renders the whole history
+    through the chat template on every request, and an orphan reply is a hard
+    400 on every later turn, not a warning;
+  * system messages and the last user message are the last things to go;
+  * every cut leaves an explicit marker. A silently shortened tool result is an
+    invented one: the model must be able to see that text is missing and ask
+    again with a narrower query.
+
+The estimate is deliberately conservative (chars / 3.5 plus per-message and
+per-image overhead): overestimating costs a few tokens of headroom,
+underestimating costs the turn.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+ENABLED = os.environ.get("ROUTER_BUDGET", "1") != "0"
+# Output room reserved on top of the prompt. A client that asks for more than
+# this gets its own value: the reserve is the client's max_tokens when it sets
+# one, capped so a runaway `max_tokens: 100000` cannot empty the prompt.
+RESERVE = _env_int("ROUTER_BUDGET_RESERVE", 1024)
+# Chat-template overhead llama.cpp adds on top of the tokenised messages
+# (BOS/EOS, role markers, generation prompt). Measured ~30-60 on these
+# templates; 256 leaves room for a long tool-call history.
+SAFETY = _env_int("ROUTER_BUDGET_SAFETY", 256)
+# Excerpt size for a tool result the budget has to shorten.
+SHRINK_CHARS = _env_int("ROUTER_BUDGET_SHRINK_CHARS", 400)
+# Absolute floor: below this a "budget" would truncate the question itself.
+MIN_TARGET = _env_int("ROUTER_BUDGET_MIN_TARGET", 1024)
+# An image becomes ~768 tokens for a 2B VLM; count it, do not count its URL.
+IMAGE_TOKENS = _env_int("ROUTER_BUDGET_IMAGE_TOKENS", 768)
+MESSAGE_OVERHEAD = 4
+
+# Context per tier, in tokens. Defaults match config.yaml; a deployment that
+# changes --ctx-size there sets the same numbers in the unit (see
+# systemd/llm-router.service). Anything not listed gets CONTEXT_DEFAULT.
+CONTEXT_DEFAULT = _env_int("ROUTER_CONTEXT_LENGTH", 16384)
+CTX = {
+    "chat": _env_int("ROUTER_CTX_CHAT", CONTEXT_DEFAULT),
+    "tool": _env_int("ROUTER_CTX_TOOL", CONTEXT_DEFAULT),
+    "rag": _env_int("ROUTER_CTX_RAG", 8192),
+    "deep": _env_int("ROUTER_CTX_DEEP", 8192),
+    "vision": _env_int("ROUTER_CTX_VISION", 8192),
+    "extract": _env_int("ROUTER_CTX_EXTRACT", 4096),
+    "embedding-model": _env_int("ROUTER_CTX_EMBEDDING", 4096),
+}
+
+MARK = "[... %d characters cut by the router (prompt budget): re-run the tool " \
+       "with a narrower query if the missing part matters ...]"
+DROP_NOTE = ("[prompt budget: %d earlier turn(s) removed by the router to fit "
+             "this model's context. If the answer needs them, ask again or read "
+             "a smaller part.]")
+TRUNC_NOTE = "\n\n[... %d characters cut by the router (prompt budget) ...]"
+
+
+class Report:
+    """What the budget did. `changed` is false when the body is untouched."""
+
+    __slots__ = ("before", "after", "target", "capped", "shrunk", "dropped",
+                 "truncated", "fits")
+
+    def __init__(self, before, after, target):
+        self.before = before
+        self.after = after
+        self.target = target
+        self.capped = 0      # tool results shortened (steps 1 and 3)
+        self.shrunk = 0      # tool results shortened only in step 1
+        self.dropped = 0     # whole turns removed
+        self.truncated = 0   # last user message cut
+        self.fits = after <= target
+
+    @property
+    def changed(self) -> bool:
+        return bool(self.capped or self.dropped or self.truncated) or \
+            self.before != self.after
+
+    def line(self) -> str:
+        return ("[budget] %d -> %d tok (target %d): %d result(s) shortened, "
+                "%d turn(s) dropped, %d message(s) truncated%s"
+                % (self.before, self.after, self.target, self.capped,
+                   self.dropped, self.truncated,
+                   "" if self.fits else " -- STILL OVER"))
+
+
+def tokens(chars: int) -> int:
+    return int(math.ceil(chars / 3.5))
+
+
+def _content_chars(content) -> int:
+    if isinstance(content, str):
+        return len(content)
+    if not isinstance(content, list):
+        return 0
+    total = 0
+    for chunk in content:
+        if isinstance(chunk, str):
+            total += len(chunk)
+        elif isinstance(chunk, dict):
+            if isinstance(chunk.get("text"), str):
+                total += len(chunk["text"])
+    return total
+
+
+def _content_images(content) -> int:
+    if not isinstance(content, list):
+        return 0
+    return sum(1 for chunk in content
+               if isinstance(chunk, dict) and chunk.get("type") in
+               ("image_url", "input_image", "image"))
+
+
+def estimate(body: dict) -> int:
+    """Upper-bound-ish token count of what will be sent."""
+    total = tokens(len(json.dumps(body.get("tools") or [], ensure_ascii=False)))
+    for m in body.get("messages") or []:
+        if not isinstance(m, dict):
+            continue
+        total += MESSAGE_OVERHEAD
+        total += tokens(_content_chars(m.get("content")))
+        total += _content_images(m.get("content")) * IMAGE_TOKENS
+        calls = m.get("tool_calls")
+        if calls:
+            total += tokens(len(json.dumps(calls, ensure_ascii=False)))
+    return total
+
+
+def target_for(body: dict, ctx: int) -> int:
+    asked = body.get("max_tokens") or body.get("max_completion_tokens")
+    try:
+        reserve = int(asked) if asked else RESERVE
+    except (TypeError, ValueError):
+        reserve = RESERVE
+    reserve = max(64, min(reserve, max(64, ctx // 3)))
+    return max(MIN_TARGET, ctx - reserve - SAFETY)
+
+
+def _excerpt(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    head = int(limit * 0.7)
+    tail = max(0, limit - head - 90)  # the marker itself costs ~90 chars
+    return text[:head] + "\n" + (MARK % (len(text) - limit)) + "\n" + \
+        (text[-tail:] if tail else "")
+
+
+def _shrink_result(m: dict, limit: int) -> bool:
+    """Shorten one tool message in place; True when something was cut."""
+    content = m.get("content")
+    if isinstance(content, str):
+        new = _excerpt(content, limit)
+        if new == content:
+            return False
+        m["content"] = new
+        return True
+    if isinstance(content, list):
+        cut = False
+        for chunk in content:
+            if isinstance(chunk, dict) and isinstance(chunk.get("text"), str):
+                new = _excerpt(chunk["text"], limit)
+                if new != chunk["text"]:
+                    chunk["text"] = new
+                    cut = True
+        return cut
+    return False
+
+
+def _split(messages: list) -> tuple[list, list]:
+    """Split into a leading head (system turns) and turns.
+
+    A turn starts at a `user` message and carries everything up to the next one.
+    """
+    head: list = []
+    turns: list = []
+    for m in messages:
+        role = m.get("role") if isinstance(m, dict) else ""
+        if role == "user":
+            turns.append([m])
+        elif turns:
+            turns[-1].append(m)
+        else:
+            head.append(m)
+    return head, turns
+
+
+def _exchanges(turn: list) -> list:
+    """The unit a real agent loop is made of: one assistant reply, its results.
+
+    A tool loop is ONE user turn containing `[assistant call, tool result] x N`:
+    dropping whole turns can never free space in the case this module exists for
+    (measured: a 12 499-token body with a single user turn and seven hops). So
+    the compaction unit inside a turn is the exchange, and an assistant message
+    carrying `tool_calls` always leaves together with the replies that answer it.
+    """
+    out: list = []
+    for m in turn[1:]:
+        if not isinstance(m, dict):
+            continue
+        if m.get("role") == "assistant":
+            out.append([m])
+        elif out:
+            out[-1].append(m)
+        else:
+            out.append([m])
+    return out
+
+
+def _flatten(head: list, turns: list, note: str | None = None) -> list:
+    out = list(head)
+    if note:
+        out.append({"role": "system", "content": note})
+    for turn in turns:
+        out.extend(turn)
+    return out
+
+
+def _results(msgs: list) -> list:
+    return [m for m in msgs
+            if isinstance(m, dict) and m.get("role") in ("tool", "function")]
+
+
+def _truncate_user(m: dict, keep_chars: int) -> int:
+    """Cut a user message to ~keep_chars, head and tail, with a marker."""
+    content = m.get("content")
+    if not isinstance(content, str) or len(content) <= keep_chars:
+        return 0
+    keep_chars = max(200, keep_chars)
+    head = int(keep_chars * 0.6)
+    tail = max(0, keep_chars - head - 80)
+    removed = len(content) - head - tail
+    m["content"] = (content[:head] + "\n" + (TRUNC_NOTE % removed) + "\n"
+                    + (content[-tail:] if tail else ""))
+    return removed
+
+
+def _drop_oldest_exchange(turn: list, keep_last: int = 1) -> bool:
+    """Remove the oldest exchange of `turn`, keeping the `keep_last` newest."""
+    exchanges = _exchanges(turn)
+    if len(exchanges) <= keep_last:
+        return False
+    victim = exchanges[0]
+    ids = {id(m) for m in victim}
+    turn[:] = [m for m in turn if id(m) not in ids]
+    return True
+
+
+def fit(body: dict, ctx: int | None = None) -> Report | None:
+    """Compact `body['messages']` in place until it fits `ctx`.
+
+    Returns None when there is nothing to do (no messages, or already inside the
+    target) so the caller can keep the original bytes untouched.
+    """
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return None
+    ctx = int(ctx or CONTEXT_DEFAULT)
+    target = target_for(body, ctx)
+    before = estimate(body)
+    if before <= target:
+        return None
+
+    report = Report(before, before, target)
+    head, turns = _split(messages)
+    if not turns:                       # nothing user-shaped; leave it alone
+        return None
+
+    def fits() -> bool:
+        body["messages"] = _flatten(head, turns, note)
+        report.after = estimate(body)
+        return report.after <= target
+
+    note = None
+
+    # 1. results of earlier turns are the coldest text in the request.
+    for turn in turns[:-1]:
+        for m in _results(turn):
+            if _shrink_result(m, SHRINK_CHARS):
+                report.capped += 1
+                report.shrunk += 1
+    if fits():
+        return _done(body, report)
+
+    # 2. whole older turns, one note in their place.
+    while len(turns) > 1 and not fits():
+        turns.pop(0)
+        report.dropped += 1
+        note = DROP_NOTE % report.dropped
+    if fits():
+        return _done(body, report)
+
+    # 3. results of the current turn, except the newest exchange: that is what
+    #    the next reply is about and the only part still worth full fidelity.
+    current = turns[-1]
+    exchanges = _exchanges(current)
+    keep = {id(m) for m in exchanges[-1]} if exchanges else set()
+    for m in _results(current):
+        if id(m) in keep:
+            continue
+        if _shrink_result(m, SHRINK_CHARS):
+            report.capped += 1
+    if fits():
+        return _done(body, report)
+
+    # 4. oldest exchanges of the current turn (an agent loop's early hops).
+    while not fits():
+        if not _drop_oldest_exchange(current):
+            break
+        report.dropped += 1
+        note = DROP_NOTE % report.dropped
+    if fits():
+        return _done(body, report)
+
+    # 5. the newest results too. Losing their text is bad; a 413 is worse and
+    #    the marker at least tells the model to read again with a narrower query.
+    for m in _results(current):
+        if _shrink_result(m, SHRINK_CHARS):
+            report.capped += 1
+    if fits():
+        return _done(body, report)
+
+    # 6. the question itself, last resort before losing the turn.
+    over = report.after - target
+    last_user = None
+    for m in current:
+        if isinstance(m, dict) and m.get("role") == "user":
+            last_user = m
+            break
+    if last_user is not None:
+        have = len(last_user.get("content") or "") \
+            if isinstance(last_user.get("content"), str) else 0
+        keep_chars = max(200, have - int(over * 3.5) - 200)
+        if _truncate_user(last_user, keep_chars):
+            report.truncated += 1
+    fits()
+
+    # 7. everything but the current exchange. A prompt that still does not fit
+    #    can only be a schema block bigger than the window, and that is reported
+    #    instead of being hidden.
+    if not report.fits:
+        while _drop_oldest_exchange(current, keep_last=1):
+            report.dropped += 1
+        note = DROP_NOTE % max(1, report.dropped)
+        fits()
+    return _done(body, report)
+
+
+def _done(body: dict, report: Report) -> Report:
+    report.after = estimate(body)
+    report.fits = report.after <= report.target
+    return report
+
+
+def fit_bytes(raw: bytes, model: str) -> tuple[bytes, Report | None]:
+    """Fit a serialized request for `model`; untouched bytes when it fits."""
+    if not ENABLED:
+        return raw, None
+    try:
+        body = json.loads(raw or b"{}")
+    except Exception:
+        return raw, None
+    report = fit(body, CTX.get(model, CONTEXT_DEFAULT))
+    if report is None or not report.changed:
+        return raw, report
+    return json.dumps(body, ensure_ascii=False).encode(), report
+
+
+def config() -> dict:
+    return {"enabled": ENABLED, "reserve": RESERVE, "safety": SAFETY,
+            "shrink_chars": SHRINK_CHARS, "context": dict(CTX)}

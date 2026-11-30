@@ -18,9 +18,29 @@ Environment=LLAMA_SWAP_PORT=10001
 # clients above it: Open WebUI 3600 s total, LiteLLM cheap/* 3600 s.
 Environment=ROUTER_UPSTREAM_TIMEOUT=3600
 Environment=PYTHONUNBUFFERED=1
-# Advertised window. Must match the largest `--ctx-size` in config.yaml (the
-# 1.2B tiers run 8192; the evidence pack is capped far below that on purpose).
-Environment=ROUTER_CONTEXT_LENGTH=8192
+# Advertised window. Must match the largest `--ctx-size` in config.yaml: the
+# chat and tool tiers run 16384 since 30 Nov 2026 (an Open WebUI automation died
+# with 413 on a 12 499-token prompt against 8192). The synthesis/deep/vision
+# tiers stay at 8192 and extract/embedding at 4096 — see ROUTER_CTX_* below.
+Environment=ROUTER_CONTEXT_LENGTH=16384
+# Per-tier windows for router/budget.py. Keep in sync with config.yaml; a tier
+# that does not appear here uses ROUTER_CONTEXT_LENGTH.
+Environment=ROUTER_CTX_CHAT=16384
+Environment=ROUTER_CTX_TOOL=16384
+Environment=ROUTER_CTX_RAG=8192
+Environment=ROUTER_CTX_DEEP=8192
+Environment=ROUTER_CTX_VISION=8192
+Environment=ROUTER_CTX_EXTRACT=4096
+# Deterministic prompt budget (30 Nov 2026). Before the wire the body is fitted
+# to `ctx - max_tokens - 256`: older tool results are excerpted, then the oldest
+# whole turns are replaced by a system note, then the current turn's results,
+# then the question itself is truncated with a marker. Never a silent cut, never
+# an orphan tool reply (llama.cpp re-parses the history on every request).
+# 0 disables it and hands the 413 back to the proxy in front.
+Environment=ROUTER_BUDGET=1
+Environment=ROUTER_BUDGET_RESERVE=1024
+Environment=ROUTER_BUDGET_SAFETY=256
+Environment=ROUTER_BUDGET_SHRINK_CHARS=400
 # Loop guard: after 10 tool results a turn answers with what it has. The schemas
 # stay in the request — removing them (or tool_choice:"none", same thing) makes
 # llama.cpp stop parsing and the model's `<tool_call>` markup leak into `content`

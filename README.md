@@ -98,11 +98,13 @@ model is not asked to remember facts; it is asked to read the evidence in front 
      incomplete, never completed. Measured with fixtures: 4–8 hops and 7–17 calls,
      the oversized model excluded, the Telegram message sent. Measured live on
      30 Nov 2026: the plan drives the loop and reads real pages (Unieuro specs in
-     mm, Euronics, Amazon through Chromium), but the search backend was serving
-     off-domain results for every query (DuckDuckGo a bot challenge, Bing a shell,
-     the keyless SearXNG engines MDN/Notepad++ pages), so the honest answer that
-     day was *"the search engine returned no shop pages"*. The loop is right; the
-     index it depends on is outside this repository.
+     mm, Euronics, Amazon through Chromium). The off-domain results seen that day
+     were not a missing index: the `websearch` MCP's DuckDuckGo lane answers 8/8
+     relevant shop pages in ~2 s when it is allowed to run, but its 3 s pacing
+     rule *threw* instead of sleeping, so the second search of any loop fell
+     through to Bing's notepad spam, and nothing filtered it. Fixed there on the
+     same day (wait the pace, relevance gate, no cache from the keyless tail);
+     the loop and the index are now both right.
    * **image** — *"send me a picture of X"*: one shell hop fetches a free image
      (Wikipedia then Wikimedia Commons) into `/tmp/llm-img-*.jpg`, the next hop
      sends it with `send_photo` through `run_tool`, the answer confirms it.
@@ -166,6 +168,24 @@ model is not asked to remember facts; it is asked to read the evidence in front 
    question asks for and no evidence states gets one deterministic closing line
    (*"Nei risultati non è indicato: corriere."*) — the verifier just proved the
    absence, so nothing is invented.
+12. **Budget** — the last gate before the wire (`router/budget.py`). Whatever the
+   client accumulated is fitted to the window of the model actually chosen:
+   `ctx - max_tokens - 256`. Older tool results are excerpted to 400 chars, then
+   the oldest *exchanges* (one assistant reply plus the tool replies that answer
+   it) are replaced by a single system note, then the newest results, then the
+   question itself — each step marked in the text, never silent, and an
+   assistant `tool_calls` message never leaves without its replies (llama.cpp
+   re-parses the history on every request, so an orphan reply is a permanent 400).
+   One log line per compaction: `[budget] 16100 -> 3760 tok (target 3776)`.
+
+   This is the answer to a real failure (30 Nov 2026): a daily Open WebUI
+   automation on `cheap/auto` sent 12 499 tokens against an 8 192 window after
+   seven raw `web_url_read` dumps, and the proxy in front of the board answered
+   `HTTP 413 prompt_too_large` before this router saw the request. Two changes
+   since: the `chat` and `tool` tiers run **`--ctx-size 16384`** (KV cost of a
+   tri-hybrid backbone: ~+0.2 GB, and zero on a short prompt — prefill follows the
+   tokens sent, not `n_ctx`), and the router compacts to a target well inside it,
+   so the window is the door and the budget is the policy.
 
 ### Shared files
 
@@ -267,7 +287,11 @@ Everything is an environment variable on `llm-router.service` (defaults in
 | `ROUTER_SYNTH_TEMPERATURE` | `0.2` | synthesis sampling |
 | `ROUTER_TOOL_RESULT_MAX_CHARS` | `1500` | cap per tool result |
 | `ROUTER_TOOL_LOOP_MAX_RESULTS` | `10` | loop guard |
-| `ROUTER_CONTEXT_LENGTH` | `8192` | advertised window |
+| `ROUTER_CONTEXT_LENGTH` | `16384` | advertised window (`chat`/`tool`; `ROUTER_CTX_*` per tier) |
+| `ROUTER_BUDGET` | `1` | deterministic prompt budget before the wire |
+| `ROUTER_BUDGET_RESERVE` | `1024` | output room reserved (client `max_tokens` wins, capped at ctx/3) |
+| `ROUTER_BUDGET_SAFETY` | `256` | chat-template overhead |
+| `ROUTER_BUDGET_SHRINK_CHARS` | `400` | excerpt size for a tool result the budget cuts |
 
 Per-model knobs live in `config.yaml`. `ROUTER_DEBUG_BODY=1` logs the exact JSON sent
 upstream (off by default: bodies carry user text).
@@ -396,12 +420,14 @@ router/policy.py          intent policy: task prompts, capability, tool need, re
 router/research.py        deterministic research/image plans (plan -> calls -> report)
 router/extract.py         price / depth / class extraction, product records
 router/files.py           shared-filesystem contract (client path -> /tmp, staging)
+router/budget.py          deterministic prompt budget (fits the body to the window)
 systemd/                  llama-swap, llm-router, update timer
 scripts/toolcheck.py      9-case tool-calling battery
 scripts/factcheck.py      memory + grounded factuality battery
 scripts/mcpcheck.py       end-to-end MCP client battery (finds + runs real tools)
 scripts/researchcheck.py  agent-plan battery (research loop, image chain, policy)
 scripts/filecheck.py      shared-filesystem contract battery
+scripts/budgetcheck.py    prompt-budget battery (fits, pairing, markers, idempotence)
 scripts/bench_models.py   per-model throughput probe
 install.sh                install, build, download, tune, prune
 update-llama.cpp.sh       weekly rebuild + gate

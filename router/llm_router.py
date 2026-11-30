@@ -77,6 +77,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import budget as BUDGET
 import files as FILES
 import grounding as G
 import metatools as MT
@@ -1771,6 +1772,7 @@ class Handler(BaseHTTPRequestHandler):
                     "deep_min_words": DEEP_MIN_WORDS,
                     "deep_escalate": DEEP_ESCALATE,
                     "context_length": CONTEXT_LENGTH,
+                    "prompt_budget": BUDGET.config(),
                     "upstream_timeout": UPSTREAM_TIMEOUT,
                     "prototypes_ready": PROTO.ready.is_set()}
             if not upstream_ok("/health"):
@@ -2123,6 +2125,17 @@ class Handler(BaseHTTPRequestHandler):
                  budget=None, allowed: set | None = None, verify_items=None,
                  question: str = "", client_stream: bool = False, schemas=None,
                  forced: str | None = None):
+        # The last gate before the wire: whatever the client accumulated (a tool
+        # loop, a pasted document, a long transcript) is fitted to the window of
+        # the model that was actually chosen. It is the only place where the
+        # final body is known — the tool-cap pass above runs before the route is
+        # decided and cannot see the synth turn the router rebuilds.
+        raw, trimmed = BUDGET.fit_bytes(raw, model)
+        if trimmed is not None and trimmed.changed:
+            log(trimmed.line())
+            if not trimmed.fits:
+                log("budget: the schemas alone exceed %d tokens for %s"
+                    % (trimmed.target, model))
         conn, headers = self._upstream("POST", path)
         try:
             conn.request("POST", path, body=raw, headers=headers)

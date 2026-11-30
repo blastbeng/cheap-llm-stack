@@ -25,9 +25,13 @@
 #     run -t 8 / -tb 8 because their prefill is compute-bound and their decode is
 #     unaffected (measured 14.0 tok/s at t8).
 #   * KV cache is quantized to q8_0 (needs --flash-attn on) => half the KV footprint.
-#   * contexts are small on purpose (8 k on the 1.2B tiers): context rot is real
-#     on small models (Chroma 2025) and a full 16 k prompt was a 20-minute prefill
-#     at 14 tok/s. The RAG turn gets a capped evidence pack, not a long transcript.
+#   * contexts are bounded, and the bound is enforced by the router: 16 k on the
+#     two tiers an agent loop can reach (chat, tool) because 8 k refused a real
+#     Open WebUI automation with HTTP 413, 8 k on the synthesis/deep/vision tiers
+#     where the router rebuilds a compact turn, 4 k on extract/embedding.
+#     A big window is not a licence to send a big prompt: router/budget.py
+#     compacts to ctx - reserve - 256 before the wire, and context rot is real
+#     on small models (Chroma 2025).
 #   * resident set: embedding 0.64 + fast 1.05 + tool 0.66 + rag 1.22 + extract
 #     0.21 = 3.8 GB, leaving >7 GB of page cache for the VLM and tool results.
 #   * every text model is in `core` with persistent: true: an eviction costs a
@@ -151,6 +155,17 @@ models:
   # at Q4_0, 8/8 at Q8_0, which costs 40 % decode) — the router still keeps tool turns
   # on the MoE because 8/8 at 10.4 tok/s beats 7/8. Thinking on, budget 32: the
   # template thinks by default and the doc says leave it on.
+  # 16384, not 8192 (measured 30 Nov 2026): an Open WebUI automation on
+  # `cheap/auto` died with HTTP 413 `prompt_too_large` on a 12 499-token prompt
+  # (7 raw web_url_read dumps in a tool loop). The refusal came from the proxy in
+  # front of this board, before any capping pass could run, and the turn was lost.
+  # The window is the admission door: 16 k costs this model ~0.15-0.4 GB of KV
+  # (it is a tri-hybrid backbone — 13 shortconv, 5 sliding-window, 6 global
+  # attention layers, so only the global ones keep a full cache) and *nothing*
+  # on a short prompt, because prefill is proportional to the tokens actually
+  # sent, not to n_ctx. What bounds latency is router/budget.py, which compacts
+  # to a target well inside this window (ROUTER_BUDGET_*). Raising this value
+  # without the budget would just move the 413 to a slower one.
   chat:
     name: "LFM3-1.7B · fast tier · chitchat + one-liners"
     cmd: >
@@ -158,7 +173,7 @@ models:
       -m ${models_dir}/LFM3-1.7B-QAD-Q4_0.gguf
       --host 127.0.0.1 --port ${PORT}
       ${thr_args}
-      --ctx-size 8192 ${kv_args}
+      --ctx-size 16384 ${kv_args}
       ${gen_args}
       --reasoning on --reasoning-budget 32
       --alias chat
@@ -189,6 +204,11 @@ models:
   # Greedy sampling: the model card asks for temperature 0 on calls, and the
   # router keeps the 0.6 floor because sampling noise there costs more calls
   # than it gains.
+  # 16384 (was 8192): this is the model an Open WebUI tool loop lands on, and
+  # 8 k is exactly the window that refused the 30 Nov automation with 413. The
+  # cost is KV only (~+0.2 GB; weights 0.70 GB, whole process 1.66 GB at 8 k)
+  # and the router's budget still keeps the *sent* prompt near 8-11 k, so a
+  # normal call prefill (87-90 tok/s) is unchanged.
   tool:
     name: "LFM2-1.2B-Tool · emits tool calls · 14 tok/s"
     cmd: >
@@ -196,7 +216,7 @@ models:
       -m ${models_dir}/LFM2-1.2B-Tool-Q4_0.gguf
       --host 127.0.0.1 --port ${PORT}
       --threads 8 --threads-batch 8 --parallel 1
-      --ctx-size 8192 ${kv_args}
+      --ctx-size 16384 ${kv_args}
       ${gen_args}
       --alias tool
       --load-mode mmap
