@@ -244,14 +244,18 @@ models:
   # answer came back empty.
   # `bolt`, `reasoner`, `moe`, `assistant` stay as aliases so old client configs
   # keep working; they now point here, not at the retired 7.5B.
+  # 16384 (was 8192) since `bolt` is the reasoning tier too: a router `reason`
+  # turn lands here with thinking on, and a long chat that reaches it must not
+  # be the one model with half the window of `chat`. KV only (+~0.2 GB at q8_0),
+  # and router/budget.py still compacts to ctx - reserve - 256 before the wire.
   rag:
-    name: "Qwen3-1.7B · grounded synthesis · 7.3 tok/s"
+    name: "Qwen3-1.7B · grounded synthesis + reasoning · 7.3 tok/s"
     cmd: >
       ${llama_bin}
       -m ${models_dir}/Qwen3-1.7B-Q4_K_M.gguf
       --host 127.0.0.1 --port ${PORT}
       --threads 8 --threads-batch 8 --parallel 1
-      --ctx-size 8192 ${kv_args}
+      --ctx-size 16384 ${kv_args}
       ${gen_args}
       --reasoning off
       --alias rag

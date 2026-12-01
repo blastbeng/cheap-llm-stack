@@ -84,9 +84,11 @@ CONTEXT_DEFAULT = _env_int("ROUTER_CONTEXT_LENGTH", 16384)
 CTX = {
     "chat": _env_int("ROUTER_CTX_CHAT", CONTEXT_DEFAULT),
     "tool": _env_int("ROUTER_CTX_TOOL", CONTEXT_DEFAULT),
-    "rag": _env_int("ROUTER_CTX_RAG", 8192),
+    "rag": _env_int("ROUTER_CTX_RAG", 16384),
     "deep": _env_int("ROUTER_CTX_DEEP", 8192),
-    "vision": _env_int("ROUTER_CTX_VISION", 8192),
+    # 6144, not 8192: config.yaml starts the VLM with --ctx-size 6144, and a
+    # budget that believes in a window the model does not have is a 413.
+    "vision": _env_int("ROUTER_CTX_VISION", 6144),
     "extract": _env_int("ROUTER_CTX_EXTRACT", 4096),
     "embedding-model": _env_int("ROUTER_CTX_EMBEDDING", 4096),
 }

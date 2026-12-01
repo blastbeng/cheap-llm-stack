@@ -29,8 +29,11 @@ META_RE = re.compile(
     r"are you able|do you)\b"
     r"|\b(quali|che|which|what)\s+(tool|strumenti|capacit[àa]|funzion[ei]|mcp|"
     r"abilit[àa]|capabilities)\b"
-    r"|\b(chi sei|cosa sei|come funzioni|come funziona|what are you|who are you|"
-    r"your capabilities|help me|aiuto)\b",
+    # "come funziona X" is a question about X, not about this assistant: it used
+    # to match here and "spiegami come funziona la fotosintesi" was answered with
+    # the capability list.
+    r"|\b(chi sei|cosa sei|come funzioni tu|come funziona il router|what are you|"
+    r"who are you|your capabilities|help me)\b",
     re.I,
 )
 
@@ -94,34 +97,32 @@ ITALIAN_RE = re.compile(
 # What the stack can actually do, per tool suffix. Used to build the answer to
 # "cosa sai fare?" from the surface the client really connected, so the list
 # cannot claim a capability that is not there.
+# What the stack can actually do, per tool suffix, built from the surface the
+# client really connected so the list cannot claim a capability that is not there.
+# English only: this is data handed to the synthesis model, which writes the
+# answer in the language of the question.
 CAPABILITIES = (
-    ("web_search", "cercare sul web", "search the web"),
-    ("search_and_read", "cercare e leggere una pagina in un colpo solo",
-     "search and read a page in one call"),
-    ("web_url_read", "leggere una pagina web", "read a web page"),
-    ("searxng_web_search", "cercare sul web (motore locale)",
-     "search the web (local engine)"),
-    ("chroma_query_documents", "cercare nella memoria del progetto",
-     "search the project memory"),
-    ("read_image", "leggere un'immagine dal disco", "read an image from disk"),
-    ("send_message", "mandare messaggi su Telegram", "send Telegram messages"),
-    ("send_photo", "mandare immagini su Telegram", "send Telegram images"),
-    ("send_document", "mandare documenti su Telegram", "send Telegram documents"),
-    ("openterminal_run", "eseguire comandi nel terminale", "run shell commands"),
-    ("openterminal_file", "leggere e scrivere file", "read and write files"),
-    ("math_eval", "calcolare in modo esatto (SymPy)", "compute exactly (SymPy)"),
-    ("math_solve", "risolvere equazioni", "solve equations"),
-    ("math_algebra", "algebra simbolica", "symbolic algebra"),
-    ("math_matrix", "matrici e algebra lineare", "matrices and linear algebra"),
-    ("math_stats", "statistica", "statistics"),
-    ("browser_", "pilotare un browser (screenshot, click, compilazione)",
-     "drive a browser (screenshots, clicks, forms)"),
-    ("take_screenshot", "fare screenshot di una pagina", "screenshot a page"),
-    ("klaket_", "trascrivere audio e video", "transcribe audio and video"),
-    ("find_tool", "cercare tra 100+ strumenti del catalogo",
-     "look up 100+ catalogue tools"),
-    ("run_tool", "eseguire qualsiasi strumento del catalogo",
-     "run any catalogue tool"),
+    ("web_search", "search the web"),
+    ("search_and_read", "search and read a page in one call"),
+    ("web_url_read", "read a web page"),
+    ("searxng_web_search", "search the web (local engine)"),
+    ("chroma_query_documents", "search the project memory"),
+    ("read_image", "read an image from disk"),
+    ("send_message", "send Telegram messages"),
+    ("send_photo", "send Telegram images"),
+    ("send_document", "send Telegram documents"),
+    ("openterminal_run", "run shell commands"),
+    ("openterminal_file", "read and write files"),
+    ("math_eval", "compute exactly (SymPy)"),
+    ("math_solve", "solve equations"),
+    ("math_algebra", "symbolic algebra"),
+    ("math_matrix", "matrices and linear algebra"),
+    ("math_stats", "statistics"),
+    ("browser_", "drive a browser (screenshots, clicks, forms)"),
+    ("take_screenshot", "screenshot a page"),
+    ("klaket_", "transcribe audio and video"),
+    ("find_tool", "look up 100+ catalogue tools"),
+    ("run_tool", "run any catalogue tool"),
 )
 
 
@@ -155,33 +156,27 @@ def listwise(tools: list) -> list[str]:
     return names
 
 
-def capability_text(tools: list, question: str = "") -> str:
-    """A truthful answer to "what can you do?", built from the real surface."""
+def capability_items(tools: list) -> list[dict]:
+    """The connected surface as ledger records, for the synthesis turn."""
     names = listwise(tools)
     short = [n.rsplit("_", 1)[-1] if "_" in n else n for n in names]
-    italian = language(question) == "it"
-    lines = []
-    for suffix, label_it, label_en in CAPABILITIES:
+    labels = []
+    for suffix, label in CAPABILITIES:
         if any(n == suffix or n.endswith("_" + suffix)
                or (suffix.endswith("_") and n.startswith(suffix))
                for n in names + short):
-            label = label_it if italian else label_en
-            if label not in lines:
-                lines.append(label)
-    if not lines:
-        lines = ["rispondere a domande di cultura generale (senza fonti esterne)" if italian
-                 else "answer general questions (with no external source)"]
-    extra = ""
+            if label not in labels:
+                labels.append(label)
+    if not labels:
+        labels = ["answer general questions with no external source"]
+    items = [{"id": "S%d" % (index + 1), "source": "",
+              "text": "capability: %s" % label}
+             for index, label in enumerate(labels[:10])]
     if any(n.endswith("run_tool") for n in names + short):
-        extra = (" Posso anche raggiungere il resto del catalogo MCP (oltre 100 "
-                 "strumenti) con find_tool + run_tool." if italian else
-                 " I can also reach the rest of the MCP catalogue (100+ tools) "
-                 "with find_tool + run_tool.")
-    body = "\n".join("- " + label for label in lines[:10])
-    if italian:
-        return "Posso:\n%s\n\nNon invento: se non ho una fonte te lo dico.%s" % (body, extra)
-    return ("I can:\n%s\n\nI never invent facts: if there is no source, I say so.%s"
-            % (body, extra))
+        items.append({"id": "S%d" % (len(items) + 1), "source": "",
+                      "text": "capability: reach the rest of the MCP catalogue "
+                              "(100+ tools) with find_tool + run_tool"})
+    return items
 
 
 def needs_tools(question: str, messages: list, body: dict) -> bool:

@@ -1,0 +1,220 @@
+{
+  "brands": [
+    "LG",
+    "Samsung",
+    "Bosch",
+    "Siemens",
+    "Miele",
+    "AEG",
+    "Whirlpool",
+    "Beko",
+    "Hisense",
+    "Haier",
+    "Candy",
+    "Electrolux",
+    "Indesit",
+    "Hotpoint",
+    "Ariston",
+    "Panasonic",
+    "Sharp",
+    "Teka",
+    "Smeg",
+    "Bertazzoni",
+    "Ikea"
+  ],
+  "shops": {
+    "amazon.it": "Amazon.it",
+    "unieuro.it": "Unieuro",
+    "mediaworld.it": "MediaWorld",
+    "euronics.it": "Euronics",
+    "trony.it": "Trony",
+    "expert.it": "Expert",
+    "eprice.it": "ePrice",
+    "yeppon.it": "Yeppon",
+    "idealo.it": "idealo",
+    "trovaprezzi.it": "Trovaprezzi",
+    "monclick.it": "Monclick",
+    "comet.it": "Comet",
+    "decathlon.it": "Decathlon",
+    "leroymerlin.it": "Leroy Merlin"
+  },
+  "shop_names": {
+    "amazon": "amazon.it",
+    "unieuro": "unieuro.it",
+    "mediaworld": "mediaworld.it",
+    "media world": "mediaworld.it",
+    "euronics": "euronics.it",
+    "trony": "trony.it",
+    "expert": "expert.it",
+    "eprice": "eprice.it",
+    "yeppon": "yeppon.it",
+    "idealo": "idealo.it",
+    "trovaprezzi": "trovaprezzi.it"
+  },
+  "shop_search": {
+    "amazon.it": "https://www.amazon.it/s?k={q}",
+    "amazon.de": "https://www.amazon.de/s?k={q}",
+    "mediaworld.it": "https://www.mediaworld.it/it/search.html?query={q}"
+  },
+  "shop_priority": [
+    "eprice.it",
+    "yeppon.it",
+    "unieuro.it",
+    "trony.it",
+    "expert.it",
+    "monclick.it",
+    "comet.it",
+    "mediaworld.it",
+    "euronics.it",
+    "amazon.it"
+  ],
+  "js_shops": [
+    "amazon.it",
+    "amazon.de",
+    "mediaworld.it"
+  ],
+  "comparators": [
+    "idealo.it",
+    "trovaprezzi.it"
+  ],
+  "browser_shops": [
+    "mediaworld.it"
+  ],
+  "categories": {
+    "asciugatrici": [
+      "asciugatrice",
+      "asciugatrici",
+      "tumble dryer",
+      "dryer"
+    ],
+    "lavatrici": [
+      "lavatrice",
+      "lavatrici",
+      "washing machine"
+    ],
+    "lavastoviglie": [
+      "lavastoviglie",
+      "dishwasher"
+    ],
+    "frigoriferi": [
+      "frigorifero",
+      "frigoriferi",
+      "fridge",
+      "refrigerator"
+    ],
+    "condizionatori": [
+      "condizionatore",
+      "condizionatori",
+      "air conditioner"
+    ],
+    "forni": [
+      "forno",
+      "forni",
+      "oven"
+    ],
+    "cuffie": [
+      "cuffie",
+      "cuffia",
+      "headphones"
+    ],
+    "smartphone": [
+      "smartphone",
+      "telefono",
+      "phone"
+    ],
+    "televisori": [
+      "televisore",
+      "televisori",
+      "tv"
+    ]
+  },
+  "languages": {
+    "it": "Italian",
+    "en": "English",
+    "fr": "French",
+    "de": "German",
+    "es": "Spanish",
+    "pt": "Portuguese",
+    "nl": "Dutch",
+    "pl": "Polish",
+    "ru": "Russian",
+    "uk": "Ukrainian",
+    "tr": "Turkish",
+    "ar": "Arabic",
+    "he": "Hebrew",
+    "fa": "Persian",
+    "hi": "Hindi",
+    "zh": "Chinese",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "ro": "Romanian",
+    "el": "Greek",
+    "sv": "Swedish",
+    "da": "Danish",
+    "nb": "Norwegian",
+    "fi": "Finnish",
+    "cs": "Czech",
+    "sk": "Slovak",
+    "hu": "Hungarian",
+    "bg": "Bulgarian",
+    "hr": "Croatian",
+    "sr": "Serbian",
+    "sl": "Slovenian",
+    "lt": "Lithuanian",
+    "lv": "Latvian",
+    "et": "Estonian",
+    "ca": "Catalan",
+    "id": "Indonesian",
+    "vi": "Vietnamese",
+    "th": "Thai",
+    "ms": "Malay",
+    "sw": "Swahili"
+  },
+  "prototypes": {
+    "fast": [
+      "what is the capital of france",
+      "convert 10 km to miles",
+      "say hello in three words",
+      "capitalize this sentence",
+      "give me a one line answer",
+      "qual è la capitale dell'italia",
+      "quanto fa 12 per 8",
+      "rispondi in una riga"
+    ],
+    "assistant": [
+      "explain how photosynthesis works",
+      "write a short email to my landlord",
+      "summarize this article for me",
+      "what are the pros and cons of electric cars",
+      "spiegami come funziona la fotosintesi",
+      "scrivimi una email per il mio padrone di casa",
+      "riassumi questo testo"
+    ],
+    "reason": [
+      "prove that the square root of 2 is irrational step by step",
+      "debug this stack trace and tell me the root cause",
+      "design a fault tolerant architecture for a queue service",
+      "refactor this module and explain the trade-offs",
+      "analyze the complexity of this algorithm",
+      "dimostra passo passo perché questo limite esiste",
+      "analizza questo codice e trova il bug",
+      "progetta l'architettura di un sistema distribuito"
+    ],
+    "vision": [
+      "what is in this photo",
+      "describe this picture",
+      "what breed is the dog in the image",
+      "che cosa si vede in questa foto",
+      "descrivi questa immagine"
+    ],
+    "vision-docs": [
+      "extract the text from this screenshot",
+      "read the numbers in this table and turn them into csv",
+      "transcribe this receipt into json",
+      "what does this scanned invoice say",
+      "estrai il testo da questo screenshot",
+      "leggi questa tabella e convertila in csv",
+      "trascrivi questa ricevuta in json"
+    ]
+  }
+}

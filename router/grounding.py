@@ -294,11 +294,8 @@ ITALIAN_HINT_RE = re.compile(
 
 
 def denial_text(roles, question: str) -> str:
-    """The deterministic "not stated" line, in the language of the question."""
+    """The deterministic "not stated" line. English: it is a machine annotation."""
     roles = ", ".join(sorted(roles))
-    italian = len(ITALIAN_HINT_RE.findall(question or "")) >= 2
-    if italian:
-        return "Nei risultati non è indicato: %s." % roles
     return "Not stated in the results: %s." % roles
 
 

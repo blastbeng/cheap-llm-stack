@@ -16,26 +16,10 @@ from __future__ import annotations
 import json
 import re
 
-BRANDS = ("LG", "Samsung", "Bosch", "Siemens", "Miele", "AEG", "Whirlpool", "Beko",
-          "Hisense", "Haier", "Candy", "Electrolux", "Indesit", "Hotpoint",
-          "Ariston", "Panasonic", "Sharp", "Teka", "Smeg", "Bertazzoni", "Ikea")
+import tables as T
 
-SHOPS = {
-    "amazon.it": "Amazon.it",
-    "unieuro.it": "Unieuro",
-    "mediaworld.it": "MediaWorld",
-    "euronics.it": "Euronics",
-    "trony.it": "Trony",
-    "expert.it": "Expert",
-    "eprice.it": "ePrice",
-    "yeppon.it": "Yeppon",
-    "idealo.it": "idealo",
-    "trovaprezzi.it": "Trovaprezzi",
-    "monclick.it": "Monclick",
-    "comet.it": "Comet",
-    "decathlon.it": "Decathlon",
-    "leroymerlin.it": "Leroy Merlin",
-}
+BRANDS = T.BRANDS
+SHOPS = T.SHOPS
 
 SEARCH_HEAD_RE = re.compile(r"^(\d{1,2})\.\s+(.*\S)\s*$")
 SEARCH_URL_RE = re.compile(r"^\s+(https?://\S+)\s*$")
@@ -58,11 +42,35 @@ DIMS_RE = re.compile(
     r"(?:dimensioni|dimensions|misure|ingombro)\D{0,20}?"
     r"(\d{2,3})\s?[x×]\s?(\d{2,3})\s?[x×]\s?(\d{2,3})", re.I)
 CAPACITY_RE = re.compile(r"(\d{1,2}(?:[.,]\d)?)\s?kg\b", re.I)
+# `(?![A-Za-z])` is not cosmetic: without it "classe energetica | ASCIUGATRICE"
+# matched the "E" at the end of ASCIUGATRICE and a class C dryer was filed as E.
+# `\b...\b` around the word: without it "classe, consumi" matched `class` and
+# then read the "e" of "classe" as the energy class.
 CLASS_RE = re.compile(
-    r"class(?:e|i)?\s*(?:di\s+)?(?:efficienza\s+)?(?:energetica\s*)?[:\-]?\s*([A-G]\+*)",
+    r"\bclass(?:e|i)?\b\s*(?:di\s+)?(?:efficienza\s+)?(?:energetica\s*)?[:\-]?\s*"
+    r"([A-G]\+*)(?![A-Za-z])",
     re.I)
 CLASS_EN_RE = re.compile(r"energy\s+(?:class|efficiency\s+class)\s*:?\s*([A-G]\+*)", re.I)
 HEATPUMP_RE = re.compile(r"pompa di calore|heat\s?pump", re.I)
+
+# A price *block* (a product card, a DOM node the shop marks as the price) is
+# different from a page: it contains the list price, the current price and the
+# instalment plan in that order. MediaWorld renders
+#   "Consigliato 699,– € | 699,00€ | 599, 49 € | 599,49€ | ... | 24 rate da 28,70 €"
+# and Amazon sells the same dryer at "599,49 €" in one element. Cutting at the
+# call-to-action/financing marker and dropping the RRP label leaves the amount
+# the shop is asking now, which on both shops is the last one.
+RRP_RE = re.compile(
+    r"(?:prezzo\s+consigliato|consigliato|rrp|listino|invece\s+di)[^€\d]{0,14}\d[\d.,]*\s*€?",
+    re.I)
+CTA_CUT_RE = re.compile(
+    r"(?:aggiungi al carrello|al carrello|compra ora|buy now|add to cart|acquista|"
+    r"consegna|spedizione|iva inclusa|rate mensili|finanziamento|pagamento a rate)",
+    re.I)
+# Shop search cards carry a facet label ("Scheda classe energetica") right before
+# the product name, which is what made the class regex read a letter out of it.
+CARD_NOISE_RE = re.compile(
+    r"scheda\s+classe\s+energetica|mediaworld\s+consiglia|mms-[a-z-]+", re.I)
 
 SHOP_HOST_RE = re.compile(r"^https?://(?:www\.)?([^/]+)", re.I)
 
@@ -217,6 +225,66 @@ def _depth(text: str):
     return None
 
 
+def card_text(text: str) -> str:
+    """A search card / product block without the shop's facet labels."""
+    text = CARD_NOISE_RE.sub(" ", text or "")
+    # "... energetica | ASCIUGATRICE LG ..." leaves a leading separator once the
+    # label is gone, and it ended up inside the product name ("LG | LG RC80").
+    return re.sub(r"\s+", " ", text).strip(" |,;:·-–")
+
+
+def _amounts(text: str) -> list[float]:
+    # "599, 49 €" is how a split whole/decimal price renders once the newline
+    # between the two halves is collapsed: glue it back before matching.
+    text = re.sub(r"(\d)\s*([.,])\s+(\d{1,2})(?=\s*(?:€|EUR|\b))", r"\1\2\3", text or "")
+    out = []
+    for found in PRICE_RE.finditer(text):
+        value = found.group(1) or found.group(2)
+        try:
+            amount = float(value.replace(".", "").replace(",", "."))
+        except Exception:
+            continue
+        if 80 <= amount <= 9000:
+            out.append(amount)
+    return out
+
+
+def block_price(text: str):
+    """The price a shop is *asking now*, read from a card or a price block.
+
+    Same numbers a person reads off the card: the RRP says 699, the price next
+    to the cart button says 599,49. The instalment plan is cut, not parsed.
+    """
+    text = " ".join((text or "").split())
+    if not text:
+        return None
+    cut = CTA_CUT_RE.search(text)
+    if cut:
+        text = text[:cut.start()]
+    text = RRP_RE.sub(" ", text)
+    amounts = _amounts(text)
+    if not amounts:
+        return None
+    # The shop repeats the price it is asking (whole+decimal, then the same
+    # number again) and mentions the RRP once: the most frequent amount wins,
+    # the later one on a tie. Delivery fees and instalments are below the range.
+    counts: dict[float, list[int]] = {}
+    for index, amount in enumerate(amounts):
+        counts.setdefault(amount, [0, index])[0] += 1
+    return max(counts.items(), key=lambda kv: (kv[1][0], kv[1][1]))[0]
+
+
+def single_price(text: str):
+    """The only price in the window, or None when the window is ambiguous.
+
+    The fallback for a server-rendered page whose amount carries no label at
+    all ("649,00 €" alone in the buy box). Used only when exactly one distinct
+    amount is present: a page with an accessory price keeps a missing price.
+    """
+    amounts = sorted(set(_amounts(text)))
+    return amounts[0] if len(amounts) == 1 else None
+
+
 def snippet_price(text: str):
     """The current price quoted by a shop's own search snippet.
 
@@ -263,23 +331,35 @@ def brand_of(*texts) -> str:
     return ""
 
 
-def product(url: str, title: str = "", text: str = "", ld=None) -> dict:
-    """One candidate record. Missing fields stay None: never guessed."""
+def product(url: str, title: str = "", text: str = "", ld=None,
+            price_hint: str = "", allow_bare: bool = False) -> dict:
+    """One candidate record. Missing fields stay None: never guessed.
+
+    `price_hint` is the shop's own price block (a card, or the DOM nodes the
+    shop marks as the price). It is preferred over the page prose because on a
+    JavaScript shop the prose is menus and the price is in an element.
+    """
     structured = parse_ld(ld or [])
-    body = " ".join((text or "").split())
-    name = structured.get("name") or title or ""
+    body = " ".join((card_text(text) or "").split())
+    name = structured.get("name") or title or body[:90]
     name = re.split(r"\s+[|\-–]\s+", name)[0].strip()[:90]
+    # A shop card puts the specs in its first line and a SERP title carries them
+    # too ("Asciugatrice LG RC80 8 kg pompa di calore"): both are page text.
+    scope = ("%s %s" % (title or "", body)).strip()
+    price = structured.get("price") or block_price(price_hint) or _price(body[:4000])
+    if price is None and allow_bare:
+        price = single_price(body[:1500])
     record = {
         "url": url,
         "shop": shop_of(url),
         "title": (title or name)[:120],
         "name": name,
         "brand": brand_of(name, title, body[:300], url),
-        "price": structured.get("price") or _price(body[:4000]),
-        "depth_cm": _depth(body),
-        "capacity_kg": _capacity(body),
-        "energy_class": _energy_class(body),
-        "heat_pump": bool(HEATPUMP_RE.search(body)),
+        "price": price,
+        "depth_cm": _depth(scope),
+        "capacity_kg": _capacity(scope),
+        "energy_class": _energy_class(scope),
+        "heat_pump": bool(HEATPUMP_RE.search(scope)),
         "text": body[:1200],
     }
     return record
@@ -291,6 +371,14 @@ def merge(base: dict, extra: dict) -> dict:
         if value not in (None, "", [], {}) and out.get(key) in (None, "", [], {}):
             out[key] = value
     return out
+
+
+def fields(text: str) -> dict:
+    """The spec fields of any text block (a SERP snippet, a shop card)."""
+    scope = " ".join((card_text(text) or "").split())
+    return {"depth_cm": _depth(scope), "capacity_kg": _capacity(scope),
+            "energy_class": _energy_class(scope),
+            "heat_pump": bool(HEATPUMP_RE.search(scope))}
 
 
 def normalise_class(value: str):
@@ -327,7 +415,17 @@ def label(record: dict) -> str:
     # pompa di calore"): cut the name at the first spec fragment.
     name = re.split(r"\s+(?:\d{1,2}\s?kg\b|pompa di calore|classe\s+[a-g]\b|"
                     r"heat pump|energy class)", name, maxsplit=1, flags=re.I)[0]
+    # "... GD 9N5BX-S A pompa di calore" splits at pompa di calore and leaves a
+    # dangling article ("GD 9N5BX-S A").
+    name = re.sub(r"\s+[aA]$", "", name)
     name = re.sub(r"\s+", " ", name).strip(" -–:,") or "?"
+    if brand:
+        # A promo banner in front of the product ("ELCTROLUX CELEBRA 35 ANNI CON
+        # NOI ELECTROLUX EW6HZ1CH8C"): the second occurrence of the brand is
+        # where the model name starts.
+        hits = list(re.finditer(r"\b%s\b" % re.escape(brand), name, re.I))
+        if len(hits) > 1:
+            name = name[hits[1].start():]
     if brand and name.lower().startswith(brand.lower()):
         value = name
     elif brand:
@@ -335,22 +433,3 @@ def label(record: dict) -> str:
     else:
         value = name
     return re.sub(r"\s+", " ", value)[:70]
-
-
-def line(record: dict, lang: str = "it") -> str:
-    parts = []
-    if record.get("capacity_kg"):
-        parts.append("%g kg" % record["capacity_kg"])
-    energy = normalise_class(record.get("energy_class"))
-    if energy:
-        parts.append(energy)
-    if record.get("depth_cm"):
-        parts.append(("%g cm" if lang == "en" else "%g cm di profondità")
-                     % record["depth_cm"])
-    if record.get("price"):
-        price = ("€%.0f" % record["price"]) if float(record["price"]).is_integer() \
-            else ("€%.2f" % record["price"])
-        parts.append(price + (" (*)" if record.get("price_source") == "snippet" else ""))
-    return "• %s — %s — [%s](%s)" % (label(record), ", ".join(parts) or "dati parziali",
-                                     record.get("shop") or shop_of(record.get("url")),
-                                     record.get("url"))

@@ -62,7 +62,7 @@ curl/agents─┘    │  · dynamic tool surface (top-k schemas)       │
 | `embedding-model` | Qwen3-Embedding-0.6B Q8_0 | 0.64 GB | — | — | routing prototypes, RAG, memory (1024-d) |
 | `chat` | LFM3-1.7B Q4_0 | 1.05 GB | 10 tok/s | 60 tok/s | chitchat, query rewriting, general answers |
 | `tool` | LFM2-1.2B-Tool Q4_0 | 0.66 GB | 14 tok/s | 87 tok/s | emits one native tool call, non-thinking |
-| `rag` | Qwen3-1.7B Q4_K_M | 1.22 GB | 7.3 tok/s | 30 tok/s | synthesis from the evidence pack, thinking off |
+| `rag` | Qwen3-1.7B Q4_K_M | 1.22 GB | 7.3 tok/s | 30 tok/s | synthesis from the evidence pack; the reasoning tier (`bolt`/`reasoner`), thinking on for `reason` turns |
 | `extract` | LFM2-350M-Extract Q4_0 | 0.21 GB | 42 tok/s | 278 tok/s | schema-shaped JSON extraction |
 | `deep` | Qwen3-4B-Instruct-2507 Q4_K_M | 2.38 GB | 3.4 tok/s | 12 tok/s | opt-in precision, on demand |
 | `vision` | LFM3-VL-2B + mmproj | 1.25 GB | — | — | images, OCR, screenshots |
@@ -182,10 +182,12 @@ model is not asked to remember facts; it is asked to read the evidence in front 
    automation on `cheap/auto` sent 12 499 tokens against an 8 192 window after
    seven raw `web_url_read` dumps, and the proxy in front of the board answered
    `HTTP 413 prompt_too_large` before this router saw the request. Two changes
-   since: the `chat` and `tool` tiers run **`--ctx-size 16384`** (KV cost of a
-   tri-hybrid backbone: ~+0.2 GB, and zero on a short prompt — prefill follows the
-   tokens sent, not `n_ctx`), and the router compacts to a target well inside it,
-   so the window is the door and the budget is the policy.
+   since: the `chat`, `tool` and `rag` tiers run **`--ctx-size 16384`** (KV cost of
+   a tri-hybrid backbone: ~+0.2 GB, and zero on a short prompt — prefill follows
+   the tokens sent, not `n_ctx`), and the router compacts to a target well inside
+   it, so the window is the door and the budget is the policy. `rag` joined them
+   on 1 Dec 2026 when it also became the reasoning tier: `bolt`/`reasoner` is the
+   model a long chat reaches, so it must not be the one with half the window.
 
 ### Shared files
 
@@ -287,7 +289,7 @@ Everything is an environment variable on `llm-router.service` (defaults in
 | `ROUTER_SYNTH_TEMPERATURE` | `0.2` | synthesis sampling |
 | `ROUTER_TOOL_RESULT_MAX_CHARS` | `1500` | cap per tool result |
 | `ROUTER_TOOL_LOOP_MAX_RESULTS` | `10` | loop guard |
-| `ROUTER_CONTEXT_LENGTH` | `16384` | advertised window (`chat`/`tool`; `ROUTER_CTX_*` per tier) |
+| `ROUTER_CONTEXT_LENGTH` | `16384` | advertised window (`chat`/`tool`/`rag`; `ROUTER_CTX_*` per tier, `vision` 6144) |
 | `ROUTER_BUDGET` | `1` | deterministic prompt budget before the wire |
 | `ROUTER_BUDGET_RESERVE` | `1024` | output room reserved (client `max_tokens` wins, capped at ctx/3) |
 | `ROUTER_BUDGET_SAFETY` | `256` | chat-template overhead |

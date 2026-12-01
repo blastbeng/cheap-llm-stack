@@ -21,16 +21,23 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import urllib.error
 import urllib.request
 
-TIMEOUT = 120.0
+# The last hop of a plan is a real synthesis call on a 1.7B at ~7 tok/s: the
+# answer is written by the model from the ledger, so it is bounded by
+# ROUTER_LEDGER_MAX_TOKENS, not by the router.
+TIMEOUT = 300.0
 
 TOOLS = [
     "web_search", "web_url_read", "search_and_read", "send_message",
     "read_image", "chroma_query_documents", "openterminal_run",
     "openterminal_file", "run_tool", "find_tool",
+    # Open WebUI's flat surface carries these, and the research plan opens a
+    # shop's own result grid with them.
+    "browser_navigate", "browser_evaluate",
 ]
 PREFIX = "mcp-tools-lite_"
 
@@ -92,6 +99,61 @@ Pompa di calore
 """,
 }
 
+def _result(obj) -> str:
+    """A `browser_evaluate` reply: `### Result` then the JSON, quoted."""
+    return "### Result\n%s\n\n### Ran Playwright code" % json.dumps(json.dumps(obj))
+
+
+def _card(url: str, name: str, kg: str, depth: str, energy: str, price: str,
+          rrp: str = "") -> dict:
+    """A shop result card as MediaWorld renders it (measured 1 Dec 2026)."""
+    text = ("Scheda classe energetica | ASCIUGATRICE %s A pompa di calore, %s kg, "
+            "profondità %s cm, 60 dB(A), Bianco, Classe %s | "
+            "Consigliato %s,– € | %s | %s | CONSEGNA GRATIS | "
+            "IVA inclusa ed Eco-contributo RAEE | 24 rate mensili da 27,04 € | "
+            "Aggiungi al carrello" % (name, kg, depth, energy,
+                                      (rrp or price).split(",")[0],
+                                      "%s €" % price, "%s€" % price.replace(" ", "")))
+    return {"url": url, "text": text}
+
+
+SEARCH_PREFIX = "https://www.mediaworld.it/it/search.html?query="
+# One result grid, as the browser script sees it: the price block of each card
+# carries the RRP then the current price, exactly like the live page.
+MEDIAWORLD = {"url": SEARCH_PREFIX + "asciugatrice%208%20kg%20classe%20A",
+              "cards": [
+                  _card("https://www.mediaworld.it/it/product/_lg-rc80v9av2w-8-kg-"
+                        "55-cm-classe-a-111111.html", "LG RC80V9AV2W", "8", "55", "A",
+                        "649,00", rrp="749"),
+                  _card("https://www.mediaworld.it/it/product/_bosch-wqg233d40-8-kg-"
+                        "51-cm-classe-a-222222.html", "BOSCH WQG233D40", "8", "51", "A",
+                        "659,00", rrp="799"),
+                  # Over size on purpose: 60 cm must never be listed as compact.
+                  _card("https://www.mediaworld.it/it/product/_samsung-dv80ta020-8-kg-"
+                        "60-cm-classe-a-333333.html", "SAMSUNG DV80TA020", "8", "60",
+                        "A", "899,00"),
+              ], "text": "Risultati asciugatrice 8 kg classe A"}
+
+MEDIAWORLD_NONE = {"url": MEDIAWORLD["url"], "cards": [
+    _card("https://www.mediaworld.it/it/product/_candy-gd9n5bx-9-kg-63-cm-classe-c-"
+          "444444.html", "CANDY GD 9N5BX-S", "9", "63", "C", "499,00"),
+    _card("https://www.mediaworld.it/it/product/_beko-mwbmt392-9-kg-672-cm-classe-c-"
+          "555555.html", "BEKO MWBMT392B_IT", "9", "67", "C", "459,00"),
+]}
+
+# A SERP that returns only guide pages, no shop: the dryers automation died on
+# exactly this ("no model with a readable spec sheet was found").
+JUNK_SERP = """1. Asciugatrici 2026: guida all'acquisto
+   https://www.tuttogreen.it/asciugatrici-guida-acquisto/
+   Come scegliere una asciugatrice: capacità, classe, consumi.
+2. Migliori asciugatrici 2026
+   https://www.altroconsumo.it/casa-e-famiglia/asciugatrici
+   Prova comparativa di 12 asciugatrici.
+3. Asciugatrici LG: sito ufficiale
+   https://www.lg.com/it/asciugatrici
+   Scopri la gamma LG.
+"""
+
 DRYERS_PROMPT = """Every day, find the best COMPACT tumble dryers (dryers only, not
 washer-dryers) with heat pump, energy class A-C, at the best price in Italy, and
 send the results to Telegram.
@@ -108,12 +170,18 @@ RESEARCH
 
 
 class Runner:
-    def __init__(self, url: str, verbose: bool = False):
+    def __init__(self, url: str, verbose: bool = False, serp=SERP,
+                 search_page=MEDIAWORLD, shell=("done, exit 0\nOK /tmp/llm-img-test0001.jpg "
+                                               "4242 jpg",)):
         self.url = url.rstrip("/")
         self.verbose = verbose
         self.sent = []
         self.calls = []
         self.hops = 0
+        self.serp = serp
+        self.search_page = search_page
+        self.shell = list(shell)
+        self.nav = ""
 
     def post(self, messages, tools=None, extra=None):
         body = {"model": "auto", "messages": messages, "stream": False}
@@ -146,10 +214,8 @@ class Runner:
         self.calls.append((base, args))
         if self.verbose:
             print("    call %s %s" % (base, json.dumps(args, ensure_ascii=False)[:120]))
-        if base == "web_search":
-            return SERP
-        if base == "search_and_read":
-            return SERP
+        if base in ("web_search", "search_and_read"):
+            return self.serp
         if base == "web_url_read":
             return PAGES.get(str(args.get("url") or ""), "")
         if base == "send_message":
@@ -159,11 +225,16 @@ class Runner:
             self.sent.append("photo:%s" % args.get("filePath"))
             return "photo sent"
         if base == "openterminal_run":
-            return "done, exit 0\nOK /tmp/llm-img-test0001.jpg 4242"
+            used = sum(1 for c in self.calls if c[0] == "openterminal_run") - 1
+            return self.shell[min(used, len(self.shell) - 1)]
         if base == "browser_navigate":
+            self.nav = str(args.get("url") or "")
             return "### Page - Page Title: fixture"
         if base == "browser_evaluate":
-            return '### Result\n"{\\"url\\": \\"\\", \\"title\\": \\"\\", \\"text\\": \\"\\"}"'
+            if self.nav.startswith(SEARCH_PREFIX):
+                return _result(self.search_page)
+            return _result({"url": self.nav, "title": "", "prices": [],
+                            "ld": [], "text": ""})
         return "ok"
 
     def loop(self, prompt, tools=None, extra=None, limit=20):
@@ -196,7 +267,10 @@ def case_dryers(runner: Runner):
     for brand in ("LG", "Bosch", "AEG"):
         if brand not in answer:
             problems.append("expected product missing: %s" % brand)
-    if "€" not in answer:
+    # The records carry "EUR 649.00" and the synthesis keeps numbers unchanged, so
+    # the currency label may stay EUR: what matters is that a price is there.
+    if not re.search(r"\d+[.,]\d{2}\s*(?:€|EUR|euro)|(?:€|EUR|euro)\s*\d+[.,]\d{2}",
+                     answer, re.I):
         problems.append("no price in the answer")
     if "https://..." in answer or "(https://...)" in answer:
         problems.append("placeholder URL copied from the prompt")
@@ -223,8 +297,113 @@ def case_image(runner: Runner):
         path = str((sent_photo[0][1] or {}).get("filePath") or "")
         if not path.startswith("/tmp/"):
             problems.append("send_photo got a non-shared path: %r" % path)
-    if "inviato" not in answer.lower() and "sent" not in answer.lower():
+    # The model writes the sentence: "inviata"/"inviato"/"sent" all confirm it, and
+    # the language is whatever the question was asked in.
+    low = answer.lower()
+    if not any(word in low for word in ("invia", "sent", "mandat", "spedit")):
         problems.append("the final answer does not confirm the send: %r" % answer[:120])
+    return problems, answer
+
+
+def case_dryers_js(runner: Runner):
+    """The live failure: a SERP of guides, then the shop's own result grid.
+
+    Measured 1 Dec 2026 on chat c87928d5: three searches returned guide pages,
+    five browser pairs read Amazon menus and a MediaWorld service page, and the
+    answer was "no model found". One MediaWorld search page answers with cards
+    that carry the specs and the price, so the run must finish from them.
+    """
+    runner.serp = JUNK_SERP
+    headers, answer = runner.loop(DRYERS_PROMPT, tool_schemas())
+    problems = []
+    low = answer.lower()
+    for brand in ("lg", "bosch"):
+        if brand not in low:
+            problems.append("expected product missing: %s" % brand)
+    if "649" not in answer and "659" not in answer:
+        problems.append("no card price in the answer")
+    if "899" in answer:
+        problems.append("the 60 cm model's price reached the answer")
+    if "Nessun modello" in answer or "No matching model" in answer:
+        problems.append("the answer claims nothing was found while the grid had two")
+    if not any(c[0] == "browser_evaluate" for c in runner.calls):
+        problems.append("the shop search page was never evaluated")
+    # 2 of the hops are the Telegram send and its confirmation; the research
+    # part is two searches, two result grids and nothing else.
+    navs = [c for c in runner.calls if c[0] == "browser_navigate"]
+    if len(navs) > 2:
+        problems.append("%d result pages were opened for one grid" % len(navs))
+    if runner.hops > 8:
+        problems.append("the run used %d hops: it should finish on the grid"
+                        % runner.hops)
+    return problems, answer
+
+
+def case_dryers_none(runner: Runner):
+    """Nothing fits: the answer must say what it saw and why, not "nothing found"."""
+    runner.serp = JUNK_SERP
+    runner.search_page = MEDIAWORLD_NONE
+    headers, answer = runner.loop(DRYERS_PROMPT, tool_schemas())
+    problems = []
+    low = answer.lower()
+    # The model writes the sentence, so the check is on the facts it must carry:
+    # both candidates, their depths, and an explicit "nothing fits".
+    if not any(h in low for h in ("no matching", "nessun modello", "none meet",
+                                  "nothing fits", "no model")):
+        problems.append("the answer does not state that nothing fits: %r" % answer[:200])
+    for fragment in ("63 cm", "67 cm"):
+        if fragment not in answer:
+            problems.append("missing depth %r" % fragment)
+    for brand in ("candy", "beko"):
+        if brand not in low:
+            problems.append("missing rejected candidate %r" % brand)
+    # The ledger carries the two MediaWorld links, and the answer may quote them
+    # or not: what it may never do is carry a link the ledger does not have (the
+    # 1.7B invented an amazon.it URL for a model that does not exist).
+    links = re.findall(r"https?://[^\s),]+", answer)
+    foreign = [link for link in links
+               if not link.startswith("https://www.mediaworld.it/it/product/")]
+    if foreign:
+        problems.append("the answer contains a link that is not in the data: %s" % foreign)
+    return problems, answer
+
+
+def case_image_retry(runner: Runner):
+    """The first lookup finds nothing, the simplified subject does: send it."""
+    runner.shell = ("NO-SOURCE", "done, exit 0\nOK /tmp/llm-img-abc123.jpg 372038 jpg")
+    # A qualifier ("conduttore") is what makes the second attempt different:
+    # "Gerry Scotti conduttore" has no article, "Gerry Scotti" does.
+    headers, answer = runner.loop(
+        "puoi inviarmi un immagine di gerry scotti conduttore?", tool_schemas())
+    problems = []
+    runs = [c for c in runner.calls if c[0] == "openterminal_run"]
+    if len(runs) < 2:
+        problems.append("the second attempt never ran (%d shell hop(s))" % len(runs))
+    else:
+        first = str(runs[0][1].get("command"))
+        second = str(runs[1][1].get("command"))
+        if "gerry_scotti_conduttore" not in first:
+            problems.append("the first attempt is not the literal subject: %r" % first[:160])
+        if "gerry_scotti_conduttore" in second:
+            problems.append("the retry repeated the same subject instead of "
+                            "simplifying it")
+    if not [c for c in runner.calls if c[0] == "send_photo"]:
+        problems.append("send_photo was never called after the retry succeeded")
+    return problems, answer
+
+
+def case_image_missing(runner: Runner):
+    """Both attempts fail: the answer says where it looked, and blames nobody."""
+    runner.shell = ("NO-SOURCE", "NO-SOURCE")
+    headers, answer = runner.loop("puoi inviarmi un immagine di gerry scotti?",
+                                  tool_schemas())
+    problems = []
+    if [c for c in runner.calls if c[0] == "send_photo"]:
+        problems.append("a photo was sent although no image was found")
+    if "Wikipedia" not in answer and "Commons" not in answer:
+        problems.append("the answer does not say where it looked: %r" % answer[:200])
+    if "precisare il soggetto" in answer:
+        problems.append("the answer blames the user for a URL bug")
     return problems, answer
 
 
@@ -271,7 +450,11 @@ def case_refusal(runner: Runner):
 
 CASES = {
     "dryers": case_dryers,
+    "dryers-js": case_dryers_js,
+    "dryers-none": case_dryers_none,
     "image": case_image,
+    "image-retry": case_image_retry,
+    "image-missing": case_image_missing,
     "capability": case_capability,
     "task": case_task,
     "refusal": case_refusal,

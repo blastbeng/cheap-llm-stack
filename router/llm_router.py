@@ -7,22 +7,23 @@ It decides *which* model should answer a request, so that the expensive act of
 switching models happens rarely and always on purpose.
 
 Why a router and not "one big model":
-  * the text workhorse is Nemotron-3.5-Bolt-E4B (gemma4, dense per token, 5.74 GiB,
-    2.8 tok/s here). It is slow, but it is the model the stack chose for answer
-    quality after Moon-Beam-8B-A1B was retired on 30 Nov 2026, and on this board
-    only one 5-6 GB text model is resident anyway;
+  * since 30 Nov 2026 the stack is a pipeline of small specialists, all resident
+    (3.8 GB): LFM3-1.7B for chat, LFM2-1.2B-Tool for calls, Qwen3-1.7B (bolt /
+    `reasoner`) for grounded synthesis and reasoning, LFM2-350M for extraction;
+    the 4B Qwen3-4B-Instruct is the opt-in precision tier and the 8B MoE
+    (Moon-Beam) is retired and gone from config.yaml;
   * llama-swap can only swap by request *model name*, it cannot inspect content;
   * therefore content-aware routing belongs in this small proxy: keep the cheap,
     always-resident models for what they are good at, and pay a swap only when the
-    request genuinely needs the 5.7 GB workhorse, the OCR VLM or the embedding model.
+    request genuinely needs the 4B, the VLM or the embedding model.
 
 Decision cascade (fastest first):
-  0. tools in the request, or a tool result in the history -> tools (bolt agent)
+  0. tools in the request, or a tool result in the history -> tools / synth
   1. explicit model in the request  -> pass through untouched (no routing at all)
   2. images present                 -> vision (single VLM) ; OCR hints only relabel it
   3. deterministic keyword rules     -> code / translate / summarize / reason / trivial
   4. embedding similarity            -> reuses the always-on embedding-model, 0 extra RAM
-  5. default                         -> bolt (text workhorse)
+  5. default                         -> chat (LFM3-1.7B)
 
 Tool calling is the reason step 0 exists. An agent client (Open WebUI, or anything
 that speaks OpenAI + MCP/tools) sends `tools` on every turn and expects the same
@@ -37,9 +38,10 @@ that changes behaviour here: at 0 the thinking leaks into `content`; the call tu
 needs ~90 tokens of thought, and the answer turn needs 256. At 2.8 tok/s every
 extra thought token costs 0.36 s, so the router keeps the budgets tight.
 
-There is no escalation any more: the quality tier *is* the default. The `deep`
-route and its sticky table stay as an alias for an explicit `model: deep`
-(which now resolves to bolt), but `auto` has nowhere higher to go.
+There is no automatic escalation: `deep` (Qwen3-4B, 3.4 tok/s) is reachable only
+by asking for it (`model: deep`), because on this board "better" costs 20x the
+wall clock. The `reason` route instead uses bolt with thinking ON per request —
+the same model the synthesis turn uses with thinking off.
 
 Every route is sticky per session (X-Session-Id header, else a hash of the first
 user message, else client IP+UA) for STICKY_TTL seconds, and the decision is made
@@ -83,6 +85,7 @@ import grounding as G
 import metatools as MT
 import policy as POLICY
 import research as RESEARCH
+import tables as TABLES
 
 UPSTREAM_HOST = os.environ.get("LLAMA_SWAP_HOST", "127.0.0.1")
 UPSTREAM_PORT = int(os.environ.get("LLAMA_SWAP_PORT", "10001"))
@@ -144,6 +147,11 @@ ROUTE_BUDGET = {
 # answer at 200 tokens truncates the call instead of the prose, which the agent then
 # never sees. Raise the ceiling on tool turns only, never lower a client's value.
 TOOLS_MIN_MAX_TOKENS = int(os.environ.get("ROUTER_TOOLS_MIN_MAX_TOKENS", "800"))
+# The reasoning route (bolt, thinking on) must be allowed the thought *and* the
+# answer inside max_tokens, because they share it. Measured on the board, 1 Dec
+# 2026: max_tokens 200 -> 356 chars of reasoning_content and an EMPTY content;
+# 700 -> the answer after the thought. 1024 is 256 of thought plus room.
+REASON_MIN_MAX_TOKENS = int(os.environ.get("ROUTER_REASON_MIN_MAX_TOKENS", "1024"))
 # A tool turn is two different jobs and they want opposite budgets.
 #   * emitting a call  -> 32 tokens of thinking is measured 7/7 at 17-19 s;
 #   * writing the answer from the tool result -> the thinking has to FIT, or the
@@ -188,6 +196,54 @@ TOOLS_GROUNDING_NOTE = os.environ.get(
     "data that is there; do not add facts that the results do not contain — if a "
     "detail is missing, say so.")
 TOOLS_ANSWER_TEMPERATURE = float(os.environ.get("ROUTER_TOOLS_ANSWER_TEMPERATURE", "0.2"))
+# The agent plans (research over shops, image lookup) hand over a ledger of what
+# they actually saw, and this is the instruction the synthesis model gets. It is
+# English because the model is measurably better at following an English
+# instruction, and it says "answer in the language of the question" because the
+# answer is the only thing that must be localised — the data never is.
+LEDGER_SYSTEM = os.environ.get(
+    "ROUTER_LEDGER_SYSTEM",
+    "Write the answer to the question from the records below, and from nothing else. "
+    "Every record is already exact: keep its names, numbers and links unchanged, "
+    "translate only the labels and the reasons into the language of the question, "
+    "and never add a shop, a model, a price or a spec that is not there. Use one "
+    "short bullet per recommended model (model, specs, price, link) and one line for "
+    "the candidates marked partial or rejected, with their reason. If no record "
+    "starts with 'fits:', then no model matches: say that first, then list what was "
+    "seen and why it does not qualify. Never propose a model, a shop or a link that "
+    "is not in a record. Do not print the [S#] ids, the field names or the word "
+    "'record'. No preamble, no closing question.")
+# A picture lookup is one finished sentence, not a row of fields: told to fill
+# "model, specs, price, link" the 1.7B turned "searched Wikipedia, the pageimages
+# API and Commons, nothing passed the check" into a product line and lost the
+# sources (measured 1 Dec 2026). Translation is the shape that survives: 3/3
+# records kept every name, the paths and the reasons.
+LEDGER_IMAGE_SYSTEM = os.environ.get(
+    "ROUTER_LEDGER_IMAGE_SYSTEM",
+    "Each record below is a finished sentence in English about the outcome of a "
+    "picture lookup. Answer the question by translating those sentences into the "
+    "language of the question: keep every name, path, link and number exactly as it "
+    "is, and keep every detail, including the sources that were searched and the "
+    "reason nothing was sent. Do not add, drop or reorder facts. Do not print the "
+    "[S#] ids. No preamble, no closing question.")
+# "No record fits" is the hard branch: asked for "one bullet per recommended
+# model", the 1.7B kept inventing a recommended model to fill the shape (measured
+# 1 Dec 2026: "LG 3000 ... EUR 399.00 (not listed in the data)", "Euronics
+# E1000"). The prompt for that branch asks for the outcome and the rejected
+# candidates only, and says twice that nothing may be proposed.
+LEDGER_NONE_SYSTEM = os.environ.get(
+    "ROUTER_LEDGER_NONE_SYSTEM",
+    "None of the records below qualifies, and the records are the only data you "
+    "have. Answer the question in three sentences at most: first say that no model "
+    "meets the requirements; then name, one short line each, only the candidates "
+    "the records carry, with their price, their shop and the reason the record "
+    "gives for rejecting them. Never propose a model, a brand, a price or a link "
+    "that is not in a record, and do not suggest alternatives. Keep the names, "
+    "numbers and links exactly as they are. Do not print the [S#] ids or the field "
+    "names. No preamble, no closing question.")
+# The plan names the shape of its records; the router owns the prompt.
+LEDGER_SYSTEMS = {"records": LEDGER_SYSTEM, "none": LEDGER_NONE_SYSTEM,
+                  "image": LEDGER_IMAGE_SYSTEM}
 # Loop guard. A slow model can keep asking for "one more page":
 # measured on Open WebUI chat 1f7d4872 (web_search -> web_url_read EN -> IT,
 # 55 s per turn) it never stopped because every result was page chrome, and the
@@ -215,12 +271,12 @@ LOOP_GUARD_NOTE = os.environ.get(
     "[router] %d tool results are already in this turn and no further tool result "
     "will be available. Do not call a tool: answer now with what you have, and say "
     "explicitly what you could not verify.")
-# The `deep` route predates 30 Nov 2026, when `bolt` was an opt-in quality tier
-# reached by `auto` for long reasoning requests. Bolt is now the default and the
-# only text model, so there is nowhere to escalate to: DEEP_ENABLED defaults to 0
-# and the unit no longer sets it. The route, its thresholds and the sticky table
-# stay so that an explicit `model: deep` (a llama-swap alias of bolt) and a future
-# second text model do not need a code change.
+# The `deep` route reaches Qwen3-4B-Instruct-2507 (3.4 tok/s decode, 12 tok/s
+# prefill on this board). It is a deliberate opt-in, not a default: a 1.5 kB
+# evidence pack costs ~2 minutes before the first word. DEEP_ENABLED=0 means
+# `auto` never chooses it; the route, its thresholds and the sticky table stay
+# so that an explicit `model: deep` and a future resident 4B do not need a code
+# change. `looks_deep` and `deep_seen` are dormant while it is 0.
 DEEP_ENABLED = os.environ.get("ROUTER_DEEP_TIER", "0") == "1"
 # "Long enough to be worth an escalation", judged on the last user turn only.
 DEEP_MIN_CHARS = int(os.environ.get("ROUTER_DEEP_MIN_CHARS", "400"))
@@ -261,6 +317,20 @@ TOOL_FORCE = os.environ.get("ROUTER_TOOL_FORCE", "1") == "1"
 # model answers from the ledger instead of planning another call. 0 disables.
 SYNTH_AFTER = int(os.environ.get("ROUTER_SYNTH_AFTER", "2"))
 SYNTH_MIN_TOKENS = int(os.environ.get("ROUTER_SYNTH_MIN_TOKENS", "400"))
+# The ledger answer is a list, not an essay: at 7.3 tok/s on this board every 100
+# tokens is ~14 s of wall clock, and measurements on the agent plans show the
+# useful answer fits in ~250 tokens (one line per candidate).
+LEDGER_MAX_TOKENS = int(os.environ.get("ROUTER_LEDGER_MAX_TOKENS", "280"))
+# Numeric facts the model may not add: a price, a capacity, a depth. The ledger is
+# exact data, so a number in the answer that is not in the ledger is invented —
+# cheaper and more precise than the sentence-level verifier, which reads compact
+# records badly (measured: 0/3 claims "supported" on a 3-line ledger).
+# Both orders matter: the ledger writes "EUR 649.00" and "8 kg", a model may write
+# "649,00 €". A price in the "EUR 399.00" form was invisible to the guard and an
+# invented "EUR 399.00 (Yeppon)" reached the answer (measured 1 Dec 2026).
+FACT_RE = re.compile(
+    r"(?:(\d+(?:[.,]\d+)?)\s*(€|eur|euro|kg|cm|mm)(?![a-z]))"
+    r"|(?:(?:€|eur|euro)\s*(\d+(?:[.,]\d+)?)(?![\d.,]))", re.I)
 SYNTH_TEMPERATURE = float(os.environ.get("ROUTER_SYNTH_TEMPERATURE", "0.2"))
 # A question about a named entity, with no tool surface and no evidence, gets a
 # deterministic "non posso verificarlo" instead of a model call. This is the one
@@ -297,22 +367,172 @@ AGENT = os.environ.get("ROUTER_AGENT", "1") == "1"
 # into a prompt).
 RESEARCH_RESULT_CHARS = int(os.environ.get("ROUTER_RESEARCH_RESULT_CHARS", "9000"))
 
+# --------------------------------------------------------------- classifier ---
+# The intent decision used to be a regex cascade, and every reported mistake added
+# a rule. A regex cannot tell "spiega come funziona X" (world knowledge) from
+# "cerca X e dimmi" (a tool job), and the tables drifted. The decision belongs to
+# a model: one call, a fixed JSON schema, cached per question, and the rules stay
+# as the fallback when the model answers garbage or the upstream is down.
+# Measured on this board (1 Dec 2026): LFM2-350M-Extract answers "chitchat" for
+# everything (unusable), LFM3-1.7B is correct on 7/7 prompts at 3.0-5.2 s.
+CLASSIFIER = os.environ.get("ROUTER_CLASSIFIER", "1") == "1"
+CLASSIFIER_MODEL = os.environ.get("ROUTER_CLASSIFIER_MODEL", "chat")
+CLASSIFIER_TIMEOUT = float(os.environ.get("ROUTER_CLASSIFIER_TIMEOUT", "25"))
+CLASSIFIER_CACHE_TTL = int(os.environ.get("ROUTER_CLASSIFIER_TTL", "1800"))
+CLASSIFIER_MAX_CHARS = int(os.environ.get("ROUTER_CLASSIFIER_MAX_CHARS", "1200"))
+CLASSIFIER_PROMPT = os.environ.get(
+    "ROUTER_CLASSIFIER_PROMPT",
+    "Classify the user request. Answer with JSON only, no prose:\n"
+    '{"intent": "chitchat|question|explain|code|math|translate|summarize|extract|'
+    'shopping|research|image|action", "complexity": "low|high", '
+    '"needs_tools": true|false, "language": "<ISO 639-1 code>"}\n'
+    "explain = a why/how that world knowledge can answer; research = needs current "
+    "web pages or shop prices; action = send, remember or run something; image = "
+    "asks for or about a picture; code = write or debug code; math = a calculation "
+    "or a proof.")
+REFUSAL_MODEL = os.environ.get("ROUTER_REFUSAL_MODEL", "1") == "1"
+REFUSAL_SYSTEM = (
+    "The records say there is no evidence for this question. Reply in the language "
+    "of the question with two short sentences: you cannot verify it because no "
+    "search results or documents were provided, and the user can enable web search "
+    "(or repeat the question with a source) to get an answer with citations. Do not "
+    "answer the question itself and do not add facts, dates, names or numbers.")
+CAPABILITY_SYSTEM = (
+    "The records are the tools this assistant has right now. Answer the question "
+    "about them in the language of the question: one short bullet per capability, "
+    "with what it is for, and never claim a capability that is not in the records. "
+    "No preamble, no closing question.")
+INTENTS = {"chitchat", "question", "explain", "code", "math", "translate",
+           "summarize", "extract", "shopping", "research", "image", "action"}
+CLASS_ROUTES = {
+    "chitchat": "fast",
+    "question": "assistant",
+    "explain": "assistant",
+    "translate": "assistant",
+    "summarize": "assistant",
+    "shopping": "assistant",
+    "research": "assistant",
+    "action": "assistant",
+    "extract": "extract",
+    "code": "reason",
+    "math": "reason",
+    "image": "vision",
+}
+_class_cache: dict = {}
+_class_lock = threading.Lock()
+
+
+def _json_object(text: str):
+    """The first JSON object in a model reply, or None."""
+    text = (text or "").strip()
+    start = text.find("{")
+    end = text.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        value = json.loads(text[start:end + 1])
+    except Exception:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def classify(question: str):
+    """The model's reading of the request, or None when it is unavailable."""
+    if not CLASSIFIER or not (question or "").strip():
+        return None
+    key = hashlib.sha1((question.strip().lower())[:CLASSIFIER_MAX_CHARS].encode()).hexdigest()
+    now = time.time()
+    with _class_lock:
+        item = _class_cache.get(key)
+        if item and now - item[0] < CLASSIFIER_CACHE_TTL:
+            return item[1]
+    verdict = None
+    try:
+        payload = upstream_json(
+            "/v1/chat/completions",
+            {"model": CLASSIFIER_MODEL,
+             "messages": [{"role": "system", "content": CLASSIFIER_PROMPT},
+                          {"role": "user", "content": question[:CLASSIFIER_MAX_CHARS]}],
+             "temperature": 0, "max_tokens": 64, "stream": False,
+             "reasoning_budget_tokens": 0,
+             "chat_template_kwargs": {"enable_thinking": False}},
+            timeout=CLASSIFIER_TIMEOUT)
+        content = payload["choices"][0]["message"].get("content") or ""
+        verdict = _json_object(content)
+        if not verdict or str(verdict.get("intent")) not in INTENTS:
+            verdict = None
+    except Exception as exc:
+        log("classifier unavailable: %s" % exc)
+    with _class_lock:
+        if len(_class_cache) > 512:
+            _class_cache.clear()
+        _class_cache[key] = (now, verdict)
+    return verdict
+
+
+def route_for(verdict) -> str:
+    """The text route a classification implies ('' when it says nothing)."""
+    if not verdict:
+        return ""
+    intent = str(verdict.get("intent") or "")
+    route = CLASS_ROUTES.get(intent, "")
+    if intent in ("explain", "question") and str(verdict.get("complexity")) == "high":
+        route = "reason"
+    return route
+
+
+def answer_language(question: str) -> str:
+    """The English name of the question's language, or '' when unknown.
+
+    The name comes from the classifier, i.e. from a model that already had to read
+    the request — the router does not carry a stop-word table per language. The
+    synthesis prompts keep saying "in the language of the question" so this is an
+    amplifier, never the only instruction.
+    """
+    verdict = classify(question)
+    code = str((verdict or {}).get("language") or "").strip().lower()
+    code = code.split("-")[0].split("_")[0]
+    return TABLES.LANGUAGES.get(code, "")
+
+
+def ledger_prompt(shape: str, question: str, items=None) -> str:
+    """The synthesis system prompt for a record shape, plus the answer language.
+
+    The shape is what the plan says its records are; when it says nothing the
+    answer shape is read from the records themselves — a ledger with no "fits:"
+    line is the no-match case, which needs its own prompt.
+    """
+    prompt = LEDGER_SYSTEMS.get(shape or "", "")
+    if not prompt:
+        prompt = LEDGER_SYSTEM
+        if items is not None and not any(
+                str(item.get("text") or "").startswith("fits:") for item in items):
+            prompt = LEDGER_NONE_SYSTEM
+    name = answer_language(question)
+    return ("%s Write the answer in %s." % (prompt, name)) if name else prompt
+
+
 DEFAULT_ROUTE = "assistant"
 
 # route -> llama-swap model id
-# "assistant", "reason", "tools" and "deep" all land on `bolt`: since 30 Nov 2026 it
-# is the only text model, so there is nothing left to split between a default, a
-# quality escalation and an agent tier.
+#
+# `reason` lands on `rag` (Qwen3-1.7B, the model every client calls `bolt` or
+# `reasoner`): it is the only text model on the board that reasons *inside*
+# 1.7B, and the route turns its thinking on (see REASON_MIN_MAX_TOKENS).
+# `assistant`/`fast` stay on LFM3-1.7B, a chat model with a short thought
+# budget; `tools` is the non-thinking function-calling model; `deep` is the 4B
+# and stays opt-in (DEEP_ENABLED=0), because at 3.4 tok/s it is a decision, not
+# a default.
 ROUTE_MODEL = {
     "fast": "chat",            # LFM3-1.7B, general chat, 10 tok/s
     "assistant": "chat",       # general chat: LFM3-1.7B, 10 tok/s
-    "reason": "chat",
+    "reason": "rag",           # Qwen3-1.7B (bolt): the reasoning tier, thinking on
     "tools": "tool",           # LFM2-1.2B-Tool, 14 tok/s, non-thinking FC
     "synth": "rag",            # Qwen3-1.7B, answers only from the ledger
     "extract": "extract",      # LFM2-350M-Extract, 42 tok/s
     "vision": "vision",        # LFM3-VL-2B, on demand
     "vision-docs": "vision",
-    "deep": "deep",
+    "deep": "deep",            # Qwen3-4B-Instruct, opt-in only
     "embedding": "embedding-model",
 }
 
@@ -327,53 +547,11 @@ TEXT_ONLY = {"chat", "tool", "rag", "extract", "fast", "tiny", "lfm3", "lfm2", "
 # --------------------------------------------------------------- prototypes ---
 # One short utterance per intent, in English and Italian (this stack is used in
 # Italian). They are embedded once at startup with the always-on embedding model.
-PROTOTYPES = {
-    "fast": [
-        "what is the capital of france",
-        "convert 10 km to miles",
-        "say hello in three words",
-        "capitalize this sentence",
-        "give me a one line answer",
-        "qual è la capitale dell'italia",
-        "quanto fa 12 per 8",
-        "rispondi in una riga",
-    ],
-    "assistant": [
-        "explain how photosynthesis works",
-        "write a short email to my landlord",
-        "summarize this article for me",
-        "what are the pros and cons of electric cars",
-        "spiegami come funziona la fotosintesi",
-        "scrivimi una email per il mio padrone di casa",
-        "riassumi questo testo",
-    ],
-    "reason": [
-        "prove that the square root of 2 is irrational step by step",
-        "debug this stack trace and tell me the root cause",
-        "design a fault tolerant architecture for a queue service",
-        "refactor this module and explain the trade-offs",
-        "analyze the complexity of this algorithm",
-        "dimostra passo passo perché questo limite esiste",
-        "analizza questo codice e trova il bug",
-        "progetta l'architettura di un sistema distribuito",
-    ],
-    "vision": [
-        "what is in this photo",
-        "describe this picture",
-        "what breed is the dog in the image",
-        "che cosa si vede in questa foto",
-        "descrivi questa immagine",
-    ],
-    "vision-docs": [
-        "extract the text from this screenshot",
-        "read the numbers in this table and turn them into csv",
-        "transcribe this receipt into json",
-        "what does this scanned invoice say",
-        "estrai il testo da questo screenshot",
-        "leggi questa tabella e convertila in csv",
-        "trascrivi questa ricevuta in json",
-    ],
-}
+# One short utterance per intent, in English and in Italian (this stack is used
+# in Italian). They are embedded once at startup with the always-on embedding
+# model, so they are examples of what a user writes, not instructions to a model:
+# they live in tables.json with the rest of the domain data.
+PROTOTYPES = TABLES.PROTOTYPES
 
 # ---------------------------------------------------------------- rule hints ---
 # An actual snippet or crash in the message, not the *name* of a technology. The
@@ -462,10 +640,20 @@ FACTUAL_RE = re.compile(
 # A capitalised word that is not the first token is a name, a place or a title: the
 # request is about an entity, so the tier that has room for facts answers it.
 WORD_RE = re.compile(r"[^\W\d_]+", re.UNICODE)
+# A model code as a shop writes it: one to four letters, two to four digits, then
+# anything alphanumeric ("RC80V9AV2W", "WQG233D40", "DV80TA020AT", "WM2000B").
+# Not CODE_RE: that one answers "does this message contain code", and a dryer
+# model number is not code — it stole the code route from the reasoning tier.
+MODEL_CODE_RE = re.compile(r"\b[A-Z]{1,4}\d{2,4}[A-Z0-9-]*\b")
 
 
 def has_proper_noun(text: str) -> bool:
-    return any(w[0].isupper() and len(w) > 2 for w in WORD_RE.findall(text)[1:])
+    if any(w[0].isupper() and len(w) > 2 for w in WORD_RE.findall(text)[1:]):
+        return True
+    # A product or model code is a name too, and every part of it is too short to
+    # be a proper noun by length: "quanto costa l'asciugatrice LG RC80V9AV2W?"
+    # matched the trivial rule and the chat model invented "15.000-20.000 €".
+    return bool(MODEL_CODE_RE.search(text))
 
 
 def log(msg: str) -> None:
@@ -696,6 +884,27 @@ def sticky_put(key: str, route: str) -> None:
         _sticky[key] = (route, time.time())
 
 
+def sticky_drop(key: str) -> None:
+    with _sticky_lock:
+        _sticky.pop(key, None)
+
+
+def route_available(route: str) -> bool:
+    """Is this route reachable with the current configuration?
+
+    A sticky entry can outlive the configuration it was made under: a session
+    parked on `deep` while ROUTER_DEEP_TIER was 1 kept answering from the 4B
+    after the flag was turned off (the route is still in ROUTE_MODEL), i.e. 3.4
+    tok/s for every later turn of that chat. Unavailable routes are dropped
+    here instead of being trusted from the table.
+    """
+    if route not in ROUTE_MODEL and route not in ("fast", "rag"):
+        return False
+    if route == "deep" and not DEEP_ENABLED:
+        return False
+    return True
+
+
 def bump(route: str) -> None:
     with _stats_lock:
         _stats[route] = _stats.get(route, 0) + 1
@@ -819,7 +1028,11 @@ def normalize_reasoning(body: dict) -> dict:
     in charge instead, which ends the block cleanly.
     """
     kwargs = body.get("chat_template_kwargs")
-    if isinstance(kwargs, dict) and kwargs.pop("enable_thinking", None) is False:
+    # `get`, not `pop`: popping first deleted `enable_thinking: true` as well,
+    # so every route that asks for thinking (the `reason` tier) forwarded an
+    # empty kwargs dict and the model answered without thinking.
+    if isinstance(kwargs, dict) and kwargs.get("enable_thinking") is False:
+        kwargs.pop("enable_thinking", None)
         body["chat_template_kwargs"] = kwargs
         if not kwargs:
             body.pop("chat_template_kwargs", None)
@@ -839,6 +1052,109 @@ def normalize_reasoning(body: dict) -> dict:
 # tool call arrives as a parsed `tool_calls`, not as text. The markers are model
 # agnostic and harmless when the template does not use them.
 STOP_MARKERS = ("</|end_of_sentence|>", "</｜end▁of▁sentence>", "<|im_end|>")
+
+
+REFUSAL_MARKERS = ("cannot", "can not", "can't", "unable", "not able", "no evidence",
+                   "non posso", "non è possibile", "non posso verificare", "impossibile",
+                   "non ho i dati", "no results", "nessun risultato", "non verificabile")
+
+
+def _refusal_ok(answer: str, question: str) -> bool:
+    """True when the reply is a refusal, not a repetition or an answer."""
+    text = " ".join((answer or "").split())
+    if len(text) < 40:
+        return False
+    if text.strip().strip("?").lower() == " ".join((question or "").split()).strip("?").lower():
+        return False
+    low = text.lower()
+    return any(marker in low for marker in REFUSAL_MARKERS)
+
+
+def _adds_entity(answer: str, question: str) -> bool:
+    """True when the answer introduces a capitalised word the question lacks."""
+    known = {word.lower() for word in re.findall(r"[A-Za-zÀ-ÿ]{3,}", question or "")}
+    for word in re.findall(r"\b[A-ZÀ-Þ][A-Za-zÀ-ÿ]{2,}", answer or ""):
+        if word.lower() not in known:
+            return True
+    return False
+
+
+def _norm_number(text: str) -> str:
+    text = (text or "").strip().replace(",", ".")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text or "0"
+
+
+URL_RE = re.compile(r"https?://[^\s)>\]\"']+")
+def _ledger_tokens(ledger: str) -> tuple[set, set]:
+    text = ledger or ""
+    urls = {url.rstrip(".,;)") for url in URL_RE.findall(text)}
+    codes = {code for code in MODEL_CODE_RE.findall(text)}
+    return urls, codes
+
+
+def _invented(answer: str, ledger: str) -> list[str]:
+    """Values in the answer that the ledger does not contain, in order."""
+    urls, codes = _ledger_tokens(ledger)
+    known = {_norm_number(value) for value in
+             re.findall(r"\d+(?:[.,]\d+)?", ledger or "")}
+    out = []
+    for found in URL_RE.findall(answer or ""):
+        url = found.rstrip(".,;)")
+        if url not in urls and all(url not in known_url for known_url in urls):
+            out.append(url)
+    for found in MODEL_CODE_RE.findall(answer or ""):
+        if found not in codes:
+            out.append(found)
+    for found in FACT_RE.finditer(answer or ""):
+        if _norm_number(found.group(1) or found.group(3) or "") not in known:
+            out.append(found.group(0).strip())
+    return out
+
+
+# "[S1] " is the ledger's own numbering and it is never part of an answer. Told not
+# to print it, a 1.7B still emitted "[1] immagine inviata ..." (measured 1 Dec
+# 2026), so the marker is stripped instead of asked away.
+LEDGER_ID_RE = re.compile(r"^\s*(?:[-*•]\s*)?\[(?:S\d+|\d+)\]\s*", re.I)
+
+
+def ledger_fallback(ledger: str) -> str:
+    """The verified records as they are, when no wording could be verified."""
+    head = (ledger or "").split("\nQUESTION: ")[0]
+    records = [line.strip() for line in head.splitlines() if line.strip()]
+    if not records:
+        return ""
+    return ("The answer could not be verified against the data, so here are the "
+            "records exactly as they were retrieved:\n" +
+            "\n".join("- " + line for line in records))
+
+
+def strip_ids(answer: str) -> str:
+    out = []
+    for line in (answer or "").splitlines():
+        out.append(LEDGER_ID_RE.sub("", line))
+    return "\n".join(out).strip()
+
+
+def _drop_invented_lines(answer: str, ledger: str) -> tuple[str, int]:
+    """Remove the bullet/line that carries an invented URL or model code."""
+    urls, codes = _ledger_tokens(ledger)
+    kept, dropped = [], 0
+    for line in (answer or "").splitlines():
+        bad = False
+        for found in URL_RE.findall(line):
+            url = found.rstrip(".,;)")
+            if url not in urls:
+                bad = True
+        for found in MODEL_CODE_RE.findall(line):
+            if found not in codes:
+                bad = True
+        if bad:
+            dropped += 1
+            continue
+        kept.append(line)
+    return "\n".join(kept).strip(), dropped
 
 
 def add_stop_markers(body: dict) -> dict:
@@ -1432,6 +1748,17 @@ def apply_route_knobs(body: dict, route: str) -> dict:
     if route == "extract":
         body["temperature"] = 0
         return body
+    if route == "reason":
+        # `rag` runs with --reasoning off because the synthesis turn must not
+        # think; the reasoning route turns thinking on per request. Without it a
+        # 1.7B asked to prove something guesses, which is the "inventa le cose"
+        # complaint verbatim. Budget 256 stays the measured default.
+        body.setdefault("chat_template_kwargs", {}).setdefault("enable_thinking", True)
+        fields = [f for f in ("max_tokens", "max_completion_tokens") if f in body] or ["max_tokens"]
+        for field in fields:
+            value = body.get(field)
+            if not isinstance(value, int) or value < REASON_MIN_MAX_TOKENS:
+                body[field] = REASON_MIN_MAX_TOKENS
     guarded = False
     if route in ("tools", "deep") and body.get("tools") and TOOL_LOOP_MAX_RESULTS > 0:
         used = tool_result_count(msgs)
@@ -1560,7 +1887,12 @@ def decide(body: dict, headers, client_ip: str) -> tuple[str, str]:
         return "assistant", "task"
 
     sticky = sticky_get(key)
-    if sticky == "deep" and DEEP_ENABLED:
+    if sticky and not route_available(sticky):
+        log("dropping sticky route %r for session %s: unreachable in this config"
+            % (sticky, key[:12]))
+        sticky_drop(key)
+        sticky = None
+    if sticky == "deep":
         return "deep", "sticky-deep"
 
     # 0a. an image turn goes to the vision tier even when the client attached
@@ -1713,7 +2045,18 @@ def _decide_cold(msgs: list[dict], text: str, body: dict) -> tuple[str, str]:
     if TRANSLATE_RE.search(text) and words <= 40:
         return "fast", "translate-short"
 
-    # 7. semantic similarity against prototypes
+    # 7. the model reads the request. Everything above is a case where a rule is
+    #    provably better than a classification (an image is an image, a code
+    #    block is code); everything here is the ambiguous middle, which is what
+    #    the classifier is for. Cached per question, so a session pays ~3 s once.
+    ask = last_user_text(msgs) or text
+    verdict = classify(ask)
+    route = route_for(verdict)
+    if route:
+        return route, "llm:%s/%s" % (verdict.get("intent"),
+                                     verdict.get("complexity") or "-")
+
+    # 8. embeddings are the fallback when the classifier is off or silent
     sem_route, score, margin = PROTO.best_route(text)
     if sem_route == "fast" and (words > 12 or EXPLAIN_RE.search(text) or TECH_RE.search(text)):
         # a short-answer prototype must not capture an explanation request
@@ -1721,7 +2064,7 @@ def _decide_cold(msgs: list[dict], text: str, body: dict) -> tuple[str, str]:
     if sem_route and score >= SEM_THRESHOLD and margin >= SEM_MIN_MARGIN:
         return sem_route, "semantic(%.2f/%.2f)" % (score, margin)
 
-    # 8. default: the text workhorse (bolt, 5.74 GiB dense, 2.8 tok/s)
+    # 8. default: the chat model (LFM3-1.7B, 10 tok/s, resident in `core`)
     return DEFAULT_ROUTE, "default"
 
 
@@ -1771,6 +2114,8 @@ class Handler(BaseHTTPRequestHandler):
                     "deep_min_chars": DEEP_MIN_CHARS,
                     "deep_min_words": DEEP_MIN_WORDS,
                     "deep_escalate": DEEP_ESCALATE,
+                    "classifier": {"enabled": CLASSIFIER, "model": CLASSIFIER_MODEL,
+                                   "cached": len(_class_cache)},
                     "context_length": CONTEXT_LENGTH,
                     "prompt_budget": BUDGET.config(),
                     "upstream_timeout": UPSTREAM_TIMEOUT,
@@ -1926,6 +2271,13 @@ class Handler(BaseHTTPRequestHandler):
                         agent_plan.mode, step.get("why") or "step"),
                         step["calls"], client_stream, t0, client_tools)
                 if step and step.get("action") == "final":
+                    # The plan hands over a ledger, not a sentence: the model
+                    # writes the answer from the data, in the question's language.
+                    if step.get("items"):
+                        return self._synth_ledger(
+                            step["items"], question, client_stream, t0,
+                            "%s-%s" % (agent_plan.mode, step.get("why") or "final"),
+                            shape=step.get("shape") or agent_plan.mode)
                     return self._emit_text("agent", "%s-%s" % (
                         agent_plan.mode, step.get("why") or "final"),
                         step.get("text") or "", client_stream, t0)
@@ -1950,7 +2302,7 @@ class Handler(BaseHTTPRequestHandler):
                         return self._emit_tool_call("tools", "mcp-invoke", meta["run"],
                                                     {"name": name, "arguments": args},
                                                     client_stream, t0, client_tools)
-                    log("meta: nessun argomento valido per %s, sintesi senza tool"
+                    log("meta: no valid arguments for %s, answering without a tool"
                         % ", ".join(i.get("name") or "?" for i in meta["matched"][:2]))
             route, why = decide(body, self.headers, self.address_string())
             model = ROUTE_MODEL.get(route, ROUTE_MODEL["assistant"])
@@ -1973,9 +2325,9 @@ class Handler(BaseHTTPRequestHandler):
             # "What can you do?" is a question about this surface, not about the
             # world: answer it from the tools the client actually connected.
             if AGENT and POLICY.is_meta(question):
-                return self._emit_text(route, "capability",
-                                       POLICY.capability_text(client_tools, question),
-                                       client_stream, t0)
+                return self._synth_ledger(POLICY.capability_items(client_tools),
+                                          question, client_stream, t0, "capability",
+                                          system=CAPABILITY_SYSTEM)
 
             items = []
             if why == "task":
@@ -1998,7 +2350,8 @@ class Handler(BaseHTTPRequestHandler):
                 # answered with a deterministic refusal instead of a model call.
                 if STRICT_FACTS and POLICY.refusal_allowed(question):
                     return self._refuse(path, model, route, why, elapsed=0.0,
-                                        stream=bool(body.get("stream")))
+                                        stream=bool(body.get("stream")),
+                                        question=question, t0=t0)
                 body["messages"] = [{"role": "system", "content": (
                     "You have no documents and no search results for this question. "
                     "If the answer needs a verifiable fact, state that you cannot "
@@ -2121,50 +2474,45 @@ class Handler(BaseHTTPRequestHandler):
         return self._forward(raw, path, "passthrough", "passthrough", "passthrough", 0.0)
 
     def _refuse(self, path: str, model: str, route: str, why: str, elapsed: float,
-                stream: bool):
-        """Deterministic refusal for a factual question with no evidence at all.
+                stream: bool, question: str = "", t0: float | None = None):
+        """No evidence for a verifiable fact: say so, in the user's language.
 
-        No model is called. It is the only way to guarantee that "chi è X?" with
-        no tool surface cannot be answered from a 1.2B model's memory — measured
-        twice, with the instruction in the prompt and even with tool results in
-        other turns, it answers confidently and wrongly.
+        The text used to be a hardcoded Italian sentence. It is a model sentence
+        now — but with a guard the fixed string did not need: if the answer names
+        anything the question did not, the model answered the question instead of
+        refusing it, and the English fallback goes out. That keeps the guarantee
+        (a 1.2B asked "who is X?" answers from memory) while the wording follows
+        the user.
         """
-        text = ("Non posso verificare questa informazione: in questa richiesta non ci "
-                "sono risultati di ricerca o documenti da citare. Attiva il tool "
-                "web_search (o ripeti la domanda con i tool abilitati) e rispondo con "
-                "le fonti. Preferisco dirti che non lo so piuttosto che inventarlo.")
-        payload = {"id": "chatcmpl-router-refusal", "object": "chat.completion",
-                   "created": int(time.time()), "model": model,
-                   "choices": [{"index": 0, "finish_reason": "stop",
-                                "message": {"role": "assistant", "content": text}}],
-                   "usage": {"prompt_tokens": 0, "completion_tokens": 0,
-                             "total_tokens": 0}}
-        data = json.dumps(payload, ensure_ascii=False).encode()
+        started = t0 if t0 is not None else time.time()
+        text = ""
+        if REFUSAL_MODEL:
+            try:
+                payload = upstream_json("/v1/chat/completions", {
+                    "model": ROUTE_MODEL["synth"],
+                    "messages": [{"role": "system", "content": REFUSAL_SYSTEM},
+                                 {"role": "user", "content": "Question: %s" % question}],
+                    "temperature": 0, "max_tokens": 140, "stream": False,
+                    "reasoning_budget_tokens": 0,
+                    "chat_template_kwargs": {"enable_thinking": False}},
+                    timeout=120)
+                text = (payload["choices"][0]["message"].get("content") or "").strip()
+            except Exception as exc:
+                log("refusal: model unavailable (%s), using the fixed answer" % exc)
+        if not text or not _refusal_ok(text, question) or _adds_entity(text, question):
+            text = ("I cannot verify this: the request arrived with no search results "
+                    "or documents to cite. Enable web search (or repeat the question "
+                    "with a source) and I will answer with the sources. I would "
+                    "rather say I do not know than invent it.")
         log("route=%s model=%s by=%s refused: named entity, no evidence" % (route, model, why))
-        if stream:
-            data = self._sse_bytes(data, model)
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self._route_headers(route, model, why, elapsed, None,
-                                {"X-Verify": "refused"})
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "close")
-            self.close_connection = True
-            self.end_headers()
-            self.wfile.write(data)
-            return
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self._route_headers(route, model, why, elapsed, None, {"X-Verify": "refused"})
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        return self._emit_text(route, why, text, stream, started,
+                               extra={"X-Verify": "refused"})
 
     # -- proxying --------------------------------------------------------------
     def _forward(self, raw: bytes, path: str, model: str, route: str, why: str, ms: float,
                  budget=None, allowed: set | None = None, verify_items=None,
                  question: str = "", client_stream: bool = False, schemas=None,
-                 forced: str | None = None):
+                 forced: str | None = None, ledger: str = ""):
         # The last gate before the wire: whatever the client accumulated (a tool
         # loop, a pasted document, a long transcript) is fitted to the window of
         # the model that was actually chosen. It is the only place where the
@@ -2228,7 +2576,9 @@ class Handler(BaseHTTPRequestHandler):
             data = self._coerce_json(data, schemas, forced)
 
         extra = {}
-        if verify_items is not None:
+        if ledger:
+            data, extra = self._guard_ledger(data, raw, ledger, path)
+        elif verify_items is not None:
             data = self._best_sample(data, raw, path, verify_items)
             data, extra = self._verify_payload(data, verify_items, question, model, path)
             log("verify=%s ratio=%s claims=%s"
@@ -2299,6 +2649,81 @@ class Handler(BaseHTTPRequestHandler):
         log("self-consistency: kept %d/%d supported" % best_key)
         return best
 
+    def _guard_ledger(self, data: bytes, raw: bytes, ledger: str, path: str):
+        """An answer written from a ledger may not add a fact of its own.
+
+        Measured on this board (1 Dec 2026): asked to report "nothing fits", the
+        1.7B invented a model and a shop URL ("LG WM2000B ... amazon.it/...-
+        2026-01-01-..."). The sentence-level verifier is blind to it (compact
+        records score 0/3 "supported"), so the check is on the three things that
+        cannot be paraphrased: a number with a unit, a URL, and a model code.
+        One retry naming the offenders, then the offending lines are dropped and
+        the client is told: a fabricated link must never reach the user.
+        """
+        try:
+            payload = json.loads(data or b"{}")
+            message = payload["choices"][0]["message"]
+            content = message.get("content") or ""
+        except Exception:
+            return data, {}
+        if message.get("tool_calls") or not str(content).strip():
+            return data, {"X-Verify": "skipped"}
+        clean = strip_ids(content)
+        if clean != content:
+            try:
+                payload["choices"][0]["message"]["content"] = clean
+                data = json.dumps(payload, ensure_ascii=False).encode()
+            except Exception:
+                pass
+        bad = _invented(clean, ledger)
+        if not bad:
+            return data, {"X-Verify": "ledger-pass"}
+        log("ledger guard: %d invented item(s): %s"
+            % (len(bad), ", ".join(sorted(set(bad))[:5])))
+        try:
+            body = json.loads(raw or b"{}")
+        except Exception:
+            body = {}
+        body["messages"] = list(body.get("messages") or []) + [
+            {"role": "user", "content": (
+                "These are not in the data: %s. Rewrite the answer using only "
+                "the records that are present, with the same names, numbers and "
+                "links. If no record starts with 'fits:' then nothing qualifies, "
+                "and the answer must say so."
+                % ", ".join(sorted(set(bad))[:5]))}]
+        conn, headers = self._upstream("POST", path)
+        try:
+            conn.request("POST", path, body=json.dumps(body).encode(), headers=headers)
+            resp = conn.getresponse()
+            retry = resp.read()
+            second = json.loads(retry or b"{}")["choices"][0]["message"].get("content") or ""
+        except Exception as exc:
+            log("ledger guard retry failed: %s" % exc)
+            return data, {"X-Verify": "ledger-fail"}
+        finally:
+            conn.close()
+        still = _invented(second, ledger)
+        if not still:
+            return retry, {"X-Verify": "ledger-repaired"}
+        cleaned, dropped = _drop_invented_lines(strip_ids(second), ledger)
+        if not cleaned.strip():
+            # Nothing survived: the model rewrote the whole answer around a
+            # fabrication. Hand the client the records themselves — an English
+            # data block is worse prose than a sentence and infinitely better than
+            # an invented price, a shop or a link.
+            cleaned = ledger_fallback(ledger)
+            dropped = 0
+        try:
+            payload = json.loads(retry or b"{}")
+            message = payload["choices"][0]["message"]
+            message["content"] = cleaned + ("\n\n> Verification: %d line(s) removed "
+                                            "because they were not in the retrieved "
+                                            "data." % dropped if dropped else "")
+            retry = json.dumps(payload, ensure_ascii=False).encode()
+        except Exception:
+            pass
+        return retry, {"X-Verify": "ledger-clean"}
+
     def _verify_payload(self, data: bytes, items, question: str, model: str, path: str):
         """Check the answer against the ledger, one bounded repair, then a caveat.
 
@@ -2342,8 +2767,8 @@ class Handler(BaseHTTPRequestHandler):
             missing = result["total"] - result["supported"]
             if (missing >= 2 or result.get("relations")) and result["ratio"] < VERIFY_MIN_RATIO:
                 content = (str(content).rstrip() +
-                           "\n\n> ⚠️ Verifica automatica: %d di %d frasi non trovano conferma "
-                           "nelle fonti di questa risposta. Trattale come non verificate."
+                           "\n\n> verification: %d of %d sentences are not supported by "
+                           "the sources above; treat them as unverified."
                            % (missing, result["total"]))
                 extra["X-Verify"] = "caveat"
         # A role the question asks for and no evidence states is an answer, not a
@@ -2372,7 +2797,7 @@ class Handler(BaseHTTPRequestHandler):
                 if url and url not in sources:
                     sources.append(url)
             if sources:
-                head = "\n\nFonti:\n" if POLICY.language(question) == "it" else "\n\nSources:\n"
+                head = "\n\nSources:\n"
                 content = str(content).rstrip() + head + "\n".join(
                     "- %s" % url for url in sources[:4])
                 extra["X-Verify"] = "%s+sources" % extra.get("X-Verify", "pass")
@@ -2620,7 +3045,41 @@ class Handler(BaseHTTPRequestHandler):
         return self._emit_tool_calls(route, why, [{"name": name, "args": args}],
                                      stream, t0, tools)
 
-    def _emit_text(self, route: str, why: str, text: str, stream: bool, t0: float):
+    def _synth_ledger(self, items: list, question: str, stream: bool, t0: float,
+                      why: str, system: str = "", shape: str = ""):
+        """Let the model write the answer from a ledger of verified records.
+
+        The plan used to compose the prose itself (Italian templates, one line per
+        product, an "cheapest" sentence). That is the part of this router that was
+        emulating a model: wording a small model does better, in a language the
+        code should not have to know. The plan keeps the facts and the filters;
+        the synthesis turn keeps the language and the phrasing.
+        """
+        body = {
+            "model": ROUTE_MODEL["synth"],
+            "messages": [
+                {"role": "system",
+                 "content": system or ledger_prompt(shape, question, items)},
+                {"role": "user", "content": "Data:\n%s\n\nQuestion: %s"
+                 % (G.evidence_block(items), question)},
+            ],
+            "temperature": SYNTH_TEMPERATURE,
+            "max_tokens": LEDGER_MAX_TOKENS,
+            "max_completion_tokens": LEDGER_MAX_TOKENS,
+            "stream": False,
+            "reasoning_budget_tokens": 0,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        ms = (time.time() - t0) * 1000.0
+        log("route=synth by=%s %d ledger item(s) -> model answer" % (why, len(items)))
+        return self._forward(json.dumps(body).encode(), "/v1/chat/completions",
+                             ROUTE_MODEL["synth"], "synth", why, ms,
+                             question=question, client_stream=stream,
+                             ledger=G.evidence_block(items) + "\nQUESTION: "
+                             + (question or ""))
+
+    def _emit_text(self, route: str, why: str, text: str, stream: bool, t0: float,
+                   extra: dict | None = None):
         """Answer with a text the router composed itself (no model call)."""
         payload = {"id": "chatcmpl-router-text", "object": "chat.completion",
                    "created": int(time.time()), "model": "auto",
@@ -2636,7 +3095,8 @@ class Handler(BaseHTTPRequestHandler):
             data = self._sse_bytes(data, "auto")
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
-            self._route_headers(route, "auto", why, ms, None, {"X-Meta": why})
+            self._route_headers(route, "auto", why, ms, None,
+                                dict(extra or {}, **{"X-Meta": why}))
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
             self.close_connection = True
@@ -2645,7 +3105,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
-        self._route_headers(route, "auto", why, ms, None, {"X-Meta": why})
+        self._route_headers(route, "auto", why, ms, None,
+                            dict(extra or {}, **{"X-Meta": why}))
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
