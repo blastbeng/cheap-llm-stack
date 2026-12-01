@@ -45,7 +45,7 @@ curl/agents─┘    │  · dynamic tool surface (top-k schemas)       │
                  │  llama-swap  :10001  (model pool, groups)     │
                  └───┬────────┬────────┬────────┬────────┬──────┘
                      │        │        │        │        │
-                  embedding  fast     tool     rag     extract / deep / vision
+                  embedding  chat     tool     rag     extract / deep / vision
                   Qwen3     LFM3     LFM2     Qwen3    LFM2-350M / Qwen3-4B / LFM3-VL
                   0.6B      1.7B     1.2B-T   1.7B     (on demand)
 ```
@@ -62,14 +62,23 @@ curl/agents─┘    │  · dynamic tool surface (top-k schemas)       │
 | `embedding-model` | Qwen3-Embedding-0.6B Q8_0 | 0.64 GB | — | — | routing prototypes, RAG, memory (1024-d) |
 | `chat` | LFM3-1.7B Q4_0 | 1.05 GB | 10 tok/s | 60 tok/s | chitchat, query rewriting, general answers |
 | `tool` | LFM2-1.2B-Tool Q4_0 | 0.66 GB | 14 tok/s | 87 tok/s | emits one native tool call, non-thinking |
-| `rag` | Qwen3-1.7B Q4_K_M | 1.22 GB | 7.3 tok/s | 30 tok/s | synthesis from the evidence pack; the reasoning tier (`bolt`/`reasoner`), thinking on for `reason` turns |
+| `rag` | Qwen3-1.7B Q4_K_M | 1.22 GB | 7.3 tok/s | 30 tok/s | synthesis from the evidence pack; the reasoning tier, thinking on for `reason` turns |
 | `extract` | LFM2-350M-Extract Q4_0 | 0.21 GB | 42 tok/s | 278 tok/s | schema-shaped JSON extraction |
-| `deep` | Qwen3-4B-Instruct-2507 Q4_K_M | 2.38 GB | 3.4 tok/s | 12 tok/s | opt-in precision, on demand |
+| `deep` | Qwen3-4B-Instruct-2507 Q4_K_M | 2.38 GB | 3.4 tok/s | 12 tok/s | precision tier, on demand: a long reasoning turn with no tools and no image, or `model: deep` |
 | `vision` | LFM3-VL-2B + mmproj | 1.25 GB | — | — | images, OCR, screenshots |
 
-Aliases are kept for old client configs: `bolt`, `reasoner`, `moe`, `assistant`,
-`quality`, `default` → `rag`; `tools`, `agent`, `fc` → `tool`; `fast`, `tiny`, `lfm3`,
-`lfm2`, `general`, `router` (legacy) → `chat`.
+Every model answers to exactly one id: llama-swap carries no `aliases:` entries,
+so `GET /v1/models` lists exactly the seven ids above and nothing else. What a
+client can also send are the router's *route* names — `fast`/`assistant` → `chat`,
+`reason`/`synth` → `rag`, `tools` → `tool`, `extract` → `extract`, `vision`/
+`vision-docs` → `vision`, `deep` → `deep`, `embedding` → `embedding-model` — plus
+the magic `auto`; the router resolves a route to its model and that route's
+sampling knobs before the request reaches llama-swap. Every llama-swap model is
+reachable that way, and `auto` reaches all of them by itself: `chat` for a short
+turn, `tool` when a call is needed, `rag` for synthesis or reasoning, `deep` for a
+long reasoning question with no tools and no image, `extract` for schema-shaped
+JSON, `vision` when the turn carries a picture, `embedding-model` for
+`/v1/embeddings`.
 
 Why these sizes: decode is bandwidth-bound, so halving a model doubles its speed. The
 1.2 B tier prefills at ~90 tok/s against 14 for the 7.5 B it replaced — the difference
@@ -186,8 +195,8 @@ model is not asked to remember facts; it is asked to read the evidence in front 
    a tri-hybrid backbone: ~+0.2 GB, and zero on a short prompt — prefill follows
    the tokens sent, not `n_ctx`), and the router compacts to a target well inside
    it, so the window is the door and the budget is the policy. `rag` joined them
-   on 1 Dec 2026 when it also became the reasoning tier: `bolt`/`reasoner` is the
-   model a long chat reaches, so it must not be the one with half the window.
+   on 1 Dec 2026 when it also became the reasoning tier: it is the model a long
+   chat reaches, so it must not be the one with half the window.
 
 ### Shared files
 
@@ -414,7 +423,7 @@ staging rule.
 ## Repository layout
 
 ```
-config.yaml               llama-swap: macros, groups, model commands, aliases
+config.yaml               llama-swap: macros, groups, model commands (no aliases)
 router/llm_router.py      the orchestrator (stdlib only)
 router/grounding.py       evidence ledger, claim verification, tool selection
 router/metatools.py       find_tool -> run_tool driven by the router, not the model

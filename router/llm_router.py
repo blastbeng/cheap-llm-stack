@@ -8,10 +8,11 @@ switching models happens rarely and always on purpose.
 
 Why a router and not "one big model":
   * since 30 Nov 2026 the stack is a pipeline of small specialists, all resident
-    (3.8 GB): LFM3-1.7B for chat, LFM2-1.2B-Tool for calls, Qwen3-1.7B (bolt /
-    `reasoner`) for grounded synthesis and reasoning, LFM2-350M for extraction;
-    the 4B Qwen3-4B-Instruct is the opt-in precision tier and the 8B MoE
-    (Moon-Beam) is retired and gone from config.yaml;
+    (3.8 GB): LFM3-1.7B (`chat`) for chat, LFM2-1.2B-Tool (`tool`) for calls,
+    Qwen3-1.7B (`rag`) for grounded synthesis and reasoning, LFM2-350M
+    (`extract`) for extraction; Qwen3-4B-Instruct (`deep`) is the precision
+    tier, and every model answers to exactly one id — llama-swap has no
+    `aliases:` entries, the router resolves its own route names;
   * llama-swap can only swap by request *model name*, it cannot inspect content;
   * therefore content-aware routing belongs in this small proxy: keep the cheap,
     always-resident models for what they are good at, and pay a swap only when the
@@ -19,7 +20,9 @@ Why a router and not "one big model":
 
 Decision cascade (fastest first):
   0. tools in the request, or a tool result in the history -> tools / synth
-  1. explicit model in the request  -> pass through untouched (no routing at all)
+  1. explicit model in the request  -> a router route name (`reason`, `tools`,
+     `fast`, ...) resolves to its model and knobs; a llama-swap id is forwarded
+     untouched (no routing at all)
   2. images present                 -> vision (single VLM) ; OCR hints only relabel it
   3. deterministic keyword rules     -> code / translate / summarize / reason / trivial
   4. embedding similarity            -> reuses the always-on embedding-model, 0 extra RAM
@@ -29,7 +32,7 @@ Tool calling is the reason step 0 exists. An agent client (Open WebUI, or anythi
 that speaks OpenAI + MCP/tools) sends `tools` on every turn and expects the same
 model to keep interpreting its own tool results, so a tool conversation must never
 be downgraded to the fast tier and must never bounce between models: the split
-decision below is made once and re-pinned in the sticky table. Bolt scores 9/9 on
+decision below is made once and re-pinned in the sticky table. `rag` scores 9/9 on
 the 9-case battery (5 tools, parallel calls, one negative case, two synthesis turns,
 IT+EN) — the same score the retired MoE had, at ~3x the wall clock.
 
@@ -38,10 +41,11 @@ that changes behaviour here: at 0 the thinking leaks into `content`; the call tu
 needs ~90 tokens of thought, and the answer turn needs 256. At 2.8 tok/s every
 extra thought token costs 0.36 s, so the router keeps the budgets tight.
 
-There is no automatic escalation: `deep` (Qwen3-4B, 3.4 tok/s) is reachable only
-by asking for it (`model: deep`), because on this board "better" costs 20x the
-wall clock. The `reason` route instead uses bolt with thinking ON per request —
-the same model the synthesis turn uses with thinking off.
+`deep` (Qwen3-4B, 3.4 tok/s) is the precision tier: `auto` reaches it only for a
+long reasoning question with no tools and no image (ROUTER_DEEP_TIER=1), never
+mid-loop, and `model: deep` asks for it explicitly. Everything else stays on
+`rag`, which the `reason` route runs with thinking ON per request — the same
+model the synthesis turn uses with thinking off.
 
 Every route is sticky per session (X-Session-Id header, else a hash of the first
 user message, else client IP+UA) for STICKY_TTL seconds, and the decision is made
@@ -55,12 +59,13 @@ fast tier.
 Response headers: X-Route, X-Route-Model, X-Route-By, X-Route-Ms, X-Route-Budget.
 
 The router also advertises a synthetic model id, `auto`, in GET /v1/models. Without
-it a client can only pick a raw llama-swap id (chat, rag, tool, vision,
-embedding-model), which is passed through verbatim and therefore *bypasses* every
-decision above. `auto`, `router` and `orchestrator` are the three magic ids that
-mean "route this request"; the fast tier also answers to `fast`, `tiny` and `lfm3`
-so it can still be addressed directly when debugging, and `reasoner` remains an
-alias of bolt so old client configs do not break.
+it a client can only pick a raw llama-swap id (chat, rag, tool, deep, extract,
+vision, embedding-model), which is passed through verbatim and therefore
+*bypasses* every decision above. `auto`, `router` and `orchestrator` are the three
+magic ids that mean "route this request". A route name (`fast`, `assistant`,
+`reason`, `tools`, `synth`, `extract`, `vision`, `vision-docs`, `deep`,
+`embedding`) is resolved here to its model plus that route's knobs, so debugging
+a tier never requires an alias entry in llama-swap.
 """
 
 from __future__ import annotations
@@ -102,7 +107,7 @@ LISTEN_PORT = int(os.environ.get("ROUTER_PORT", "10000"))
 UPSTREAM_TIMEOUT = float(os.environ.get("ROUTER_UPSTREAM_TIMEOUT", "3600"))
 
 # ROUTER_DEBUG_BODY=1 logs the exact JSON handed upstream. It exists for one job:
-# a tool-call case that passes straight at bolt and fails through this proxy is
+# a tool-call case that passes straight at `tool` and fails through this proxy is
 # only explainable by what the proxy changed in the payload, and guessing that is a
 # waste of an afternoon at 20 s per case. Off by default — a request body carries
 # user text.
@@ -147,7 +152,7 @@ ROUTE_BUDGET = {
 # answer at 200 tokens truncates the call instead of the prose, which the agent then
 # never sees. Raise the ceiling on tool turns only, never lower a client's value.
 TOOLS_MIN_MAX_TOKENS = int(os.environ.get("ROUTER_TOOLS_MIN_MAX_TOKENS", "800"))
-# The reasoning route (bolt, thinking on) must be allowed the thought *and* the
+# The reasoning route (`reason`, thinking on) must be allowed the thought *and* the
 # answer inside max_tokens, because they share it. Measured on the board, 1 Dec
 # 2026: max_tokens 200 -> 356 chars of reasoning_content and an EMPTY content;
 # 700 -> the answer after the thought. 1024 is 256 of thought plus room.
@@ -272,16 +277,18 @@ LOOP_GUARD_NOTE = os.environ.get(
     "will be available. Do not call a tool: answer now with what you have, and say "
     "explicitly what you could not verify.")
 # The `deep` route reaches Qwen3-4B-Instruct-2507 (3.4 tok/s decode, 12 tok/s
-# prefill on this board). It is a deliberate opt-in, not a default: a 1.5 kB
-# evidence pack costs ~2 minutes before the first word. DEEP_ENABLED=0 means
-# `auto` never chooses it; the route, its thresholds and the sticky table stay
-# so that an explicit `model: deep` and a future resident 4B do not need a code
-# change. `looks_deep` and `deep_seen` are dormant while it is 0.
+# prefill on this board): it is the precision tier, not a default, because a
+# 1.5 kB evidence pack costs ~2 minutes before the first word. DEEP_ENABLED=1
+# (see systemd/llm-router.service) lets `auto` choose it for a *long reasoning
+# question with no tools and no image*; the id `deep` also works directly. With
+# 0, `auto` never chooses it and `looks_deep`/`deep_seen` stay dormant.
 DEEP_ENABLED = os.environ.get("ROUTER_DEEP_TIER", "0") == "1"
 # "Long enough to be worth an escalation", judged on the last user turn only.
 DEEP_MIN_CHARS = int(os.environ.get("ROUTER_DEEP_MIN_CHARS", "400"))
 DEEP_MIN_WORDS = int(os.environ.get("ROUTER_DEEP_MIN_WORDS", "25"))
-# Mid-chat escalation is off by default and unused with a single text model.
+# Mid-chat escalation stays off on purpose: a session that escalated once is
+# sticky on `deep` for STICKY_TTL, and the swap itself throws away the prompt
+# cache. `auto` reaches `deep` at the front of a session, which is enough.
 DEEP_ESCALATE = os.environ.get("ROUTER_DEEP_ESCALATE", "0") == "1"
 # How long an escalated session is remembered beyond the sticky TTL.
 DEEP_SEEN_TTL = int(os.environ.get("ROUTER_DEEP_SEEN_TTL", "21600"))
@@ -516,17 +523,17 @@ DEFAULT_ROUTE = "assistant"
 
 # route -> llama-swap model id
 #
-# `reason` lands on `rag` (Qwen3-1.7B, the model every client calls `bolt` or
-# `reasoner`): it is the only text model on the board that reasons *inside*
-# 1.7B, and the route turns its thinking on (see REASON_MIN_MAX_TOKENS).
+# `reason` lands on `rag` (Qwen3-1.7B): it is the only 1.7B text model on the
+# board that reasons *inside* the model, and the route turns its thinking on
+# (see REASON_MIN_MAX_TOKENS).
 # `assistant`/`fast` stay on LFM3-1.7B, a chat model with a short thought
-# budget; `tools` is the non-thinking function-calling model; `deep` is the 4B
-# and stays opt-in (DEEP_ENABLED=0), because at 3.4 tok/s it is a decision, not
-# a default.
+# budget; `tools` is the non-thinking function-calling model; `deep` is the 4B:
+# `auto` only sends it a long reasoning question that needs no tool, because at
+# 3.4 tok/s it is a decision, not a default.
 ROUTE_MODEL = {
     "fast": "chat",            # LFM3-1.7B, general chat, 10 tok/s
     "assistant": "chat",       # general chat: LFM3-1.7B, 10 tok/s
-    "reason": "rag",           # Qwen3-1.7B (bolt): the reasoning tier, thinking on
+    "reason": "rag",           # Qwen3-1.7B: the reasoning tier, thinking on
     "tools": "tool",           # LFM2-1.2B-Tool, 14 tok/s, non-thinking FC
     "synth": "rag",            # Qwen3-1.7B, answers only from the ledger
     "extract": "extract",      # LFM2-350M-Extract, 42 tok/s
@@ -536,13 +543,28 @@ ROUTE_MODEL = {
     "embedding": "embedding-model",
 }
 
-# The fast tier and every alias that resolves to it. A tool turn addressed to one of
-# these is redirected to the tools route (see Handler.do_POST): a 1.2B chat model
-# must not be the one that reads a tool result, and the 1.2B Tool model is 4x
-# faster than the 7.5B dense it replaces at the same prompt length.
-TINY_MODELS = {"chat", "fast", "tiny", "lfm3", "lfm2", "general", "router"}
-# Model ids that are text-only chat: a turn carrying an image must never land here.
-TEXT_ONLY = {"chat", "tool", "rag", "extract", "fast", "tiny", "lfm3", "lfm2", "general", "router"}
+# The fast tier, by its llama-swap id. A tool turn addressed to it is redirected to
+# the tools route (see Handler.do_POST): a 1.7B chat model must not be the one that
+# reads a tool result, and `tool` is both faster and trained for the call.
+TINY_MODELS = {"chat"}
+
+# Models that declare no `tools` capability in config.yaml, so a tool-schema block
+# sent to one of them is prompt tokens it cannot act on: `rag` (synthesis and
+# reasoning), `deep` (precision) and `extract` (which also has the smallest window,
+# 4 k, where 600+ tokens of schema can push the real prompt out).
+NO_TOOL_MODELS = {"rag", "deep", "extract"}
+
+# Routes forwarded without a tool surface. Two different reasons, one outcome:
+#   * `fast`/`assistant` land on `chat`, which *does* declare tools: it is stripped
+#     because intent decided this turn needs no tool (Open WebUI attaches its MCP
+#     surface to every message, and a model offered one keeps looking for a reason
+#     to call it — measured: "what can you do?" -> web_search for "things to do at
+#     home");
+#   * `reason`/`synth`/`deep`/`extract` land on a model with no capability at all
+#     (NO_TOOL_MODELS).
+# `tools` and `vision` keep the schemas: `tool` is the caller, and the VLM emits
+# calls too (that is what lets an agent attach an image and tools to one turn).
+SCHEMA_FREE_ROUTES = {"fast", "assistant", "reason", "rag", "synth", "deep", "extract"}
 
 # --------------------------------------------------------------- prototypes ---
 # One short utterance per intent, in English and Italian (this stack is used in
@@ -725,10 +747,10 @@ WARM_ENABLED = os.environ.get("ROUTER_WARM", "1") == "1"
 # between restarts the loop costs one /proc scan and one HTTP GET.
 WARM_POLL_SEC = int(os.environ.get("ROUTER_WARM_POLL", "20"))
 # Order matters: the embedding model is what Prototypes.build is waiting for, and
-# bolt is the slow load (5.7 GB, ~100 s), so it goes last and never blocks the front
-# door.
+# `rag` is the slowest core load (1.28 GB of weights plus a 16 k KV cache), so it
+# goes last and never blocks the front door.
 WARM_MODELS = ("embedding-model", "chat", "tool", "rag", "extract")
-# A cold bolt read from microSD is minutes; a warm one is seconds.
+# A cold model read from microSD is minutes; a warm one is seconds.
 WARM_TIMEOUT = float(os.environ.get("ROUTER_WARM_TIMEOUT", "900"))
 
 
@@ -898,7 +920,7 @@ def route_available(route: str) -> bool:
     tok/s for every later turn of that chat. Unavailable routes are dropped
     here instead of being trusted from the table.
     """
-    if route not in ROUTE_MODEL and route not in ("fast", "rag"):
+    if route not in ROUTE_MODEL:
         return False
     if route == "deep" and not DEEP_ENABLED:
         return False
@@ -1896,7 +1918,7 @@ def decide(body: dict, headers, client_ip: str) -> tuple[str, str]:
         return "deep", "sticky-deep"
 
     # 0a. an image turn goes to the vision tier even when the client attached
-    #     tools: LFM3-VL handles tools (6/7 on the battery), while bolt cannot see
+    #     tools: LFM3-VL handles tools (6/7 on the battery), while `rag` cannot see
     #     the picture at all -- before this branch Open WebUI's global tool
     #     injection sent every image to the text model, blind. A session
     #     that already ran tools stays where it is: the model that issued the
@@ -1939,43 +1961,35 @@ def decide(body: dict, headers, client_ip: str) -> tuple[str, str]:
         # docker and tokens. That made the gate depend on how wordy the client's
         # system prompt was instead of on the question.
         ask = last_user_text(msgs)
-        # ...except the FIRST turn of a session that is plainly a deep reasoning
-        # request: Open WebUI attaches the flat tool surface to every request, so
-        # without this branch `auto` would never reach a higher tier at all.
-        # Dormant while DEEP_ENABLED=0 (bolt is the default), kept for a future
-        # second text model. An image request stays on the vision tier: `bolt`
-        # has no vision, and the deep rule would otherwise swallow the picture.
-        if (sticky is None and looks_deep(ask) and not has_tool_history(msgs)
-                and not has_image(msgs)):
-            sticky_put(key, "deep")
-            deep_mark(key)
-            return "deep", "deep-first-turn"
         # A loop that has already issued a call is not re-homed. The decision is
         # made once, at the front of the loop; after that a switch is the most
-        # expensive thing this router can do. Bolt is core/persistent so it is not
-        # reloaded, but switching still throws away the prompt cache that holds
-        # the tool-schema block: the next turn re-reads ~1.5 k tokens at 14 tok/s
-        # (~107 s) instead of continuing warm. The model that wrote the call is
-        # the one that has to read its result back.
+        # expensive thing this router can do. `tool` is core/persistent so it is
+        # not reloaded, but switching still throws away the prompt cache that
+        # holds the tool-schema block: the next turn re-reads ~1.5 k tokens at
+        # 14 tok/s (~107 s) instead of continuing warm. The model that wrote the
+        # call is the one that has to read its result back. `deep` has no `tools`
+        # capability, so a planning turn is never routed there: the precision
+        # tier is reached from `_decide_cold`, i.e. only for a turn that needs no
+        # tool at all.
         if sticky and has_tool_history(msgs):
             return sticky, "sticky-loop"
-        # Mid-chat escalation. Dormant while DEEP_ENABLED=0; kept for a future
-        # second tier. If it returns, it must stay guarded on all four sides: the
-        # front of a turn (no tool result in flight -- that model has to read its
-        # own result back), no image (`bolt` is blind), the last user message
-        # itself must be the deep one, and one escalation per session so a TTL
-        # expiry cannot start a swap loop.
+        # Mid-chat escalation, off unless ROUTER_DEEP_ESCALATE=1. If it is turned
+        # on it must stay guarded on all four sides: the front of a turn (no tool
+        # result in flight -- that model has to read its own result back), no
+        # image (`deep` has no vision), the last user message itself must be the
+        # deep one, and one escalation per session so a TTL expiry cannot start a
+        # swap loop.
         if (DEEP_ESCALATE and sticky != "deep" and not has_tool_history(msgs)
                 and not has_image(msgs) and looks_deep(ask) and not deep_seen(key)):
             sticky_put(key, "deep")
             deep_mark(key)
-            log("escalating session %s: %s -> deep for this turn (2.8 tok/s here)"
+            log("escalating session %s: %s -> deep for this turn (3.4 tok/s here)"
                 % (key[:12], sticky or "cold"))
             return "deep", "deep-escalation"
         if sticky and sticky != "tools":
             # First tool turn of a session that started elsewhere: this switch is
             # paid once per session, and it is the last one (sticky-loop holds).
-            log("switching session %s: %s -> tools (bolt is already resident; the "
+            log("switching session %s: %s -> tools (tool is already resident; the "
                 "prompt cache is lost)" % (key[:12], sticky))
         sticky_put(key, "tools")
         return "tools", "tools"
@@ -1991,6 +2005,11 @@ def decide(body: dict, headers, client_ip: str) -> tuple[str, str]:
 def _decide_cold(msgs: list[dict], text: str, body: dict) -> tuple[str, str]:
     low = text.lower().strip()
     words = len(low.split())
+    # The last user turn, for the decisions that must not be made by the client's
+    # system prompt: Open WebUI sends a long one on every request (it mentions
+    # HTTP, docker, tokens, "optimize"), so a length or vocabulary rule read from
+    # `text` would fire on the wrapper instead of on the question.
+    ask = last_user_text(msgs) or text
 
     # 1. images
     if has_image(msgs):
@@ -2010,8 +2029,8 @@ def _decide_cold(msgs: list[dict], text: str, body: dict) -> tuple[str, str]:
     # protocollo TCP e perché il three-way handshake è necessario, con un esempio
     # concreto di connessione." is 24 words / 145 chars and fell through to the
     # default route, where the chat budget cut its thought and leaked it into content.
-    if (DEEP_ENABLED and REASON_RE.search(text)
-            and (words >= DEEP_MIN_WORDS or len(text) > DEEP_MIN_CHARS)):
+    if (DEEP_ENABLED and REASON_RE.search(ask)
+            and (len(ask.split()) >= DEEP_MIN_WORDS or len(ask) > DEEP_MIN_CHARS)):
         return "deep", "reasoning-deep"
     if REASON_RE.search(text) and (words > 18 or len(text) > 160):
         return "reason", "reasoning"
@@ -2049,7 +2068,6 @@ def _decide_cold(msgs: list[dict], text: str, body: dict) -> tuple[str, str]:
     #    provably better than a classification (an image is an image, a code
     #    block is code); everything here is the ambiguous middle, which is what
     #    the classifier is for. Cached per question, so a session pays ~3 s once.
-    ask = last_user_text(msgs) or text
     verdict = classify(ask)
     route = route_for(verdict)
     if route:
@@ -2227,17 +2245,23 @@ class Handler(BaseHTTPRequestHandler):
                     log("dropped %d unexecutable call(s) from the history" % dropped)
             # A concrete model id is normally forwarded byte-identical, but not
             # when any hygiene pass above has changed the body: dropping those
-            # edits was why a pinned `cheap/reasoner` chat kept failing even with
-            # the cap/sanitizer in place.
+            # edits was why a chat pinned to one id kept failing even with the
+            # cap/sanitizer in place.
             edited = json.dumps(body).encode() if (cut or fixed or dropped) else raw
+            # A concrete id is normally forwarded byte-identical (that is how a
+            # client debugs one tier). Two exceptions, both of them orchestration:
+            #   * a route name (`fast`, `assistant`, `reason`, `tools`, `synth`,
+            #     `extract`, `vision`, `vision-docs`, `deep`, `embedding`) is
+            #     resolved here to its llama-swap id and that route's knobs —
+            #     llama-swap carries no `aliases:` entries, so a route is a thing
+            #     this router knows, not a second name for a model;
+            #   * a tool request addressed to the chat tier is re-homed on `tool`:
+            #     LFM3-1.7B does emit calls, but the tool model is trained for the
+            #     call and is faster at the same prompt length.
             requested = str(body.get("model") or "auto")
-            if requested and requested.lower() not in ("auto", "router", "orchestrator"):
-                # A concrete id is forwarded verbatim (that is how a client debugs one
-                # tier), with one exception: a tool request must never land on the fast
-                # tier. LFM3-1.7B does emit calls (7/9 at Q4_0) but the 8B MoE is
-                # 9/9 at the same per-call latency.
-                # Tool orchestration lives on the MoE, so this is not a downgrade.
-                if requested.lower() in TINY_MODELS and (
+            asked = requested.lower()
+            if requested and asked not in ("auto", "router", "orchestrator"):
+                if (asked in TINY_MODELS or ROUTE_MODEL.get(asked) == "chat") and (
                     has_tools(body) or has_tool_history(body.get("messages") or [])
                 ):
                     model = ROUTE_MODEL["tools"]
@@ -2250,6 +2274,35 @@ class Handler(BaseHTTPRequestHandler):
                     return self._forward(json.dumps(body).encode(), path, model, "tools",
                                          "tools-on-tiny", 0.0,
                                          body.get("reasoning_budget_tokens"), allowed)
+                route = asked if ROUTE_MODEL.get(asked, asked) != asked else ""
+                if route and route_available(route):
+                    model = ROUTE_MODEL[route]
+                    body["model"] = model
+                    body = apply_route_knobs(body, route)
+                    if route in SCHEMA_FREE_ROUTES:
+                        body.pop("tools", None)
+                        body.pop("tool_choice", None)
+                    if route not in ("fast", "synth", "extract"):
+                        body = add_stop_markers(normalize_reasoning(body))
+                    if route == "fast":
+                        body = keep_language(body)
+                    bump(route)
+                    log("route=%s model=%s by=client-route (client asked %s)"
+                        % (route, model, requested))
+                    return self._forward(json.dumps(body).encode(), path, model, route,
+                                         "client-route", 0.0,
+                                         body.get("reasoning_budget_tokens"), allowed)
+                # Third exception: the id names a model with no `tools`
+                # capability (`rag`, `deep`, `extract`). The schemas go even on the
+                # verbatim path — the model cannot act on them, and on `extract`'s
+                # 4 k window they can push the real prompt out.
+                if asked in NO_TOOL_MODELS and (
+                        body.get("tools") or body.get("tool_choice")):
+                    body.pop("tools", None)
+                    body.pop("tool_choice", None)
+                    log("stripped tool schemas for %s (no tools capability)" % requested)
+                    return self._forward(json.dumps(body).encode(), path, requested,
+                                         requested, "client", 0.0, None, allowed)
                 return self._forward(edited, path, requested, requested, "client", 0.0, None,
                                      allowed)
 
@@ -2314,7 +2367,12 @@ class Handler(BaseHTTPRequestHandler):
             # Open WebUI attaches its MCP surface to every message, and a model
             # offered a tool keeps looking for a reason to call it (measured:
             # "cosa sai fare?" -> web_search for "things to do at home").
-            if route in ("fast", "assistant", "reason", "rag", "synth"):
+            # SCHEMA_FREE_ROUTES: a chat turn that does not need a tool must not
+            # carry the schemas, and the routes on `rag`/`deep`/`extract` cannot act
+            # on them at all. `vision` keeps them on purpose — the VLM does emit
+            # calls, which is what lets an agent attach an image and tools to the
+            # same turn.
+            if route in SCHEMA_FREE_ROUTES:
                 body.pop("tools", None)
                 body.pop("tool_choice", None)
             if route not in ("fast", "synth", "extract"):

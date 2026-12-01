@@ -255,8 +255,8 @@ if [ "${SKIP_MODELS}" = 0 ]; then
     # the two halves of the agent loop, both 1.2B/Q4_0 (664 MB, 14 tok/s):
     #   Tool  emits one native tool call, non-thinking, greedy;
     #   RAG   answers only from the context it is given (the [S#] evidence pack).
-    # The router switches between them per turn; they are aliases of the old
-    # `bolt`/`reasoner` ids so existing client configs keep working.
+    # The router switches between them per turn, by route; no model has a second
+    # id in llama-swap.
     fetch "LiquidAI/LFM2-1.2B-Tool-GGUF" "LFM2-1.2B-Tool-Q4_0.gguf"
     # synthesis: Qwen3-1.7B with thinking disabled. LFM2-1.2B-RAG was faster
     # (14 tok/s) but on the grounded battery it mis-bound entities and refused

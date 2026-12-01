@@ -137,8 +137,6 @@ models:
       --alias embedding-model
       --load-mode mmap+mlock
     ttl: 0
-    aliases:
-      - embedding
     checkEndpoint: /health
     capabilities:
       in: [text]
@@ -179,13 +177,6 @@ models:
       --alias chat
       --load-mode mmap
     ttl: 0
-    aliases:
-      - fast
-      - tiny
-      - lfm3
-      - lfm2
-      - general
-      - router
     checkEndpoint: /health
     capabilities:
       in: [text]
@@ -221,10 +212,6 @@ models:
       --alias tool
       --load-mode mmap
     ttl: 0
-    aliases:
-      - tools
-      - agent
-      - fc
     checkEndpoint: /health
     capabilities:
       in: [text]
@@ -242,12 +229,14 @@ models:
   # than the 7.5B dense it replaces. Thinking is OFF (`--reasoning off`): with
   # it on, one 400-token budget went entirely into the thought block and the
   # answer came back empty.
-  # `bolt`, `reasoner`, `moe`, `assistant` stay as aliases so old client configs
-  # keep working; they now point here, not at the retired 7.5B.
-  # 16384 (was 8192) since `bolt` is the reasoning tier too: a router `reason`
-  # turn lands here with thinking on, and a long chat that reaches it must not
-  # be the one model with half the window of `chat`. KV only (+~0.2 GB at q8_0),
-  # and router/budget.py still compacts to ctx - reserve - 256 before the wire.
+  # Two router routes land here: `synth` (synthesis, thinking off) and `reason`
+  # (thinking on per request). The id is `rag` and nothing else: the router
+  # resolves its route names itself, so llama-swap needs no alias entries and
+  # `GET /v1/models` advertises exactly the ids this stack runs.
+  # 16384 (was 8192) since this is the reasoning tier too: a long chat that
+  # reaches it must not be the one model with half the window of `chat`. KV only
+  # (+~0.2 GB at q8_0), and router/budget.py still compacts to ctx - reserve -
+  # 256 before the wire.
   rag:
     name: "Qwen3-1.7B · grounded synthesis + reasoning · 7.3 tok/s"
     cmd: >
@@ -261,16 +250,6 @@ models:
       --alias rag
       --load-mode mmap
     ttl: 0
-    aliases:
-      - default
-      - assistant
-      - reason
-      - synth
-      - reasoner
-      - moe
-      - bolt
-      - quality
-      - nemotron
     checkEndpoint: /health
     capabilities:
       in: [text]
@@ -278,10 +257,11 @@ models:
 
   # --------------------------------------------------- deep (opt-in, 4B) ---
   # Qwen3-4B-Instruct-2507: the "I want the best answer and I will wait" tier.
-  # Not in `core` and not reachable from `auto`: it runs at 3.4 tok/s decode and
-  # 12 tok/s prefill here, so a 1.5 kB evidence pack costs ~2 minutes before the
-  # first word. Explicitly request `model: deep` (alias) when precision matters
-  # more than latency; ttl 600 unloads it again.
+  # Not in `core`: it runs at 3.4 tok/s decode and 12 tok/s prefill here, so a
+  # 1.5 kB evidence pack costs ~2 minutes before the first word. `auto` reaches
+  # it only for a long reasoning question with no tools and no image
+  # (ROUTER_DEEP_TIER=1); `model: deep` asks for it explicitly. ttl 600 unloads
+  # it again, and it has no `tools` capability: a tool turn never lands here.
   deep:
     name: "Qwen3-4B-Instruct-2507 · opt-in precision · 3.4 tok/s"
     cmd: >
@@ -318,8 +298,6 @@ models:
       --alias extract
       --load-mode mmap
     ttl: 600
-    aliases:
-      - summarize
     checkEndpoint: /health
     capabilities:
       in: [text]
@@ -348,11 +326,6 @@ models:
       --alias vision
       --load-mode mmap
     ttl: 900
-    aliases:
-      - vlm
-      - ocr
-      - vision-docs
-      - vision-ocr
     checkEndpoint: /health
     capabilities:
       in: [text, image]

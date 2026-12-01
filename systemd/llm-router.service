@@ -20,7 +20,7 @@ Environment=ROUTER_UPSTREAM_TIMEOUT=3600
 Environment=PYTHONUNBUFFERED=1
 # Advertised window. Must match the largest `--ctx-size` in config.yaml: the
 # chat and tool tiers run 16384 since 30 Nov 2026 (an Open WebUI automation died
-# with 413 on a 12 499-token prompt against 8192), and `rag`/bolt joined them on
+# with 413 on a 12 499-token prompt against 8192), and `rag` joined them on
 # 1 Dec 2026 when it became the reasoning tier. deep stays at 8192, vision at
 # 6144, extract/embedding at 4096 — see ROUTER_CTX_* below.
 Environment=ROUTER_CONTEXT_LENGTH=16384
@@ -34,6 +34,13 @@ Environment=ROUTER_CTX_RAG=16384
 Environment=ROUTER_CTX_DEEP=8192
 Environment=ROUTER_CTX_VISION=6144
 Environment=ROUTER_CTX_EXTRACT=4096
+# `deep` (Qwen3-4B-Instruct, 3.4 tok/s) is one of the models llama-swap exposes,
+# so `auto` must be able to reach it: with this on, a long reasoning turn with no
+# tools and no image is routed there, while everything else stays on `rag`.
+# Escalation inside a tool loop stays off (ROUTER_DEEP_ESCALATE): a mid-loop swap
+# costs ~100 s and throws away the prompt cache holding the schemas.
+Environment=ROUTER_DEEP_TIER=1
+Environment=ROUTER_DEEP_ESCALATE=0
 # Deterministic prompt budget (30 Nov 2026). Before the wire the body is fitted
 # to `ctx - max_tokens - 256`: older tool results are excerpted, then the oldest
 # whole turns are replaced by a system note, then the current turn's results,
