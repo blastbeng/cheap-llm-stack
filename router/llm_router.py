@@ -503,6 +503,17 @@ def route_for(verdict) -> str:
     return route
 
 
+def language_code(question: str) -> str:
+    """The classifier's ISO code for the question, '' when it named nothing.
+
+    The fixed sentences of the pipeline (the refusal, the denial of an unstated
+    role, the verification note) are keyed by code, so they need the code and not
+    the English name. Same cache as `answer_language`: no extra model call.
+    """
+    code = str((classify(question) or {}).get("language") or "").strip().lower()
+    return code.split("-")[0].split("_")[0]
+
+
 def answer_language(question: str) -> str:
     """The English name of the question's language, or '' when unknown.
 
@@ -511,10 +522,7 @@ def answer_language(question: str) -> str:
     synthesis prompts keep saying "in the language of the question" so this is an
     amplifier, never the only instruction.
     """
-    verdict = classify(question)
-    code = str((verdict or {}).get("language") or "").strip().lower()
-    code = code.split("-")[0].split("_")[0]
-    return TABLES.LANGUAGES.get(code, "")
+    return TABLES.LANGUAGES.get(language_code(question), "")
 
 
 def refusal_fallback(language: str = "") -> str:
@@ -2619,7 +2627,7 @@ class Handler(BaseHTTPRequestHandler):
         if not text or not _refusal_ok(text, question) or _adds_entity(text, question):
             # classify() already ran for this question in decide(), so the cache
             # answers: no extra model call on the refusal path.
-            text = refusal_fallback(str((classify(question) or {}).get("language") or ""))
+            text = refusal_fallback(language_code(question))
         log("route=%s model=%s by=%s refused: named entity, no evidence" % (route, model, why))
         return self._emit_text(route, why, text, stream, started,
                                extra={"X-Verify": "refused"})
@@ -2882,10 +2890,9 @@ class Handler(BaseHTTPRequestHandler):
                     extra["X-Verify-Claims"] = "%d/%d" % (second["supported"], second["total"])
             missing = result["total"] - result["supported"]
             if (missing >= 2 or result.get("relations")) and result["ratio"] < VERIFY_MIN_RATIO:
-                content = (str(content).rstrip() +
-                           "\n\n> verification: %d of %d sentences are not supported by "
-                           "the sources above; treat them as unverified."
-                           % (missing, result["total"]))
+                content = (str(content).rstrip() + "\n\n"
+                           + G.caveat_text(missing, result["total"], question,
+                                          language_code(question)))
                 extra["X-Verify"] = "caveat"
         # A role the question asks for and no evidence states is an answer, not a
         # gap: the user asked "which courier?", and "not stated" is the truthful
@@ -2900,7 +2907,7 @@ class Handler(BaseHTTPRequestHandler):
                       and not any(role in (i.get("text") or "").lower() for i in items)]
             if absent:
                 content = (str(content).rstrip() + "\n\n"
-                           + G.denial_text(absent, question))
+                           + G.denial_text(absent, question, language_code(question)))
                 extra["X-Verify"] = "%s+denial" % extra.get("X-Verify", "pass")
         # An answer with claims and no [S#] reads as if it came from memory even
         # when every sentence is grounded (measured on "chi è Gerry Scotti?":

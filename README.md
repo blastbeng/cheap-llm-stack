@@ -364,8 +364,9 @@ calls from fixtures: the research loop, the image chain, the capability answer,
 the background-task passthrough and the refusal gate are all graded offline, with
 no internet and no llama.cpp. `filecheck.py` pins the path mapping and the
 staging rule. `guardcheck.py` needs nothing at all: it pins the two predicates
-that decide what a refusal says and the language of the fixed fallback, so a
-guard regression fails in a second instead of after a three-minute board run.
+that decide what a refusal says and the language of every sentence the pipeline
+writes itself — the fixed fallback, the denial of an unstated role, the repair note
+— so a guard regression fails in a second instead of after a three-minute board run.
 
 ---
 
@@ -386,7 +387,10 @@ guard regression fails in a second instead of after a three-minute board run.
 - **Role relations are checked by a lexicon, not by entailment.** The verifier now
   requires the role (*corriere*, *fornitore*, *produttore*…) and the value in the
   same evidence line, and otherwise appends a deterministic *"not stated"* line; the
-  `gap` case went from a confident wrong name to a correct denial. A relation
+  `gap` case went from a confident wrong name to a correct denial. The line — and the
+  verification note — are written in the language of the question (it/en): an Italian
+  answer that ended in an English "Not stated in the results:" was what still cost
+  `gap` its point on 2 Dec 2026, correct content and all. A relation
   expressed with a synonym outside that lexicon, or spread over two sentences, is
   still invisible. A trained entailment checker (MiniCheck / HHEM) remains the next
   step and needs ONNX + tokenizers on aarch64.

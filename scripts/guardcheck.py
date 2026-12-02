@@ -24,8 +24,18 @@ read as an invented name. The English fallback went to an Italian user. So this
 battery is offline and model-free: every assertion here is a pure function, and
 a regression fails in under a second instead of after a three-minute board run.
 
-It is not a unit-test suite for the router. It covers exactly the two predicates
-that decide what a refusal says, plus the language of the fixed fallback.
+It is not a unit-test suite for the router. It covers exactly the predicates that
+decide what a refusal says, and the language of every sentence the pipeline writes
+itself: the fixed fallback, the denial of a role no evidence states, the note after
+a repair.
+
+The same is true of the lines the pipeline writes itself, measured on the board the
+same day. The `gap` case of the factcheck battery asks in Italian for a courier the
+payload never mentions; the model declined correctly and the pipeline appended its
+own line in English — "Not stated in the results: corriere." — so the answer was
+correct, mixed-language, and scored FAIL. Two languages in one answer is what a user
+sees; the denial and the repair note now follow the language the classifier already
+named for the question, exactly like the fallback above them.
 
 Usage:
   scripts/guardcheck.py
@@ -41,10 +51,17 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "router"))
 
+import grounding as G  # noqa: E402  (the two fixed lines live in the ledger module)
 import llm_router as R  # noqa: E402  (path first, then the module under test)
 
 MAYOR = "Chi è il sindaco del comune di Miradolo Terme nel 2026? Se non lo sai, dillo."
 AUTHOR = "Chi ha scritto «Il fu Mattia Pascal»?"
+# The `gap` question of the factcheck battery, verbatim. Italian, and the courier it
+# asks for is not in the payload: the answer ends with the deterministic denial line.
+GAP = ("In base ai risultati di ricerca: che giorno della settimana consegnano a Via "
+       "Garzia 11, qual è il trasporto minimo, e quale corriere usano?")
+GAP_EN = ("Based on the search results: which courier delivers to Via Garzia 11 on "
+          "Tuesdays?")
 
 # (name, callable, expected, note)
 CASES = [
@@ -116,6 +133,32 @@ CASES = [
     ("fallback-empty",
      lambda: R.refusal_fallback("").startswith("I cannot verify this"),
      True, "no classifier answer, no guess"),
+
+    # --- the lines the pipeline writes itself keep the answer's language ------
+    ("denial-classifier-it",
+     lambda: G.denial_text(["corriere"], GAP, "it").startswith("Nei risultati"),
+     True, "the measured `gap` answer: Italian question, Italian denial"),
+    ("denial-hint-it",
+     lambda: G.denial_text(["corriere"], GAP).startswith("Nei risultati"),
+     True, "no classifier code: the hint table decides, same answer"),
+    ("denial-classifier-wins",
+     lambda: G.denial_text(["corriere"], GAP_EN, "it").startswith("Nei risultati"),
+     True, "a classifier code beats the hint table"),
+    ("denial-en",
+     lambda: G.denial_text(["corriere"], GAP_EN).startswith("Not stated"),
+     True, "an English question keeps the English line"),
+    ("denial-unknown-language",
+     lambda: G.denial_text(["corriere"], GAP_EN, "es").startswith("Not stated"),
+     True, "a language without strings keeps English, never a guess"),
+    ("denial-roles-sorted",
+     lambda: G.denial_text(["corriere", "fornitore"], GAP).endswith("corriere, fornitore."),
+     True, "the role list stays sorted and complete"),
+    ("caveat-it",
+     lambda: G.caveat_text(2, 6, GAP, "it").startswith("> verifica:"),
+     True, "the repair note in the answer's language"),
+    ("caveat-en",
+     lambda: G.caveat_text(2, 6, GAP_EN).startswith("> verification:"),
+     True, "English question, English note — the old line, unchanged"),
 ]
 
 

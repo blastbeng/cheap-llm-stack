@@ -293,10 +293,43 @@ ITALIAN_HINT_RE = re.compile(
     r"sono|è|non|con|per|una|un|nel|nella)\b", re.I)
 
 
-def denial_text(roles, question: str) -> str:
-    """The deterministic "not stated" line. English: it is a machine annotation."""
+# The two sentences the pipeline writes itself: the denial of a role no evidence
+# states, and the note appended when a repair is still ungrounded. They land inside
+# the answer, so they speak the answer's language. Measured on the board, 2 Dec 2026,
+# an Italian answer ended with an English "Not stated in the results: corriere."
+# (the `gap` case of the factcheck battery): the content was right — the model
+# declined instead of inventing a courier — and the user read two languages.
+# `line_language` takes the code the classifier already returned for that question
+# when the router has it (same cache, no extra model call) and falls back to the
+# hint table above. Only the two languages this board actually serves have strings:
+# anything else keeps the English sentence rather than a guess.
+ANSWER_LINES = {
+    "it": {"denial": "Nei risultati non è indicato: %s.",
+           "caveat": "> verifica: %d di %d frasi non sono confermate dalle fonti qui "
+                     "sopra; trattale come non verificate."},
+    "en": {"denial": "Not stated in the results: %s.",
+           "caveat": "> verification: %d of %d sentences are not supported by the "
+                     "sources above; treat them as unverified."},
+}
+
+
+def line_language(question: str, language: str = "") -> str:
+    """Which of the fixed sentences to write, for this question."""
+    code = (language or "").strip().lower().split("-")[0].split("_")[0]
+    if code in ANSWER_LINES:
+        return code
+    return "it" if ITALIAN_HINT_RE.search(question or "") else "en"
+
+
+def denial_text(roles, question: str, language: str = "") -> str:
+    """The deterministic "not stated" line, in the language of the answer."""
     roles = ", ".join(sorted(roles))
-    return "Not stated in the results: %s." % roles
+    return ANSWER_LINES[line_language(question, language)]["denial"] % roles
+
+
+def caveat_text(missing: int, total: int, question: str, language: str = "") -> str:
+    """The deterministic note after a repair that stayed ungrounded."""
+    return ANSWER_LINES[line_language(question, language)]["caveat"] % (missing, total)
 
 
 def roles_of(claim: str) -> set:
