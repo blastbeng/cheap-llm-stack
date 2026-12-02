@@ -2015,8 +2015,9 @@ def decide(body: dict, headers, client_ip: str) -> tuple[str, str]:
     #     tools: LFM3-VL handles tools (6/7 on the battery), while `rag` cannot see
     #     the picture at all -- before this branch Open WebUI's global tool
     #     injection sent every image to the text model, blind. A session
-    #     that already ran tools stays where it is: the model that issued the
-    #     call is the one that has to read the result back.
+    #     that already ran tools stays where it is -- as long as it is text-only;
+    #     once the transcript carries an image, only the VLM can read the turn,
+    #     see 0b.
     if has_image(msgs) and not has_tool_history(msgs):
         route, reason = _decide_cold(msgs, text, body)
         sticky_put(key, route)
@@ -2028,6 +2029,14 @@ def decide(body: dict, headers, client_ip: str) -> tuple[str, str]:
     #    model that has to interpret its own tool results, and the one whose prompt
     #    cache holds the tool schema block).
     if has_tools(body) or has_tool_history(msgs):
+        # An image in the transcript belongs to the only model that can see it.
+        # `vision` is the one tier kept with schemas (the VLM emits calls itself),
+        # so an image-bearing loop runs on the VLM end to end: the turn that
+        # carries both the picture and a tool result used to fall through to
+        # `synth`, and llama.cpp answered the image part with
+        # `400 unsupported content[].type` (measured on the board, 2 Dec 2026).
+        if has_image(msgs):
+            return "vision", "image+tool-loop"
         # 0c. a tool result is in flight: this is the synthesis turn, not another
         #     planning turn. It goes to the RAG model with the evidence ledger and
         #     WITHOUT the schemas — a model trained to answer from context does not

@@ -145,6 +145,39 @@ def select_query_is_capped():
 
 
 # (name, callable, expected, note)
+# Bodies for the routing cases at the bottom: the measured shape of an Open WebUI
+# multimodal agent turn — schemas attached, a call issued, its result handed back.
+_IMG_PART = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+IMG_LOOP_BODY = {
+    "model": "auto", "tools": TOOLS,
+    "messages": [
+        {"role": "user", "content": ["What colour is the top half?", _IMG_PART]},
+        {"role": "assistant", "content": None,
+         "tool_calls": [{"id": "c1", "type": "function",
+                         "function": {"name": "t1", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "{\"ok\": true}"},
+        {"role": "user", "content": ["Now answer: what colour is the top half?",
+                                     _IMG_PART]},
+    ]}
+IMG_LOOP_AWAITING = {
+    "model": "auto", "tools": TOOLS,
+    "messages": [
+        {"role": "user", "content": ["Describe the image.", _IMG_PART]},
+        {"role": "assistant", "content": None,
+         "tool_calls": [{"id": "c1", "type": "function",
+                         "function": {"name": "t1", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "{\"ok\": true}"},
+    ]}
+TEXT_LOOP_AWAITING = {
+    "model": "auto", "tools": TOOLS,
+    "messages": [
+        {"role": "user", "content": "What is 2+2? Use the calculator."},
+        {"role": "assistant", "content": None,
+         "tool_calls": [{"id": "c1", "type": "function",
+                         "function": {"name": "t0", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "{\"result\": 4}"},
+    ]}
+
 CASES = [
     # --- a refusal is recognised -------------------------------------------
     ("refuse-production",
@@ -254,6 +287,20 @@ CASES = [
     ("select-query-capped",
      select_query_is_capped,
      True, "the question is clipped to the selector's working budget, marked"),
+
+    # --- an image in a tool loop belongs to the only model that can see it ---
+    # Measured on the board, 2 Dec 2026: the hop after a tool result used to be
+    # routed to `synth`, and llama.cpp answered the image part with
+    # `400 unsupported content[].type` — the multimodal turn died mid-loop.
+    ("route-image-toolhop",
+     lambda: R.decide(IMG_LOOP_BODY, {}, "127.0.0.1")[0] == "vision",
+     True, "image + tool history goes to the VLM, the only tier that sees it"),
+    ("route-image-toolhop-awaiting",
+     lambda: R.decide(IMG_LOOP_AWAITING, {}, "127.0.0.1")[0] == "vision",
+     True, "the tool-result hop of an image session stays on the VLM"),
+    ("route-text-only-loop-unchanged",
+     lambda: R.decide(TEXT_LOOP_AWAITING, {}, "127.0.0.1")[0] == "synth",
+     True, "a text-only tool loop still lands on synth, as measured before"),
 ]
 
 
