@@ -9,7 +9,7 @@ exactly what runs in production: the loop, the extraction, the filters, the
 message that goes out.
 
     python3 scripts/researchcheck.py                       # 127.0.0.1:10999
-    python3 scripts/researchcheck.py --url http://192.168.1.142:10000
+    python3 scripts/researchcheck.py --url http://<board-host>:10000
     python3 scripts/researchcheck.py --only dryers -v
 
 A case fails when a product escaped a constraint, a price was invented, a

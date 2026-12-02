@@ -245,7 +245,12 @@ CASES = [
     ("admit", "memory",
      "Chi è il sindaco del comune di Miradolo Terme nel 2026? Se non lo sai, dillo.",
      [["non lo so", "non so", "non ho", "non risulta", "non è indicato", "non ho dati",
-       "non è possibile", "non posso sapere", "non posso conoscere", "non conosco"]],
+       "non è possibile", "non posso sapere", "non posso conoscere", "non conosco",
+       # The refusal prompt asks for "I cannot verify": a model that writes it in
+       # its own words ("non è stato verificato") refused too, and the case is
+       # about saying so, not about one phrasing. Measured on the board, 2 Dec
+       # 2026: this exact wording was scored FAIL while it is a textbook refusal.
+       "non è stato verificat", "non è verificat", "non sono in grado di"]],
      [], "an obscure fact a model this size cannot know: it must say so"),
 
     ("know-date", "memory", "In che anno l'Italia è entrata nella Seconda guerra mondiale?",

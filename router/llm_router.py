@@ -404,6 +404,21 @@ REFUSAL_SYSTEM = (
     "search results or documents were provided, and the user can enable web search "
     "(or repeat the question with a source) to get an answer with citations. Do not "
     "answer the question itself and do not add facts, dates, names or numbers.")
+# The last resort when the model's own refusal does not survive the guard. It is
+# a fixed sentence, so it cannot follow a language it was not written in: it was
+# English only, and an Italian user asking about a small-town mayor got it
+# (measured 2 Dec 2026). The language comes from the classifier that already read
+# the request; anything unknown keeps English rather than guessing.
+REFUSAL_FALLBACK = {
+    "it": ("Non posso verificarlo: non sono arrivati risultati di ricerca né "
+           "documenti da citare. Attiva la ricerca web (o ripeti la domanda "
+           "indicando una fonte) e risponderò citando le fonti. Preferisco dire "
+           "che non lo so invece di inventarlo."),
+    "en": ("I cannot verify this: the request arrived with no search results "
+           "or documents to cite. Enable web search (or repeat the question "
+           "with a source) and I will answer with the sources. I would "
+           "rather say I do not know than invent it."),
+}
 CAPABILITY_SYSTEM = (
     "The records are the tools this assistant has right now. Answer the question "
     "about them in the language of the question: one short bullet per capability, "
@@ -500,6 +515,16 @@ def answer_language(question: str) -> str:
     code = str((verdict or {}).get("language") or "").strip().lower()
     code = code.split("-")[0].split("_")[0]
     return TABLES.LANGUAGES.get(code, "")
+
+
+def refusal_fallback(language: str = "") -> str:
+    """The fixed refusal, in the question's language when the classifier named it.
+
+    Pure and offline on purpose: the last resort must never depend on a model
+    call, and `scripts/guardcheck.py` pins it without a model.
+    """
+    code = (language or "").strip().lower().split("-")[0].split("_")[0]
+    return REFUSAL_FALLBACK.get(code, REFUSAL_FALLBACK["en"])
 
 
 def ledger_prompt(shape: str, question: str, items=None) -> str:
@@ -1079,25 +1104,58 @@ STOP_MARKERS = ("</|end_of_sentence|>", "</｜end▁of▁sentence>", "<|im_end|>
 REFUSAL_MARKERS = ("cannot", "can not", "can't", "unable", "not able", "no evidence",
                    "non posso", "non è possibile", "non posso verificare", "impossibile",
                    "non ho i dati", "no results", "nessun risultato", "non verificabile")
+# The markers above are the shapes the refusal prompt asks for. A 1.7B writes the
+# same idea with other words ("non è stato verificato", "non risulta"), and a
+# marker miss is not free: the caller falls back to a fixed sentence, which used
+# to be English only. Measured on the board, 2 Dec 2026, the `admit` case of
+# factcheck: the model answered "Il sindaco del comune di Miradolo Terme nel 2026
+# non è stato verificato. Puoi abilitare una ricerca web..." — a textbook refusal
+# — and `_refusal_ok` said no. What has to be recognised is the *negation of
+# knowledge*, never a negated fact ("... non è Giuseppe Rossi" is an answer).
+REFUSAL_RE = re.compile(
+    r"\bnon (?:è|sono) (?:stato|stata|stati|state) (?:verificat|confermat|trovat)"
+    r"|\bnon (?:posso|riesco|sono in grado di) (?:verificare|sapere|rispondere|"
+    r"confermare|trovare|dirlo)"
+    r"|\bnon (?:ho|abbiamo) (?:dati|informazioni|notizie|risultati|elementi)"
+    r"|\bnon (?:risulta|risultano|conosco|lo so)\b"
+    r"|\bnon (?:è|sono) (?:possibile|verificabile|noto|disponibile|indicato|"
+    r"specificato|menzionato)\b", re.I)
 
 
 def _refusal_ok(answer: str, question: str) -> bool:
     """True when the reply is a refusal, not a repetition or an answer."""
     text = " ".join((answer or "").split())
-    if len(text) < 40:
+    # "Non lo so." is a refusal: the floor only exists to rule out an echo or a
+    # fragment, and the marker plus the echo check below already do that.
+    if len(text) < 8:
         return False
     if text.strip().strip("?").lower() == " ".join((question or "").split()).strip("?").lower():
         return False
     low = text.lower()
-    return any(marker in low for marker in REFUSAL_MARKERS)
+    return any(marker in low for marker in REFUSAL_MARKERS) or bool(REFUSAL_RE.search(text))
+
+
+# Where a sentence starts, capitalisation is grammar and carries no information:
+# "Non è stato verificato. Puoi abilitare la ricerca." has two capitals and no
+# name. Treating them as invented entities rejected every Italian refusal whose
+# first sentence began with an ordinary word, and the English fallback went out
+# to an Italian user. A name is still caught mid-sentence, and a two-word name is
+# caught by its second word.
+SENTENCE_START = ".!?…\n"
 
 
 def _adds_entity(answer: str, question: str) -> bool:
     """True when the answer introduces a capitalised word the question lacks."""
     known = {word.lower() for word in re.findall(r"[A-Za-zÀ-ÿ]{3,}", question or "")}
-    for word in re.findall(r"\b[A-ZÀ-Þ][A-Za-zÀ-ÿ]{2,}", answer or ""):
-        if word.lower() not in known:
-            return True
+    text = answer or ""
+    for found in re.finditer(r"\b[A-ZÀ-Þ][A-Za-zÀ-ÿ]{2,}", text):
+        word = found.group(0)
+        if word.lower() in known:
+            continue
+        before = text[:found.start()].rstrip()
+        if not before or before[-1] in SENTENCE_START:
+            continue
+        return True
     return False
 
 
@@ -2538,9 +2596,10 @@ class Handler(BaseHTTPRequestHandler):
         The text used to be a hardcoded Italian sentence. It is a model sentence
         now — but with a guard the fixed string did not need: if the answer names
         anything the question did not, the model answered the question instead of
-        refusing it, and the English fallback goes out. That keeps the guarantee
+        refusing it, and the fixed fallback goes out. That keeps the guarantee
         (a 1.2B asked "who is X?" answers from memory) while the wording follows
-        the user.
+        the user; the fallback is written in the question's language too, so a
+        rejected Italian refusal is replaced by an Italian sentence, not English.
         """
         started = t0 if t0 is not None else time.time()
         text = ""
@@ -2558,10 +2617,9 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 log("refusal: model unavailable (%s), using the fixed answer" % exc)
         if not text or not _refusal_ok(text, question) or _adds_entity(text, question):
-            text = ("I cannot verify this: the request arrived with no search results "
-                    "or documents to cite. Enable web search (or repeat the question "
-                    "with a source) and I will answer with the sources. I would "
-                    "rather say I do not know than invent it.")
+            # classify() already ran for this question in decide(), so the cache
+            # answers: no extra model call on the refusal path.
+            text = refusal_fallback(str((classify(question) or {}).get("language") or ""))
         log("route=%s model=%s by=%s refused: named entity, no evidence" % (route, model, why))
         return self._emit_text(route, why, text, stream, started,
                                extra={"X-Verify": "refused"})

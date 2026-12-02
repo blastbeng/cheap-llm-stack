@@ -349,6 +349,7 @@ scripts/factcheck.py --only gap,multihop
 scripts/mcpcheck.py --token "$MCP_GATEWAY_AUTH_TOKEN"   # the whole MCP loop
 scripts/researchcheck.py --url http://127.0.0.1:10999   # agent plans (no model needed)
 scripts/filecheck.py                                    # shared-filesystem contract
+scripts/guardcheck.py                                   # refusal guard (offline, no model)
 benchmark.sh --all
 ```
 
@@ -362,7 +363,9 @@ answer). `researchcheck.py` drives the real router while *it* executes the tool
 calls from fixtures: the research loop, the image chain, the capability answer,
 the background-task passthrough and the refusal gate are all graded offline, with
 no internet and no llama.cpp. `filecheck.py` pins the path mapping and the
-staging rule.
+staging rule. `guardcheck.py` needs nothing at all: it pins the two predicates
+that decide what a refusal says and the language of the fixed fallback, so a
+guard regression fails in a second instead of after a three-minute board run.
 
 ---
 
@@ -439,6 +442,7 @@ scripts/mcpcheck.py       end-to-end MCP client battery (finds + runs real tools
 scripts/researchcheck.py  agent-plan battery (research loop, image chain, policy)
 scripts/filecheck.py      shared-filesystem contract battery
 scripts/budgetcheck.py    prompt-budget battery (fits, pairing, markers, idempotence)
+scripts/guardcheck.py     refusal-guard battery (markers, entities, fallback language)
 scripts/bench_models.py   per-model throughput probe
 install.sh                install, build, download, tune, prune
 update-llama.cpp.sh       weekly rebuild + gate
