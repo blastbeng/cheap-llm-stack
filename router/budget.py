@@ -182,6 +182,12 @@ def target_for(body: dict, ctx: int) -> int:
     return max(MIN_TARGET, ctx - reserve - SAFETY)
 
 
+def excerpt(text: str, limit: int) -> str:
+    """Marked cut of one standalone text to `limit` characters (public wrapper
+    for `_excerpt`, used by the tool selector's question clip)."""
+    return _excerpt(text, limit)
+
+
 def _excerpt(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
@@ -189,6 +195,43 @@ def _excerpt(text: str, limit: int) -> str:
     tail = max(0, limit - head - 90)  # the marker itself costs ~90 chars
     return text[:head] + "\n" + (MARK % (len(text) - limit)) + "\n" + \
         (text[-tail:] if tail else "")
+
+
+def fit_text(text: str, ctx_name: str = "embedding-model") -> tuple[str, int]:
+    """Fit ONE standalone text to the window of the model that will read it.
+
+    `fit()` works on a chat body; the embedding route gets a bare `input` list,
+    and llama.cpp answers that one with
+    `400 exceed_context_size_error` the moment a single element is over the
+    window (measured on the board, 2 Dec 2026: 11 502 tokens against a 4 096
+    window). Nothing fitted those texts, so the caller's request thread died on
+    the exception and Open WebUI got no response at all. Fitting here, in the
+    module that owns fitting, covers every caller at once. Returns
+    `(text, characters_cut)`; the cut is marked inside the text.
+    """
+    limit = int((CTX.get(ctx_name, CONTEXT_DEFAULT) - SAFETY) * 3.5)
+    if len(text) <= limit:
+        return text, 0
+    return _excerpt(text, limit), len(text) - limit
+
+
+def refit(text: str, measured_tokens: int, budget_tokens: int) -> tuple[str, int]:
+    """Cut a text whose token count was MEASURED, not estimated.
+
+    `tokens()` is a 3.5-chars-per-token guess, and the guess is what decides
+    whether a text is cut at all. Measured on the board, 2 Dec 2026: the
+    13 440 chars this produced are 4 294 real tokens for the embedding model,
+    not 3 840 — dense European text runs near 3.1. So the estimate can put a
+    text inside the window and llama.cpp can still answer 400. When the caller
+    measured the tokens, this does the arithmetic the estimator could not: it
+    scales the cut by the real ratio and keeps a 2 % margin for the marker.
+    """
+    if not measured_tokens or measured_tokens <= budget_tokens:
+        return text, 0
+    limit = max(256, int(len(text) * (budget_tokens / measured_tokens) * 0.98))
+    if len(text) <= limit:
+        return text, 0
+    return _excerpt(text, limit), len(text) - limit
 
 
 def _shrink_result(m: dict, limit: int) -> bool:

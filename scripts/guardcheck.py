@@ -63,6 +63,87 @@ GAP = ("In base ai risultati di ricerca: che giorno della settimana consegnano a
 GAP_EN = ("Based on the search results: which courier delivers to Via Garzia 11 on "
           "Tuesdays?")
 
+TOOLS = [{"type": "function",
+          "function": {"name": "t%d" % i, "description": d,
+                       "parameters": {"type": "object",
+                                      "properties": {"q": {"type": "string"}}}}}
+         for i, d in enumerate(["calculate an arithmetic expression",
+                                "search the public web",
+                                "list files in a directory",
+                                "store a memory note",
+                                "send a telegram message",
+                                "read an image"])]
+
+
+def _fake_upstream(sink):
+    """Stands in for the embedding server: records the body, answers with vectors
+    — and with the tokenizer's count, at the ratio measured on the board on
+    2 Dec 2026 (13 440 chars of Italian are 4 294 tokens, 3.14 chars/token, not
+    the 3.5 the estimator assumes)."""
+    def stub(path, payload=None, timeout=120.0):
+        sink.append((path, payload))
+        if "tokenize" in path:
+            return {"tokens": [0] * int(len(payload.get("content") or "") / 3.14)}
+        return {"data": [{"embedding": [0.0, 1.0]} for _ in payload["input"]]}
+    return stub
+
+
+def _raising_embed(texts):
+    raise RuntimeError("HTTP 400: exceed_context_size_error")
+
+
+def embed_body_fits():
+    """The bug this battery guards (2 Dec 2026): `embed()` sent a text longer
+    than the embedding window, llama.cpp answered 400, the exception escaped
+    `do_POST` and Open WebUI got a closed socket. Nothing on the embedding wire
+    may be bigger than the window the server has."""
+    sink = []
+    real, R.upstream_json = R.upstream_json, _fake_upstream(sink)
+    try:
+        R.embed(["bilancio " * 6000, "ciao"])
+    finally:
+        R.upstream_json = real
+    window = R.BUDGET.CTX["embedding-model"]
+    path, sent = sink[-1]
+    if not path.endswith("/v1/embeddings") or len(sent["input"]) != 2:
+        return False
+    # judged with the ratio measured on the board, not the one estimated: the
+    # estimate alone leaves a 13 440-char Italian text at 4 294 real tokens
+    return all(len(t) / 3.14 <= window for t in sent["input"]) \
+        and len(sent["input"][0]) < 54000 \
+        and "prompt budget" in sent["input"][0]
+
+
+def select_survives_a_broken_embedding():
+    """A measuring call that fails may cost the ranking, never the request."""
+    kept, dropped = G.select_tools(TOOLS, "quanto fa 2+2?", _raising_embed, 4, {"t3"})
+    names = {(t.get("function") or t).get("name") for t in kept}
+    return len(kept) == 4 and len(dropped) == 2 and names >= {"t3"}
+
+
+def select_lexical_fallback_is_relevant():
+    kept, _ = G.select_tools(TOOLS, "send a telegram message now", _raising_embed, 4)
+    names = {(t.get("function") or t).get("name") for t in kept}
+    return "t4" in names and len(kept) == 4
+
+
+def select_query_is_capped():
+    """The selector's question is clipped to its working budget; the schemas it
+    is compared against are not (they are already short)."""
+    seen = []
+
+    def rec(texts):
+        seen.append(list(texts))
+        return [[0.0, 1.0] for _ in texts]
+
+    G.select_tools(TOOLS, "bilancio " * 1200, rec, 4)
+    one = [c for c in seen if len(c) == 1]
+    q = one[-1][0] if one else ""
+    return (len(q) <= G.MAX_QUERY_CHARS + 200 and "prompt budget" in q
+            and len(seen[0]) == len(TOOLS)
+            and all(len(b) < G.MAX_QUERY_CHARS for b in seen[0]))
+
+
 # (name, callable, expected, note)
 CASES = [
     # --- a refusal is recognised -------------------------------------------
@@ -159,6 +240,20 @@ CASES = [
     ("caveat-en",
      lambda: G.caveat_text(2, 6, GAP_EN).startswith("> verification:"),
      True, "English question, English note — the old line, unchanged"),
+
+    # --- nothing on the embedding wire is bigger than the window ------------
+    ("embed-body-fits",
+     embed_body_fits,
+     True, "the measured 400: a 15 429-token input against a 4 096-token window"),
+    ("select-embed-raises",
+     select_survives_a_broken_embedding,
+     True, "a failed measuring call costs the ranking, not the request"),
+    ("select-lexical-relevant",
+     select_lexical_fallback_is_relevant,
+     True, "the fallback still keeps the tool the words point at"),
+    ("select-query-capped",
+     select_query_is_capped,
+     True, "the question is clipped to the selector's working budget, marked"),
 ]
 
 

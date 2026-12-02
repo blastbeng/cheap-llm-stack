@@ -23,7 +23,19 @@ second LLM judging the first is how error cascades happen (arXiv 2606.07937).
 from __future__ import annotations
 
 import json
+import os
 import re
+import sys
+import time
+
+import budget as BUDGET   # owns the cut; it imports nothing from here
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        return default
 
 CITATION_RE = re.compile(r"\[[SC]\d{1,3}\]")
 NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)*")
@@ -48,6 +60,22 @@ MAX_EVIDENCE_ITEMS = 24
 MAX_EVIDENCE_CHARS = 32000
 # A claim shorter than this is a connective ("Ecco cosa ho trovato:"), not a fact.
 MIN_CLAIM_CHARS = 20
+# The selector's working budget for the question, in characters (~1 270 tokens
+# at 3.14 chars/token, the ratio measured on the board on 2 Dec 2026). A
+# question longer than this is a pasted document, and the tool surface does not
+# need all of it: it is ranked against a batch of schemas that is ~1 500 tokens
+# (measured: that batch alone costs 17-18 s of CPU prefill here), while
+# embedding a full 4 294-token question costs over a minute. The window is the
+# door, not the budget.
+MAX_QUERY_CHARS = _env_int("ROUTER_MAX_QUERY_CHARS", 4000)
+
+
+def _log(msg: str) -> None:
+    """The router's log line; this module cannot import the router (it is
+    imported by it), so it writes the same shape itself."""
+    sys.stderr.write("%s llm-router %s\n"
+                     % (time.strftime("%Y-%m-%dT%H:%M:%S"), msg))
+    sys.stderr.flush()
 
 
 def _text_of(content) -> str:
@@ -383,6 +411,17 @@ def tool_blurb(tool: dict) -> str:
     return ("%s %s %s" % (name, desc, keys)).strip()
 
 
+def _lexical_rank(blurbs: list[str], text: str) -> list[int]:
+    """Word-overlap ranking, the shape `select_tools` uses without embeddings."""
+    q = {w.lower() for w in WORD_RE.findall(text or "")}
+    if not q:
+        return list(range(len(blurbs)))
+    scored = [(len(q & {w.lower() for w in WORD_RE.findall(b)}), -i, i)
+              for i, b in enumerate(blurbs)]
+    scored.sort(reverse=True)
+    return [i for _, _, i in scored]
+
+
 def select_tools(tools: list, text: str, embed_fn, keep: int = 4,
                  always: set | None = None) -> tuple[list, list]:
     """Keep the tool schemas that matter for this request.
@@ -394,6 +433,11 @@ def select_tools(tools: list, text: str, embed_fn, keep: int = 4,
     minutes of prefill before the first thought — and the literature on
     dynamic tool retrieval reports 23-104 % better call accuracy with a short
     relevant surface (arXiv 2512.17052).
+
+    If the embedding call fails the ranking falls back to word overlap; the
+    surface stays the same size, only the order can change. The question is
+    clipped to `MAX_QUERY_CHARS` first: the score is against short schemas, and
+    every character here is paid for in CPU prefill.
     """
     if not tools:
         return tools, []
@@ -401,9 +445,20 @@ def select_tools(tools: list, text: str, embed_fn, keep: int = 4,
     if len(tools) <= keep:
         return tools, []
     blurbs = [tool_blurb(t) for t in tools]
-    vectors = embed_fn(blurbs)
-    query = embed_fn([text or ""])[0]
-    scored = sorted(range(len(tools)), key=lambda i: _cosine(query, vectors[i]), reverse=True)
+    try:
+        vectors = embed_fn(blurbs)
+        query = embed_fn([BUDGET.excerpt(text or "", MAX_QUERY_CHARS)])[0]
+        scored = sorted(range(len(tools)), key=lambda i: _cosine(query, vectors[i]),
+                        reverse=True)
+    except Exception as exc:
+        # This call measures, it does not answer, so its failure may cost the
+        # ranking and must never cost the request: the exception used to escape
+        # the handler thread and leave the client with a closed socket (board,
+        # 2 Dec 2026, a long Open WebUI turn with 10 tool schemas). Overlap on
+        # the words is the honest fallback — no model, no guess.
+        scored = _lexical_rank(blurbs, text)
+        _log("tool surface: embedding failed (%s: %s), ranked %d tool(s) lexically"
+             % (type(exc).__name__, exc, len(blurbs)))
     chosen, used = [], set()
     for i, tool in enumerate(tools):
         name = (tool.get("function") or tool).get("name")

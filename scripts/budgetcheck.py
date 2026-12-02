@@ -198,6 +198,40 @@ def no_messages_is_not_an_error():
     assert out == b"not json" and rep is None
 
 
+@case
+def a_text_over_the_embedding_window_is_fitted():
+    # The measured 400 (board, 2 Dec 2026): one input of 11 502 tokens against
+    # the 4 096-token embedding window -> `exceed_context_size_error`, and the
+    # caller's request thread died on the exception.
+    long_text = "bilancio " * 6000            # 67 000 chars ~ 19 143 tokens
+    fitted, cut = B.fit_text(long_text)
+    assert cut > 0 and len(fitted) < len(long_text), (len(fitted), cut)
+    # what the wire needs is what the server has: the estimate must land inside
+    # the real window (SAFETY absorbs the marker the cut itself adds)
+    assert B.tokens(len(fitted)) <= B.CTX["embedding-model"], B.tokens(len(fitted))
+    assert "prompt budget" in fitted, "the cut is not marked inside the text"
+
+
+@case
+def a_measured_token_count_beats_the_estimate():
+    # the board, 2 Dec 2026: what the estimator calls 3 840 tokens are 4 294,
+    # and llama.cpp answers 400 to the estimate. With a measured count the cut
+    # lands inside the window at the REAL ratio (3.14 chars/token here).
+    text = "x" * 13440
+    fitted, cut = B.refit(text, 4294, B.CTX["embedding-model"] - B.SAFETY)
+    assert cut > 0 and len(fitted) < 12100, (len(fitted), cut)
+    assert int(len(fitted) / 3.14) <= B.CTX["embedding-model"], len(fitted)
+    assert B.refit(text, 3000, B.CTX["embedding-model"] - B.SAFETY) == (text, 0)
+
+
+@case
+def a_text_inside_the_window_is_not_touched():
+    text = "che giorno della settimana consegnano a Via Garzia 11?"
+    fitted, cut = B.fit_text(text)
+    assert fitted == text and cut == 0, (fitted, cut)
+    assert B.fit_text("", "embedding-model") == ("", 0), "empty input stays empty"
+
+
 def main() -> int:
     failed = 0
     for fn in CASES:

@@ -738,10 +738,38 @@ def upstream_ok(path: str = "/health", timeout: float = 5.0) -> bool:
         return False
 
 
+def token_count(model: str, text: str) -> int | None:
+    """llama.cpp's own count for one text, None when it cannot be had. Cheap on
+    a resident model (milliseconds), and it is the only number that settles a
+    boundary case — the estimator in budget.py is a 3.5-chars-per-token guess."""
+    try:
+        out = upstream_json("/upstream/%s/tokenize" % model,
+                            {"content": text}, timeout=10)
+        return len(out.get("tokens") or []) or None
+    except Exception:
+        return None
+
+
 def embed(texts: list[str]) -> list[list[float]]:
+    window = BUDGET.CTX.get("embedding-model", BUDGET.CONTEXT_DEFAULT)
+    target = window - BUDGET.SAFETY
+    fitted = []
+    cut = 0
+    for t in texts:
+        f, c = BUDGET.fit_text(t)
+        if c:
+            n = token_count("embedding-model", f)
+            if n:
+                f, c2 = BUDGET.refit(f, n, target)
+                c += c2
+        cut += c
+        fitted.append(f)
+    if cut:
+        log("embed: %d char(s) fitted to the %d-token window (%d text(s))"
+            % (cut, window, len(texts)))
     out = upstream_json(
         "/v1/embeddings",
-        {"model": "embedding-model", "input": texts, "encoding_format": "float"},
+        {"model": "embedding-model", "input": fitted, "encoding_format": "float"},
         timeout=60,
     )
     return [d["embedding"] for d in out["data"]]

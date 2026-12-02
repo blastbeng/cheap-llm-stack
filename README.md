@@ -198,6 +198,22 @@ model is not asked to remember facts; it is asked to read the evidence in front 
    on 1 Dec 2026 when it also became the reasoning tier: it is the model a long
    chat reaches, so it must not be the one with half the window.
 
+   The same rule applies to the router's **own** calls: `embed()` fits every text
+   to the embedding model's window before the wire, and checks that fit with
+   llama.cpp's tokenizer (the `/tokenize` route already exposed for the proxy
+   clamp) because the char estimate is a guess — 13 440 chars of Italian are
+   **4 294** tokens, not 3 840. The selector clips its question to 4 000 chars
+   before embedding it: the 10-schema batch it scores against already costs
+   17-18 s of CPU prefill on this board, and a full-window question costs over a
+   minute — the window is the door, not the budget. On 2 Dec 2026 an Open WebUI
+   turn (10 tool schemas, one long user message) sent a single 11 502-token input
+   against a 4 096-token window, llama.cpp answered
+   `400 exceed_context_size_error`, the exception escaped `do_POST` and the client
+   got a closed socket — four times in a minute. The verifier's evidence items go
+   through the same fit. A selection whose embedding fails is ranked by word
+   overlap instead of taking the request down: measuring may fail, the request may
+   not.
+
 ### Shared files
 
 Clients and MCP servers run in different containers. Only three host trees are
@@ -285,6 +301,7 @@ Everything is an environment variable on `llm-router.service` (defaults in
 | `ROUTER_STRICT_FACTS` | `1` | deterministic refusal for named entities without evidence |
 | `ROUTER_TOOLS_DYNAMIC` | `1` | trim the tool surface to the relevant schemas |
 | `ROUTER_TOOLS_MAX` | `4` | schemas kept per request |
+| `ROUTER_MAX_QUERY_CHARS` | `4000` | selector's working budget for the question (marked cut) |
 | `ROUTER_TOOL_FORCE` | `1` | policy picks the tool for single-intent requests |
 | `ROUTER_METATOOLS` | `1` | drive `find_tool`/`run_tool` from the router |
 | `ROUTER_META_ARGS_MODEL` | `rag` | model that compiles the tool arguments |
