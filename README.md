@@ -220,6 +220,19 @@ model is not asked to remember facts; it is asked to read the evidence in front 
    overlap instead of taking the request down: measuring may fail, the request may
    not.
 
+   The route the router **exposes** obeys the same rule. `POST /v1/embeddings`
+   used to forward whatever the client sent, so on 4 Dec 2026 a single
+   24 002-token passage reached llama.cpp and came back
+   `400 exceed_context_size_error` in 0.18 s against a 4 096-token window — every
+   body was fitted except the one a client's own text enters. `fit_embedding_input()`
+   fits each element of the OpenAI `input` shape (a string, an array of strings, a
+   token-id array, an array of token arrays) and marks the cut. The bound is per
+   element, not per batch: llama.cpp applies `n_ctx` to each input sequence
+   (measured: 1 500 inputs, 4 500 tokens, 200 OK), so a large batch of short texts
+   is untouched. Fitting is a rescue, not a batch size — a full-window embedding
+   costs 249 s on this board (median of three), so clients still chunk (Open WebUI
+   already does).
+
 ### Shared files
 
 Clients and MCP servers run in different containers. Only three host trees are

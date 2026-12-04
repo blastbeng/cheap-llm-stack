@@ -114,6 +114,36 @@ def embed_body_fits():
         and "prompt budget" in sent["input"][0]
 
 
+def embedding_route_input_fits():
+    """The public route, not only the router's own `embed()`.
+
+    Measured on the board, 4 Dec 2026: `POST /v1/embeddings` with one 24 002-token
+    passage was forwarded as-is and llama.cpp answered
+    `400 exceed_context_size_error` against its 4 096-token window. `embed()` had
+    been fitted on 2 Dec; the route the router exposes had not been. The OpenAI
+    schema allows a string, an array of strings and token-id arrays, and llama.cpp
+    applies n_ctx per input (measured: 1 500 inputs / 4 500 tokens -> 200), so the
+    bound is per element and short elements must stay untouched.
+    """
+    sink = []
+    real, R.upstream_json = R.upstream_json, _fake_upstream(sink)
+    try:
+        single, cut = R.fit_embedding_input("bilancio " * 12000)
+        batch, batch_cut = R.fit_embedding_input(["ciao", "bilancio " * 12000])
+        short, short_cut = R.fit_embedding_input(["ciao", "mondo"])
+        ids, ids_cut = R.fit_embedding_input([7] * 9000)
+    finally:
+        R.upstream_json = real
+    window = R.BUDGET.CTX["embedding-model"]
+    target = window - R.BUDGET.SAFETY
+    return (cut > 0 and len(single) < 96000 and "prompt budget" in single
+            and len(single) / 3.14 <= target
+            and batch_cut > 0 and batch[0] == "ciao" and len(batch) == 2
+            and len(batch[1]) / 3.14 <= target
+            and short_cut == 0 and short == ["ciao", "mondo"]
+            and ids_cut == 9000 - target and len(ids) == target)
+
+
 def proxy_prefix_is_not_an_id():
     """Measured on the board, 4 Dec 2026: the router returned
 
@@ -305,6 +335,9 @@ CASES = [
     ("embed-body-fits",
      embed_body_fits,
      True, "the measured 400: a 15 429-token input against a 4 096-token window"),
+    ("embed-route-fits",
+     embedding_route_input_fits,
+     True, "the public /v1/embeddings body is fitted per input, strings and token ids"),
     ("select-embed-raises",
      select_survives_a_broken_embedding,
      True, "a failed measuring call costs the ranking, not the request"),

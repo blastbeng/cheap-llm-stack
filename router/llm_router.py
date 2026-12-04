@@ -806,6 +806,64 @@ def embed(texts: list[str]) -> list[list[float]]:
     return [d["embedding"] for d in out["data"]]
 
 
+def fit_embedding_input(value):
+    """Fit an OpenAI `/v1/embeddings` `input` to the embedding model's window.
+
+    The router's own `embed()` calls were fitted on 2 Dec 2026; the route this
+    router *exposes* was not. Measured on the board, 4 Dec 2026: a client posting
+    one 24 002-token passage got
+
+        HTTP 400 {"message": "request (24002 tokens) exceeds the available
+                  context size (4096 tokens)", "type": "exceed_context_size_error"}
+
+    i.e. the body reached the wire bigger than the window the server has, which
+    is exactly what a chat body may never do. llama.cpp applies n_ctx to each
+    input sequence, not to the batch (measured the same day: 1 500 inputs,
+    4 500 tokens total, 200 OK), so the bound is per input — the OpenAI contract
+    says the same.
+
+    Strings are cut and marked by `budget.fit_text` (the module that owns the
+    bound) and, when that estimate cut them, re-cut against llama.cpp's own count
+    (`budget.refit`: dense European text runs ~3.1 chars/token, not 3.5). The
+    token-id arrays the OpenAI schema also allows are truncated to the window.
+    Returns `(fitted, characters_cut)`; a cut is marked in the text and logged by
+    the caller, never silent.
+    """
+    window = BUDGET.CTX.get("embedding-model", BUDGET.CONTEXT_DEFAULT)
+    target = max(1, window - BUDGET.SAFETY)
+
+    def one(text: str) -> tuple[str, int]:
+        fitted, cut = BUDGET.fit_text(text)
+        if cut:
+            n = token_count("embedding-model", fitted)
+            if n:
+                fitted, more = BUDGET.refit(fitted, n, target)
+                cut += more
+        return fitted, cut
+
+    if isinstance(value, str):
+        return one(value)
+    if isinstance(value, list):
+        if all(isinstance(v, str) for v in value):
+            out, cut = [], 0
+            for v in value:
+                fitted, c = one(v)
+                out.append(fitted)
+                cut += c
+            return out, cut
+        if value and all(isinstance(v, int) and not isinstance(v, bool) for v in value):
+            kept = value[:target]
+            return kept, len(value) - len(kept)
+        if value and all(isinstance(v, list) for v in value):
+            out, cut = [], 0
+            for v in value:
+                kept = v[:target]
+                cut += len(v) - len(kept)
+                out.append(kept)
+            return out, cut
+    return value, 0
+
+
 def cosine(a: list[float], b: list[float]) -> float:
     dot = sum(x * y for x, y in zip(a, b))
     na = math.sqrt(sum(x * x for x in a))
@@ -2332,6 +2390,15 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 return self._json(400, {"error": {"message": "invalid json"}})
             body["model"] = "embedding-model"
+            # A client's own text is fitted like every other wire bound: llama.cpp
+            # answers a single oversized input with 400 exceed_context_size_error
+            # (measured on the board, 4 Dec 2026: 24 002 tokens against 4 096),
+            # and the embedding model must still be the one that answers.
+            fitted, cut = fit_embedding_input(body.get("input"))
+            if cut:
+                body["input"] = fitted
+                log("embed input fitted: %d char(s)/token(s) over the %d-token window"
+                    % (cut, BUDGET.CTX.get("embedding-model", BUDGET.CONTEXT_DEFAULT)))
             return self._forward(json.dumps(body).encode(), path, "embedding", "embedding", "forced", 0.0)
 
         if path.startswith(("/v1/chat/completions", "/v1/completions", "/api/chat")):
