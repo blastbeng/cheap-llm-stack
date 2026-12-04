@@ -114,6 +114,33 @@ def embed_body_fits():
         and "prompt budget" in sent["input"][0]
 
 
+def proxy_prefix_is_not_an_id():
+    """Measured on the board, 4 Dec 2026: the router returned
+
+        404 {"message": "no router for requested model"}
+
+    for `cheap/auto`, the id a client sees when its OpenAI connection carries a
+    prefix. The prefix is not part of the id: the suffix names a route or a
+    llama-swap model. The last case pins that a typo is not silently mapped onto
+    a different model -- an unknown suffix must still 404.
+    """
+    cases = {
+        "cheap/auto": "auto",
+        "CHEAP/AUTO": "auto",
+        "cheap/fast": "fast",
+        "cheap/assistant": "assistant",
+        "cheap/vision-docs": "vision-docs",
+        "cheap/embedding-model": "embedding-model",
+        "cheap/rag": "rag",
+        "team/cheap/auto": "auto",
+        "auto": "auto",
+        "chat": "chat",
+        "cheap/not-a-model": "cheap/not-a-model",
+        "acme/v2/unknown": "acme/v2/unknown",
+    }
+    return all(R.bare_model(name) == want for name, want in cases.items())
+
+
 def select_survives_a_broken_embedding():
     """A measuring call that fails may cost the ranking, never the request."""
     kept, dropped = G.select_tools(TOOLS, "quanto fa 2+2?", _raising_embed, 4, {"t3"})
@@ -287,6 +314,13 @@ CASES = [
     ("select-query-capped",
      select_query_is_capped,
      True, "the question is clipped to the selector's working budget, marked"),
+
+    # --- a proxy prefix is not part of the model id --------------------------
+    # `cheap/auto` is what a client with an OpenAI connection prefix sends; the
+    # router used to forward it to llama-swap and answer 404. Measured live.
+    ("model-proxy-prefix",
+     proxy_prefix_is_not_an_id,
+     True, "cheap/auto -> auto, cheap/fast -> fast, unknown suffix stays unknown"),
 
     # --- an image in a tool loop belongs to the only model that can see it ---
     # Measured on the board, 2 Dec 2026: the hop after a tool result used to be

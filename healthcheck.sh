@@ -72,6 +72,20 @@ except Exception as exc:
     print("  [FAIL] cannot list models through the router:", exc); sys.exit(1)
 ' || fail=1
 
+# A client whose OpenAI connection carries a prefix sends `cheap/auto`, not
+# `auto` (measured live 4 Dec 2026: the router answered 404). This probe is the
+# regression: it must be the same id, resolved before llama-swap sees it.
+echo "proxy prefix (cheap/auto == auto)"
+code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 90 \
+    "${ROUTER}/v1/chat/completions" -H 'Content-Type: application/json' \
+    -d '{"model":"cheap/auto","max_tokens":4,"messages":[{"role":"user","content":"ping"}]}' \
+    2>/dev/null)
+if [ "${code}" = "200" ]; then
+    echo "  [ok]   cheap/auto answered 200"
+else
+    echo "  [FAIL] cheap/auto -> HTTP ${code}"; fail=1
+fi
+
 echo "embedding-model (mandatory, always online)"
 if curl -fsS --max-time 60 "${ROUTER}/v1/embeddings" -H 'Content-Type: application/json' \
      -d '{"model":"embedding-model","input":"ping"}' 2>/dev/null \

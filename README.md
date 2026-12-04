@@ -80,6 +80,12 @@ long reasoning question with no tools and no image, `extract` for schema-shaped
 JSON, `vision` when the turn carries a picture, `embedding-model` for
 `/v1/embeddings`.
 
+A proxy prefix is not a second id. When an OpenAI connection is configured with a
+prefix (`cheap`), the client sends `cheap/auto`; the router strips the prefix and
+resolves the suffix against the tables above, so `cheap/auto` is `auto`,
+`cheap/fast` is `fast`, and a suffix that is neither a route nor a model is still a
+404 rather than a silent fallback to another tier.
+
 Why these sizes: decode is bandwidth-bound, so halving a model doubles its speed. The
 1.2 B tier prefills at ~90 tok/s against 14 for the 7.5 B it replaced — the difference
 between a 2 k-token tool prompt costing 6 s or 42 s. Accuracy is not lost because the

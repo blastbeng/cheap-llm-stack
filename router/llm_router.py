@@ -599,6 +599,37 @@ NO_TOOL_MODELS = {"rag", "deep", "extract"}
 # calls too (that is what lets an agent attach an image and tools to one turn).
 SCHEMA_FREE_ROUTES = {"fast", "assistant", "reason", "rag", "synth", "deep", "extract"}
 
+# Every id llama-swap actually serves. A proxy in front of this router (Open WebUI
+# and LiteLLM both do it) may expose these with a connection prefix, e.g.
+# `cheap/auto`; the wire then carries the prefix, and llama-swap has no such id.
+MODEL_IDS = set(ROUTE_MODEL.values())
+
+
+def bare_model(name: str) -> str:
+    """Strip a proxy prefix from a model id: `cheap/auto` -> `auto`.
+
+    A client configured with a connection prefix (`cheap`) sends the prefixed
+    id to this router; only the suffix is a route or a llama-swap model. The
+    suffix is resolved against the tables above, so an unknown id keeps its
+    original text and still gets the upstream 404 -- a prefix must never turn a
+    typo into a different model. Handles nested prefixes (`team/cheap/auto`)
+    by taking the last segment, which is the only part that can be an id.
+    """
+    text = str(name or "")
+    if "/" not in text:
+        return text
+    tail = text.rsplit("/", 1)[-1]
+    low = tail.lower()
+    if low in ROUTE_MODEL:
+        return low
+    if low in ("auto", "router", "orchestrator"):
+        return low
+    for model in MODEL_IDS:
+        if low == model.lower():
+            return model
+    return text
+
+
 # --------------------------------------------------------------- prototypes ---
 # One short utterance per intent, in English and Italian (this stack is used in
 # Italian). They are embedded once at startup with the always-on embedding model.
@@ -2362,6 +2393,15 @@ class Handler(BaseHTTPRequestHandler):
             #     LFM3-1.7B does emit calls, but the tool model is trained for the
             #     call and is faster at the same prompt length.
             requested = str(body.get("model") or "auto")
+            bare = bare_model(requested)
+            if bare != requested:
+                # A proxy prefix (`cheap/auto`) names the same id as `auto`.
+                # llama-swap has no id with a slash, so the prefix has to go
+                # before the request can be routed or forwarded.
+                log("model id %s -> %s (proxy prefix stripped)" % (requested, bare))
+                requested = bare
+                body["model"] = requested
+                edited = json.dumps(body).encode()
             asked = requested.lower()
             if requested and asked not in ("auto", "router", "orchestrator"):
                 if (asked in TINY_MODELS or ROUTE_MODEL.get(asked) == "chat") and (
