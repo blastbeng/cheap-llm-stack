@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""
+configcheck.py - the llama-swap routing groups must describe what the board can
+actually hold.
+
+This is offline and dependency-free: config.yaml is read as text with the same
+indentation rules llama-swap uses, so it runs on a fresh checkout with no
+PyYAML and no board. It checks the three properties that keep an on-demand tier
+from becoming a swap storm on a 12 GB machine:
+
+  * a model belongs to at most one group (upstream refuses duplicates, but this
+    is a hand-written file and the failure should be a second, not a boot);
+  * a model with `ttl: 0` (meant to stay resident) sits in a group that is
+    `persistent: true`, so another group can never evict it;
+  * the two heavy on-demand tiers - `deep` and `vision` - share one group with
+    `swap: true`, so loading one evicts the other.
+
+The last case is the regression. Measured on the board, 6 Dec 2026: `deep` sat
+in llama-swap's implicit `(default)` group, which is `exclusive: true`, and
+`heavy` was `exclusive: false`. Loading `deep` evicted `vision`, but loading
+`vision` did NOT evict `deep`, so the two could be resident together: 4.4 GB
+core + 3.2 GB deep + 2.4 GB vision. zram hit 100 %, MemAvailable fell to
+120 MB and the board stopped answering SSH for ~20 minutes until llama-swap was
+stopped. A shared `swap: true` group makes the eviction symmetric.
+
+Usage:
+  scripts/configcheck.py
+  scripts/configcheck.py -v      # print every case, not only the failures
+
+Exit code 0 when every case passes.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+
+CONFIG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "config.yaml")
+
+
+def _strip_comment(line: str) -> str:
+    """Drop a trailing comment. config.yaml never has '#' inside a value."""
+    return line.split("#", 1)[0].rstrip()
+
+
+def parse(text: str) -> tuple[dict, dict]:
+    """Return (models, groups) from the two top-level sections we need.
+
+    models: {id: {"ttl": int|None}}
+    groups: {id: {"swap": bool, "exclusive": bool, "persistent": bool,
+                  "members": [id]}}
+    """
+    models: dict[str, dict] = {}
+    groups: dict[str, dict] = {}
+    section = None
+    group = None
+    member_indent = None
+
+    for raw in text.splitlines():
+        line = _strip_comment(raw)
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        body = line.strip()
+
+        if indent == 0:
+            section = body[:-1] if body.endswith(":") else None
+            group = None
+            member_indent = None
+            continue
+        if section not in ("models", "routing"):
+            continue
+
+        if section == "models":
+            if indent == 2 and body.endswith(":"):
+                models[body[:-1].strip()] = {"ttl": None}
+            elif indent == 4 and ":" in body:
+                key, value = body.split(":", 1)
+                if key.strip() == "ttl":
+                    try:
+                        models[list(models)[-1]]["ttl"] = int(value.strip())
+                    except (ValueError, IndexError):
+                        pass
+            continue
+
+        # routing:  groups: is at indent 6, a group id at indent 8,
+        # its keys at indent 10, members at indent 12 ("- id").
+        if body == "groups:":
+            continue
+        if indent == 8 and body.endswith(":"):
+            group = body[:-1].strip()
+            groups[group] = {"swap": False, "exclusive": True,
+                             "persistent": False, "members": []}
+            member_indent = None
+            continue
+        if group is None:
+            continue
+        if indent == 10 and ":" in body:
+            key, value = body.split(":", 1)
+            key, value = key.strip(), value.strip().lower()
+            if key == "members":
+                member_indent = 12 if not value else None
+            elif key in ("swap", "exclusive", "persistent"):
+                groups[group][key] = value == "true"
+            continue
+        if body.startswith("- ") and member_indent is not None \
+                and indent >= member_indent:
+            groups[group]["members"].append(body[2:].strip())
+
+    return models, groups
+
+
+def group_of(groups: dict, model: str) -> str | None:
+    for gid, cfg in groups.items():
+        if model in cfg["members"]:
+            return gid
+    return None
+
+
+def cases(models: dict, groups: dict):
+    def no_duplicate_membership():
+        owners: dict[str, list[str]] = {}
+        for gid, cfg in groups.items():
+            for m in cfg["members"]:
+                owners.setdefault(m, []).append(gid)
+        dupes = {m: g for m, g in owners.items() if len(g) > 1}
+        assert not dupes, "model in several groups: %r" % dupes
+
+    def resident_models_are_persistent():
+        for model, cfg in models.items():
+            if cfg["ttl"] != 0:
+                continue
+            gid = group_of(groups, model)
+            assert gid is not None, "%s has ttl: 0 but no group" % model
+            assert groups[gid]["persistent"], (
+                "%s is meant to stay resident (ttl: 0) but group %r is not "
+                "persistent" % (model, gid))
+
+    def heavy_tiers_share_a_swapping_group():
+        for model in ("deep", "vision"):
+            assert model in models, "%s is missing from models" % model
+            assert models[model]["ttl"] != 0, (
+                "%s must unload on its own (ttl: 0 makes it resident)" % model)
+        deep, vision = group_of(groups, "deep"), group_of(groups, "vision")
+        assert deep is not None, (
+            "deep is in no explicit group: llama-swap then puts it in the "
+            "implicit (default) group, which vision's group cannot evict")
+        assert vision is not None, "vision is in no group"
+        assert deep == vision, (
+            "deep is in %r and vision in %r: loading one would not evict the "
+            "other, and the pair does not fit in 12 GB" % (deep, vision))
+        assert groups[deep]["swap"], (
+            "group %r holds deep+vision but swap: false, so they can be "
+            "resident together" % deep)
+
+    def core_is_persistent_and_not_swapping():
+        gid = group_of(groups, "embedding-model")
+        assert gid is not None, "embedding-model has no group"
+        assert groups[gid]["persistent"], "the embedding model's group must be persistent"
+        assert not groups[gid]["swap"], "the embedding model's group must keep all members loaded"
+
+    return [
+        ("model_in_at_most_one_group", no_duplicate_membership, ""),
+        ("resident_models_are_persistent", resident_models_are_persistent, ""),
+        ("deep_and_vision_swap_each_other", heavy_tiers_share_a_swapping_group, ""),
+        ("embedding_group_is_persistent", core_is_persistent_and_not_swapping, ""),
+    ]
+
+
+def main() -> int:
+    verbose = "-v" in sys.argv or "--verbose" in sys.argv
+    with open(CONFIG, encoding="utf-8") as fh:
+        models, groups = parse(fh.read())
+    if not models or not groups:
+        print("FAIL  could not parse models/groups from %s" % CONFIG)
+        return 1
+
+    failures = 0
+    checks = cases(models, groups)
+    for name, func, note in checks:
+        try:
+            func()
+            if verbose:
+                print("%-38s PASS %s" % (name, note))
+        except AssertionError as exc:
+            failures += 1
+            print("%-38s FAIL %s" % (name, exc))
+    print("RESULT %d/%d config cases" % (len(checks) - failures, len(checks)))
+    return 0 if failures == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

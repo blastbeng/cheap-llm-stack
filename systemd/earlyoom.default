@@ -1,0 +1,27 @@
+# /etc/default/earlyoom - installed by cheap-llm-stack install.sh
+#
+# Kernel 6.6.98-vendor-sun60iw2 on this board is built without CONFIG_PSI
+# (/proc/pressure does not exist), so systemd-oomd cannot be used: its only
+# trigger is PSI. earlyoom reads MemAvailable and SwapFree instead.
+#
+# Measured on the board, 6 Dec 2026: a vision request arriving while the 4B
+# `deep` tier was resident (3.2 GB RSS) on top of the 4.4 GB core exhausted the
+# 5.9 GB zram swap. At `MemAvailable 120 MB, swap free 0` the board stopped
+# answering SSH for ~20 minutes; only stopping llama-swap recovered it. The
+# kernel OOM killer never got a turn because userspace could no longer be
+# scheduled. earlyoom kills a process while that is still possible.
+#
+# Thresholds: both memory and swap must be below the percentage (earlyoom's
+# rule). 8 % of 11.6 GiB is ~950 MiB available, 8 % of 5.9 GiB is ~475 MiB swap
+# free - enough headroom to unload a model and keep sshd schedulable. SIGTERM
+# at 8 %, SIGKILL at 6 %.
+#
+# `--prefer llama-server`: the llama.cpp children are the memory hogs and are
+# stateless (llama-swap reloads one on the next request). `--avoid` keeps the
+# orchestrator, the router, sshd and systemd alive, so the failure is one model
+# reload, never a lost SSH session.
+#
+# No quotes around the regexes: systemd expands $EARLYOOM_ARGS by splitting on
+# whitespace and does not honour quotes inside the value, so quotes would end
+# up inside the regex and match nothing.
+EARLYOOM_ARGS="-r 60 -m 8,6 -s 8,6 --prefer ^llama-server$ --avoid ^(systemd|systemd-.*|sshd|sshd-session|init|dbus-daemon|dbus-broker|bash|sh|sudo|earlyoom|llama-swap|python3)$"

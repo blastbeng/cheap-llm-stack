@@ -9,7 +9,8 @@
 #   3. installs llama-swap (aarch64 release binary)
 #   4. downloads the GGUF models + vision projectors (resumable)
 #   5. installs config, the llm-router and the systemd units/timer
-#   6. optionally applies OS-level tuning (see scripts/tune.sh)
+#   6. installs early OOM protection (earlyoom; the kernel has no CONFIG_PSI)
+#   7. optionally applies OS-level tuning (see scripts/tune.sh)
 #
 # Usage (on the board, passwordless sudo):
 #   sudo ./install.sh                  # full install
@@ -317,6 +318,7 @@ place 0755 "${SRC_DIR}/router/llm_router.py"    "${STACK_DIR}/router/llm_router.
 place 0755 "${SRC_DIR}/scripts/tune.sh"         "${STACK_DIR}/scripts/tune.sh"
 place 0755 "${SRC_DIR}/scripts/toolcheck.py"    "${STACK_DIR}/scripts/toolcheck.py"
 place 0755 "${SRC_DIR}/scripts/guardcheck.py"   "${STACK_DIR}/scripts/guardcheck.py"
+place 0755 "${SRC_DIR}/scripts/configcheck.py"  "${STACK_DIR}/scripts/configcheck.py"
 place 0755 "${SRC_DIR}/update-llama.cpp.sh"     "${STACK_DIR}/update-llama.cpp.sh"
 place 0755 "${SRC_DIR}/benchmark.sh"            "${STACK_DIR}/benchmark.sh"
 place 0755 "${SRC_DIR}/healthcheck.sh"          "${STACK_DIR}/healthcheck.sh"
@@ -332,6 +334,39 @@ if [ "${DO_TUNE}" = 1 ]; then
     run "${SRC_DIR}/scripts/tune.sh" --apply
 else
     log "OS tuning not applied (add --tune, or run ${SRC_DIR}/scripts/tune.sh --check)"
+fi
+
+# ---------------------------------------------------------------------------
+# 5b. Early OOM protection
+# ---------------------------------------------------------------------------
+# Kernel 6.6.98-vendor on this board is built without CONFIG_PSI (/proc/pressure
+# does not exist), so systemd-oomd cannot work: PSI is its only input. earlyoom
+# reads MemAvailable and SwapFree and kills the largest process while userspace
+# can still be scheduled. Measured 6 Dec 2026: a vision request on top of the
+# resident `deep` tier exhausted zram and the board stopped answering SSH for
+# ~20 minutes - the kernel OOM killer never got a turn. See
+# systemd/earlyoom.default for the thresholds and the process masks.
+log "Installing early OOM protection (earlyoom)..."
+if command -v earlyoom >/dev/null 2>&1; then
+    log "earlyoom already installed"
+elif [ "${DRY_RUN}" = 1 ]; then
+    printf '  + apt-get install -y --no-install-recommends earlyoom\n'
+else
+    # Deliberately not in the main dependency list: if a distro lacks the
+    # package, the stack must still install, with the kernel OOM killer as the
+    # only guard (healthcheck.sh then reports earlyoom as inactive).
+    if apt-get install -y --no-install-recommends earlyoom; then
+        log "earlyoom installed"
+    else
+        warn "earlyoom not available; the kernel OOM killer is the only guard left"
+    fi
+fi
+if command -v earlyoom >/dev/null 2>&1 || [ "${DRY_RUN}" = 1 ]; then
+    place 0644 "${SRC_DIR}/systemd/earlyoom.default" /etc/default/earlyoom
+    run systemctl enable --now earlyoom.service
+    # enable --now does not relaunch an already-active unit: a re-run after a
+    # threshold change must actually pick the new arguments up.
+    run systemctl restart earlyoom.service
 fi
 
 run systemctl daemon-reload

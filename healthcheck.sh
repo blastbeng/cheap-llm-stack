@@ -147,4 +147,37 @@ else
     echo "  [ok]   swap ${swap_pct}% used"
 fi
 
+# The routing groups decide what can be resident together. An on-demand tier in
+# a group that cannot evict its sibling is how the board reached 100 % zram and
+# stopped answering SSH (6 Dec 2026); configcheck pins the invariant offline.
+echo "config groups"
+if [ -x "${0%/*}/scripts/configcheck.py" ]; then
+    python3 "${0%/*}/scripts/configcheck.py" || fail=1
+elif [ -f "$(dirname "$0")/scripts/configcheck.py" ]; then
+    python3 "$(dirname "$0")/scripts/configcheck.py" || fail=1
+else
+    echo "  [warn] scripts/configcheck.py not found"
+fi
+
+# The kernel on this board has no CONFIG_PSI, so systemd-oomd is not an option:
+# earlyoom is the only userspace OOM guard. It is reported, not failed, because
+# the stack still serves without it - it just cannot survive a memory storm.
+echo "oom protection"
+# Read the live cmdline, not the unit file: ExecStart is `/usr/bin/earlyoom
+# $EARLYOOM_ARGS`, so the unit never contains "llama-server" - the regex is
+# expanded from /etc/default/earlyoom at exec time and only /proc shows it.
+oom_pid=$(pgrep -x earlyoom 2>/dev/null | head -n 1)
+oom_args=""
+if [ -n "${oom_pid}" ]; then
+    oom_args=$(tr '\0' ' ' < "/proc/${oom_pid}/cmdline" 2>/dev/null || true)
+fi
+if [ -z "${oom_pid}" ]; then
+    echo "  [warn] earlyoom inactive - a memory storm can freeze the board (sudo ./install.sh)"
+elif printf '%s' "${oom_args}" | grep -q -- '--prefer' &&
+     printf '%s' "${oom_args}" | grep -q 'llama-server'; then
+    echo "  [ok]   earlyoom active, prefers llama-server"
+else
+    echo "  [warn] earlyoom active but does not prefer llama-server"
+fi
+
 exit "${fail}"

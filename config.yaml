@@ -91,15 +91,24 @@ routing:
             - tool
             - rag
             - extract
-        # The VLM is one-at-a-time and loads on demand: its vision buffers are the
-        # largest anonymous allocation after the text model, and keeping it resident
-        # too pushed this board into zram swap in an earlier iteration.
+        # The two heavy on-demand tiers share ONE group with swap:true, so loading
+        # either evicts the other. This is not symmetry for its own sake: measured
+        # on the board, 6 Dec 2026, `deep` used to sit in llama-swap's implicit
+        # `(default)` group (exclusive:true) while `heavy` is exclusive:false. The
+        # result was one-way: loading `deep` evicted `vision`, but loading `vision`
+        # left `deep` resident. Core 4.4 GB + deep 3.2 GB + vision 2.4 GB exhausted
+        # the 5.9 GB zram swap; at MemAvailable 120 MB / swap free 0 the board
+        # stopped answering SSH for ~20 minutes and only stopping llama-swap
+        # recovered it. With both in `heavy`, a deep turn and an image turn evict
+        # each other and the peak is core + one heavy tier (~8 GB), never both.
+        # earlyoom (systemd/earlyoom.default) is the second line of defence.
         heavy:
           swap: true
           exclusive: false
           persistent: false
           members:
             - vision
+            - deep
 
 # No `hooks.on_startup.preload` here, on purpose.
 #

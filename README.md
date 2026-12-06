@@ -51,7 +51,12 @@ curl/agents─┘    │  · dynamic tool surface (top-k schemas)       │
 ```
 
 `core` group (always resident): embedding + fast + tool + rag + extract = **3.8 GB**.
-`deep` and `vision` load on demand; the rest of the 12 GB is page cache and KV.
+`deep` and `vision` share the non-resident `heavy` group and are **mutually
+exclusive**: loading one evicts the other, so the peak is core + one heavy tier,
+never both. Measured 6 Dec 2026, when they could coexist: core 4.4 GB + deep
+3.2 GB + vision 2.4 GB filled the 5.9 GB zram swap, MemAvailable fell to 120 MB
+and the board stopped answering SSH until llama-swap was stopped. The rest of
+the 12 GB is page cache and KV.
 
 ---
 
@@ -409,9 +414,18 @@ writes itself — the fixed fallback, the denial of an unstated role, the repair
 ## Operations
 
 - `healthcheck.sh` — liveness of both services, model lists, embedding dims, vision
-  probe, memory, temperature, OS tuning.
+  probe, memory, temperature, OS tuning, routing-group invariants, earlyoom.
 - `update-llama.cpp.sh` + `llama-swap-update.timer` — weekly rebuild, backup, warm-up
   and a tool-battery gate before the new build is kept.
+- **early OOM protection** — `systemd/earlyoom.default`, installed by `install.sh`.
+  This kernel (6.6.98-vendor) has no `CONFIG_PSI` (`/proc/pressure` is absent), so
+  `systemd-oomd` cannot be used: PSI is its only input. earlyoom reads
+  `MemAvailable` and `SwapFree` and kills the largest process (`--prefer
+  llama-server`, `--avoid` systemd/sshd/llama-swap/router) when **both** fall below
+  8 %, escalating to SIGKILL at 6 %. A model is stateless and llama-swap reloads it
+  on the next request, so the worst case is one cold load, not a dead board.
+  Measured 6 Dec 2026 with a hog pinned at `oom_score_adj=1000`: earlyoom killed the
+  hog at the threshold and SSH and all four core models stayed up.
 - `benchmark.sh` — llama-bench for every model, plus end-to-end and embedding latency.
 - Logs: `journalctl -u llm-router -u llama-swap -f`.
 - `--prune-models` deletes GGUFs that are not part of the stack.
@@ -475,7 +489,7 @@ router/research.py        deterministic research/image plans (plan -> calls -> r
 router/extract.py         price / depth / class extraction, product records
 router/files.py           shared-filesystem contract (client path -> /tmp, staging)
 router/budget.py          deterministic prompt budget (fits the body to the window)
-systemd/                  llama-swap, llm-router, update timer
+systemd/                  llama-swap, llm-router, update timer, earlyoom args
 scripts/toolcheck.py      9-case tool-calling battery
 scripts/factcheck.py      memory + grounded factuality battery
 scripts/mcpcheck.py       end-to-end MCP client battery (finds + runs real tools)
@@ -483,6 +497,7 @@ scripts/researchcheck.py  agent-plan battery (research loop, image chain, policy
 scripts/filecheck.py      shared-filesystem contract battery
 scripts/budgetcheck.py    prompt-budget battery (fits, pairing, markers, idempotence)
 scripts/guardcheck.py     refusal-guard battery (markers, entities, fallback language)
+scripts/configcheck.py    routing-group battery (residency, heavy-tier mutual exclusion)
 scripts/bench_models.py   per-model throughput probe
 install.sh                install, build, download, tune, prune
 update-llama.cpp.sh       weekly rebuild + gate
