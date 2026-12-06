@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Battery for the intent gate that decides whether a turn needs a tool.
+
+Open WebUI attaches its MCP surface to every request, so the presence of a
+schema says nothing about the question. `router/policy.py:needs_tools` is the
+deterministic half of that decision, and this battery pins both directions:
+
+  * a prompt answered from the text itself (counting, arithmetic with both
+    operands given, reformatting) must not reach the tool tier — measured on the
+    board, 6 Dec 2026: "Conta da 1 a 5 separati da virgola. Solo i numeri."
+    called `web_search`, costing 30 s and a search for a string it already had;
+  * a prompt that points outside itself (a named entity, a price, a URL, a file,
+    "today") must keep its tools — grounding is never weakened to save a search.
+
+Pure functions, no network, no models:
+
+    python3 scripts/policycheck.py
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "router"))
+
+import policy as P  # noqa: E402
+
+CASES = []
+
+
+def case(fn):
+    CASES.append(fn)
+    return fn
+
+
+def _needs(text: str) -> bool:
+    return P.needs_tools(text, [{"role": "user", "content": text}], {"tools": [{}]})
+
+
+@case
+def a_counting_sequence_needs_no_tool():
+    assert not _needs("Conta da 1 a 5 separati da virgola. Solo i numeri.")
+    assert not _needs("Elenca i numeri pari da 2 a 10.")
+    assert not _needs("Ripeti questa frase: il cielo è blu.")
+
+
+@case
+def given_arithmetic_needs_no_tool():
+    assert not _needs("Quanto fa 2+2?")
+    assert not _needs("Conta quanti sono 7*6 e rispondi solo col numero.")
+
+
+@case
+def reformatting_needs_no_tool():
+    assert not _needs("Converti in maiuscolo: ciao mondo")
+    assert not _needs("Ordina alfabeticamente: pera, mela, banana")
+    assert not _needs("Inverti questa stringa: abcdef")
+
+
+@case
+def a_lookup_still_gets_the_tool_surface():
+    assert _needs("Chi ha vinto il Mondiale di calcio 2022?")
+    assert _needs("Cerca il prezzo di un iPhone 16 su Amazon")
+    assert _needs("Che tempo fa a Roma domani?")
+    assert _needs("Apri https://example.org")
+    assert _needs("Quanto costa un treno Milano-Roma oggi?")
+
+
+@case
+def a_local_verb_next_to_a_lookup_still_gets_the_tool_surface():
+    # "elenca" and "conta" alone are local; these point outside the prompt.
+    assert _needs("Elenca i file in /tmp")
+    assert _needs("Conta i passeggeri del volo AZ123?")  # question, no operands given
+    assert _needs("Ripeti le ultime notizie su OpenAI")
+
+
+@case
+def the_existing_exclusions_still_hold():
+    assert not _needs("cosa sai fare?")
+    assert not _needs("ciao")
+    assert not _needs("spiegami come funziona la fotosintesi")
+    assert not _needs("### Task: generate a title\n### Chat History: ...")
+
+
+def main() -> int:
+    failed = 0
+    for fn in CASES:
+        try:
+            fn()
+            print("%-56s PASS" % fn.__name__)
+        except AssertionError as exc:
+            failed += 1
+            print("%-56s FAIL  %s" % (fn.__name__, exc))
+    print("\n%d/%d passed" % (len(CASES) - failed, len(CASES)))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

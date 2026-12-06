@@ -152,6 +152,10 @@ ROUTE_BUDGET = {
 # answer at 200 tokens truncates the call instead of the prose, which the agent then
 # never sees. Raise the ceiling on tool turns only, never lower a client's value.
 TOOLS_MIN_MAX_TOKENS = int(os.environ.get("ROUTER_TOOLS_MIN_MAX_TOKENS", "800"))
+# A `response_format` answer that came back wrapped in prose or a code fence gets
+# one cold rewrite. The value is short by construction (the client asked for
+# JSON), so this is a rewrite budget, not an answer budget.
+JSON_REPAIR_TOKENS = int(os.environ.get("ROUTER_JSON_REPAIR_TOKENS", "600"))
 # The reasoning route (`reason`, thinking on) must be allowed the thought *and* the
 # answer inside max_tokens, because they share it. Measured on the board, 1 Dec
 # 2026: max_tokens 200 -> 356 chars of reasoning_content and an EMPTY content;
@@ -1123,6 +1127,120 @@ def keep_language(body: dict) -> dict:
         return body
     body["messages"] = [{"role": "system", "content": LANG_HINT}] + msgs
     return body
+
+
+# --------------------------------------------------------- structured output ---
+# llama.cpp does not implement `response_format`: the field is forwarded and
+# ignored. Measured through Open WebUI on the board, 6 Dec 2026, on a
+# `{"type": "json_object"}` request for `{"capitale", "paese"}`: the tool route
+# answered with a fenced object, then "**Rationale:**" prose, and stopped on the
+# 800-token floor with `finish_reason: length` — a body no `json.loads` accepts.
+# The contract the client asked for is the VALUE, not the wrapper, so the router
+# owns it: extract the value when it is already there (no model call), otherwise
+# one cold rewrite, and only then admit the failure in the headers.
+JSON_NOTE = ("Reply with one valid JSON value only: no markdown fences, no "
+             "commentary before or after it.")
+
+
+def wants_json(body: dict):
+    """The JSON contract a request asks for, or None.
+
+    `json_object` asks for any valid value; `json_schema` also names the shape,
+    and its top-level `required` list is the part the router can check without a
+    schema validator (the router is stdlib-only).
+    """
+    fmt = body.get("response_format")
+    if not isinstance(fmt, dict):
+        return None
+    kind = fmt.get("type")
+    if kind == "json_object":
+        return {"kind": "json_object", "schema": None}
+    if kind == "json_schema":
+        spec = fmt.get("json_schema")
+        schema = spec.get("schema") if isinstance(spec, dict) else None
+        return {"kind": "json_schema",
+                "schema": schema if isinstance(schema, dict) else None}
+    return None
+
+
+def json_value(text: str):
+    """The first complete JSON value in `text`, or None.
+
+    A clean parse is tried first; then a code fence (` ```json ` or bare); then a
+    balanced scan for the first object or array, which is what a model that
+    prepended a sentence produces. Only complete values are returned: a
+    truncated object is a failure, not a partial answer.
+    """
+    text = (text or "").strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except Exception:
+        pass
+    for block in re.findall(r"```[A-Za-z]*\s*(.*?)```", text, re.S):
+        block = block.strip()
+        if block:
+            try:
+                return json.loads(block)
+            except Exception:
+                continue
+    for opener, closer in (("{", "}"), ("[", "]")):
+        start = text.find(opener)
+        while start != -1:
+            depth = 0
+            in_str = False
+            esc = False
+            for pos in range(start, len(text)):
+                ch = text[pos]
+                if in_str:
+                    if esc:
+                        esc = False
+                    elif ch == "\\":
+                        esc = True
+                    elif ch == '"':
+                        in_str = False
+                    continue
+                if ch == '"':
+                    in_str = True
+                elif ch == opener:
+                    depth += 1
+                elif ch == closer:
+                    depth -= 1
+                    if depth == 0:
+                        try:
+                            return json.loads(text[start:pos + 1])
+                        except Exception:
+                            break
+            start = text.find(opener, start + 1)
+    return None
+
+
+def json_needs_tools(question: str, body: dict, messages: list) -> bool:
+    """A `response_format` turn keeps its tool surface only when it is an action.
+
+    A JSON request wants a document now, not a loop: offered four MCP schemas,
+    the tool tier answered about MCP ("il numero ... per il servizio MCP è
+    +39 06 12345678") instead of the question it was given — a fabricated phone
+    number, measured through Open WebUI on the board, 6 Dec 2026. Without an
+    action in the question the surface is dropped before the route is chosen,
+    so the turn is answered or refused like any other closed-book question. An
+    action ("cerca il prezzo di X e dammi JSON") keeps the schemas, and a turn
+    with a tool result in flight is already past the decision.
+    """
+    if not body.get("tools"):
+        return False
+    return has_tool_history(messages) or POLICY.is_action(question or "")
+
+
+def json_missing(value, schema) -> list:
+    """Top-level `required` keys `value` does not carry (stdlib-only check)."""
+    if not isinstance(schema, dict) or not isinstance(value, dict):
+        return []
+    required = schema.get("required")
+    if not isinstance(required, list):
+        return []
+    return [key for key in required if isinstance(key, str) and key not in value]
 
 
 # ------------------------------------------------------------------ routing ---
@@ -2386,6 +2504,13 @@ class Handler(BaseHTTPRequestHandler):
         # turn is re-emitted by _sse_bytes; keep the flag on the handler so
         # every SSE path can honour it (see _forward and _emit_text).
         self._include_usage = False
+        # A `response_format` request is checked before it leaves, so its
+        # answer must be read whole: the contract is on the decoded value, not
+        # on the token stream. Buffered here, re-emitted as SSE by _forward if
+        # the client asked for one.
+        self._json_wants = None
+        self._json_stream = False
+        self._json_question = ""
         if path.split("?")[0] in ("/tokenize", "/v1/tokenize"):
             return self._tokenize(raw)
         if path.startswith("/v1/embeddings"):
@@ -2414,6 +2539,12 @@ class Handler(BaseHTTPRequestHandler):
             stream_options = body.get("stream_options")
             self._include_usage = bool(
                 isinstance(stream_options, dict) and stream_options.get("include_usage"))
+            self._json_wants = wants_json(body)
+            self._json_question = last_user_text(body.get("messages") or [])
+            if self._json_wants and body.get("stream"):
+                self._json_stream = True
+                body["stream"] = False
+                raw = json.dumps(body).encode()
             # find_tool replies are JSON the router parses, not text the model
             # reads: a 1500-char cut turns the schema list into a broken object
             # and the run_tool hop can never be built.
@@ -2527,7 +2658,7 @@ class Handler(BaseHTTPRequestHandler):
             t0 = time.time()
             msgs = body.get("messages") or []
             question = last_user_text(msgs)
-            client_stream = bool(body.get("stream"))
+            client_stream = bool(body.get("stream")) or self._json_stream
             client_tools = list(body.get("tools") or [])
             forced_name = None
             # Agent plans run before any model: research over shops ("find the
@@ -2556,7 +2687,10 @@ class Handler(BaseHTTPRequestHandler):
             # client's flat surface but find_tool/run_tool are, the router drives
             # the two hops itself. The tool model cannot (0/3 on both), the RAG
             # model can fill the JSON arguments (2/2). See router/metatools.py.
-            if METATOOLS:
+            if METATOOLS and not self._json_wants:
+                # A document request is not a capability discovery: the two
+                # hops (find_tool -> run_tool) answer with a tool call, which is
+                # the opposite of the JSON value the client asked for.
                 evidence = "\n".join(
                     m.get("content") for m in msgs[-4:]
                     if isinstance(m, dict) and m.get("role") == "tool"
@@ -2575,7 +2709,22 @@ class Handler(BaseHTTPRequestHandler):
                                                     client_stream, t0, client_tools)
                     log("meta: no valid arguments for %s, answering without a tool"
                         % ", ".join(i.get("name") or "?" for i in meta["matched"][:2]))
+            if self._json_wants and not json_needs_tools(question, body, msgs):
+                # See json_needs_tools: a document request is not a tool loop,
+                # and the schemas alone are enough to derail the small tiers.
+                if has_tools(body):
+                    log("json: tool surface dropped (no action in the question)")
+                body.pop("tools", None)
+                body.pop("tool_choice", None)
             route, why = decide(body, self.headers, self.address_string())
+            if self._json_wants and route == "fast":
+                # A document request is not small talk. The classifier reads a
+                # JSON instruction with no question mark as chitchat/low, and the
+                # fast prompt answered {"chiave": "Italia", "paese": "Italy"}
+                # while the assistant turn answered the same object correctly
+                # (measured through Open WebUI, 6 Dec 2026).
+                log("json: fast -> assistant (a document is not chitchat)")
+                route, why = "assistant", "json"
             model = ROUTE_MODEL.get(route, ROUTE_MODEL["assistant"])
             body["model"] = model
             # The synthesis turn was decided from the history before the knobs ran;
@@ -2731,6 +2880,13 @@ class Handler(BaseHTTPRequestHandler):
                         log("tool surface: kept %d/%d schemas, dropped %s"
                             % (len(kept), len(kept) + len(dropped), ", ".join(dropped[:6])))
 
+            if self._json_wants:
+                # The upstream ignores `response_format`, so without a word in
+                # the prompt the only hint the model gets is the field it does
+                # not read. Appended as a user turn — the mechanism the tool
+                # loop already uses — so the cached prefix stays byte-identical.
+                body["messages"] = list(body.get("messages") or []) + [
+                    {"role": "user", "content": JSON_NOTE}]
             elapsed = (time.time() - t0) * 1000.0
             bump(route)
             log("route=%s model=%s by=%s budget=%s max_tokens=%s %.0fms"
@@ -2840,6 +2996,10 @@ class Handler(BaseHTTPRequestHandler):
 
         data = resp.read()
         conn.close()
+        if self._json_stream:
+            # Early routes (a concrete model id, a route name) call _forward
+            # before the chat branch reads `stream`: the client still wants SSE.
+            client_stream = True
         if allowed is not None:
             data = self._repair_json(data, allowed)
         if schemas:
@@ -2854,6 +3014,12 @@ class Handler(BaseHTTPRequestHandler):
             log("verify=%s ratio=%s claims=%s"
                 % (extra.get("X-Verify", "-"), extra.get("X-Verify-Ratio", "-"),
                    extra.get("X-Verify-Claims", "-")))
+
+        if self._json_wants:
+            # Last, so that a verifier that appended "Sources:" or a denial
+            # cannot break the JSON contract the client asked for.
+            data, json_extra = self._json_enforce(data, path, model, question)
+            extra.update(json_extra)
 
         if client_stream and not streaming:
             # The answer was buffered so it could be verified; hand the client the
@@ -3130,6 +3296,97 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             log("repair turn failed: %s" % exc)
             return None
+        finally:
+            conn.close()
+
+    def _json_enforce(self, data: bytes, path: str, model: str,
+                      question: str = "") -> tuple[bytes, dict]:
+        """Deliver the JSON value a `response_format` request asked for.
+
+        Extraction first (the value is usually already in the text, behind a
+        fence or a sentence), one cold rewrite when it is not, and an honest
+        `X-Json: invalid` header when even that fails — never a silent prose
+        body labelled as JSON. A tool call is not an answer: the client has to
+        run it and come back, so it passes through untouched.
+        """
+        wants = self._json_wants or {}
+        try:
+            payload = json.loads(data or b"{}")
+            choice = payload["choices"][0]
+            message = choice.get("message")
+        except Exception:
+            return data, {}
+        if not isinstance(message, dict) or message.get("tool_calls"):
+            return data, {}
+        content = message.get("content")
+        if not isinstance(content, str) or not content.strip():
+            return data, {}
+        extra = {}
+        value = json_value(content)
+        missing = json_missing(value, wants.get("schema"))
+        if value is None or missing:
+            repaired, usage = self._json_repair(
+                (question or self._json_question or "")[:1500], content, path,
+                model, wants, missing)
+            second = json_value(repaired or "")
+            if second is None or json_missing(second, wants.get("schema")):
+                log("json: no valid value after one repair turn (finish=%s)"
+                    % choice.get("finish_reason"))
+                return data, {"X-Json": "invalid"}
+            value = second
+            extra["X-Json"] = "repaired"
+            if isinstance(usage, dict) and isinstance(payload.get("usage"), dict):
+                for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                    if isinstance(usage.get(key), int) \
+                            and isinstance(payload["usage"].get(key), int):
+                        payload["usage"][key] += usage[key]
+        else:
+            text = json.dumps(value, ensure_ascii=False)
+            if text != content.strip():
+                extra["X-Json"] = "extracted"
+        message["content"] = json.dumps(value, ensure_ascii=False)
+        if choice.get("finish_reason") == "length":
+            # The value is complete: "length" described the wrapper that was
+            # discarded, not the answer.
+            choice["finish_reason"] = "stop"
+            extra.setdefault("X-Json", "extracted")
+        return json.dumps(payload, ensure_ascii=False).encode(), extra
+
+    def _json_repair(self, question: str, answer: str, path: str, model: str,
+                     wants: dict, missing: list) -> tuple[str | None, dict | None]:
+        """One cold rewrite of a non-JSON answer into a JSON value."""
+        note = JSON_NOTE
+        if missing:
+            note += " The value must carry these keys: %s." % ", ".join(missing)
+        schema = wants.get("schema")
+        if schema:
+            note += " JSON schema: %s" % json.dumps(schema, ensure_ascii=False)[:1200]
+        body = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": note},
+                {"role": "user", "content": (
+                    "Question: %s\n\nPrevious reply (not valid JSON):\n%s\n\n"
+                    "Rewrite it as ONE valid JSON value, surrounded by nothing else. "
+                    "Change only the formatting, never the content."
+                    % (question or "(not available)", answer[:4000]))},
+            ],
+            "temperature": 0,
+            "reasoning_budget_tokens": 0,
+            "chat_template_kwargs": {"enable_thinking": False},
+            "max_tokens": JSON_REPAIR_TOKENS,
+            "stream": False,
+        }
+        conn, headers = self._upstream("POST", path)
+        try:
+            conn.request("POST", path, body=json.dumps(body).encode(), headers=headers)
+            resp = conn.getresponse()
+            payload = json.loads(resp.read() or b"{}")
+            text = (payload["choices"][0]["message"].get("content") or "").strip()
+            return (text or None), payload.get("usage")
+        except Exception as exc:
+            log("json repair turn failed: %s" % exc)
+            return None, None
         finally:
             conn.close()
 

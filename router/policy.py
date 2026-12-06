@@ -68,6 +68,36 @@ ACTION_RE = re.compile(
     re.I,
 )
 
+# A prompt answered from the text itself: counting a sequence, arithmetic whose
+# operands are given, reformatting, repetition. No tool can add anything to it.
+# Measured on the board, 6 Dec 2026: "Conta da 1 a 5 separati da virgola. Solo i
+# numeri." reached the tool tier (Open WebUI attaches its MCP surface to every
+# turn), the 1.7B called web_search for it, and the turn cost 30 s and a search
+# for a string it already had.
+LOCAL_RE = re.compile(
+    r"\b(conta|contare|contali|enumera|elenca|ripeti|ricopia|inverti|"
+    r"maiuscol[oi]|minuscol[oi]|"
+    r"count|enumerate|list the numbers|repeat|reverse|uppercase|lowercase)\b"
+    r"|\bordina (?:in ordine )?alfabetic\w*",
+    re.I,
+)
+
+# Arithmetic whose operands are both in the prompt: the answer is computed, not
+# looked up, so a search is pure loss.
+ARITH_RE = re.compile(r"(?<![\w.])\d+(?:[.,]\d+)?\s*[-+*/x×]\s*\d+")
+
+# Anything here means the answer is not in the text: it needs a source. Checked
+# against LOCAL_RE so "elenca i file in /tmp" or "conta i passeggeri del volo
+# AZ123?" still keep the tool surface.
+LOOKUP_RE = re.compile(
+    r"\b(cerca|cercami|search|google|look up|trova|find|leggi|read|apri|open|"
+    r"file|cartella|directory|shell|comando|command|terminal|esegui|"
+    r"meteo|weather|previsioni|forecast|prezz[oi]|prices?|quanto costa|how much|"
+    r"chi|who|quando|when|dove|where|url|https?|sito|site|wiki|notizie|news|"
+    r"oggi|today|ieri|domani|tomorrow)\b",
+    re.I,
+)
+
 # A question that expects a verifiable fact (the anti-hallucination gate).
 FACT_RE = re.compile(
     r"^\s*(chi|cosa|che cosa|quando|dove|quanto|quanti|quante|quale|quali|come si "
@@ -191,6 +221,13 @@ def needs_tools(question: str, messages: list, body: dict) -> bool:
     if not text:
         return False
     if is_task_prompt(text) or is_meta(text):
+        return False
+    # A local job: the answer is in the prompt. Excluded only when nothing in
+    # the text points outside it, and — for anything that reads as a question —
+    # only when the operands are both given (see ARITH_RE).
+    arithmetic = ARITH_RE.search(text)
+    if (LOCAL_RE.search(text) or arithmetic) and not LOOKUP_RE.search(text) and (
+            "?" not in text or arithmetic):
         return False
     if EXPLAIN_RE.search(text) and not is_action(text):
         return False

@@ -272,6 +272,22 @@ The re-emitted stream carries the model's real `finish_reason` (a `length` cut i
 not reported as `stop`) and, when the client set `stream_options.include_usage`,
 the final usage chunk. `scripts/wirecheck.py` pins that contract offline.
 
+`response_format` is a router contract, not an upstream one: llama.cpp accepts the
+field and ignores it (measured through Open WebUI, 6 Dec 2026 — a fenced object,
+then "**Rationale:**" prose, `finish_reason: length`). For a `json_object` or
+`json_schema` request the answer is buffered, the JSON value is extracted from
+whatever wrapper the model used, one cold rewrite runs when there is no value,
+and a failure is labelled `X-Json: invalid` instead of being sent as if it were
+JSON. `json_schema` is checked on validity plus its top-level `required` list
+(the router is stdlib-only). `scripts/jsoncheck.py` pins it offline.
+
+The tool surface follows intent, not availability: Open WebUI attaches its MCP
+schemas to every message, so the router drops them for prompts answered from the
+text itself — counting, arithmetic whose operands are given, reformatting,
+chit-chat, capability questions, title/tag jobs. Anything that points outside the
+prompt (a named entity, a price, a URL, a file, "today") keeps them.
+`scripts/policycheck.py` pins both directions.
+
 ---
 
 ## Quick start
@@ -398,6 +414,8 @@ scripts/researchcheck.py --url http://127.0.0.1:10999   # agent plans (no model 
 scripts/filecheck.py                                    # shared-filesystem contract
 scripts/guardcheck.py                                   # refusal guard (offline, no model)
 scripts/wirecheck.py                                    # SSE finish/usage contract (offline)
+scripts/jsoncheck.py                                    # response_format contract (offline)
+scripts/policycheck.py                                  # tool-surface intent gate (offline)
 benchmark.sh --all
 ```
 
@@ -417,7 +435,10 @@ writes itself — the fixed fallback, the denial of an unstated role, the repair
 — so a guard regression fails in a second instead of after a three-minute board run.
 `wirecheck.py` is offline too: it pushes buffered payloads through `_sse_bytes` and
 asserts that the real `finish_reason`, the usage chunk (only when requested) and
-`[DONE]` survive the re-emission.
+`[DONE]` survive the re-emission. `jsoncheck.py` and `policycheck.py` are the same
+kind of offline gate for the two router contracts that a small model breaks by
+default: the JSON value a `response_format` request asked for, and the decision
+not to offer a tool surface to a prompt the text already answers.
 
 ---
 
@@ -508,6 +529,8 @@ scripts/filecheck.py      shared-filesystem contract battery
 scripts/budgetcheck.py    prompt-budget battery (fits, pairing, markers, idempotence)
 scripts/guardcheck.py     refusal-guard battery (markers, entities, fallback language)
 scripts/wirecheck.py      streaming wire battery (finish_reason, usage, [DONE])
+scripts/jsoncheck.py      response_format battery (extraction, repair, schema keys)
+scripts/policycheck.py    tool-surface intent battery (local jobs vs lookups)
 scripts/configcheck.py    routing-group battery (residency, heavy-tier mutual exclusion)
 scripts/bench_models.py   per-model throughput probe
 install.sh                install, build, download, tune, prune
