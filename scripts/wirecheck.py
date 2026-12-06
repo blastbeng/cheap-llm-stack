@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Battery for the streaming wire contract (router/llm_router.py).
+
+A turn that was buffered so the verifier could act on it (the `synth` answer,
+an agent ledger, a forced tool call) is re-emitted as SSE by `_sse_bytes`.
+That re-emission used to hardcode `finish_reason: "stop"` and drop the usage
+chunk, so a `length` cut looked like a normal end and a client that asked for
+`stream_options.include_usage` got nothing. Measured on the board, 6 Dec 2026:
+the native `fast` stream carried usage, the buffered `synth` stream did not.
+
+Pure unit tests, no network, no models:
+
+    python3 scripts/wirecheck.py
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "router"))
+
+import llm_router as R  # noqa: E402
+
+CASES = []
+USAGE = {"prompt_tokens": 68, "completion_tokens": 15, "total_tokens": 83}
+
+
+def case(fn):
+    CASES.append(fn)
+    return fn
+
+
+def _completion(content="answer cut", finish="stop", calls=None, usage=USAGE) -> dict:
+    message = {"role": "assistant", "content": content}
+    if calls:
+        message["content"] = None
+        message["tool_calls"] = calls
+    payload = {
+        "id": "chatcmpl-test",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "rag",
+        "choices": [{"index": 0, "finish_reason": finish, "message": message}],
+    }
+    if usage is not None:
+        payload["usage"] = usage
+    return payload
+
+
+def _events(data: bytes) -> list:
+    out = []
+    for line in data.splitlines():
+        line = line.strip()
+        if not line.startswith(b"data:"):
+            continue
+        value = line[5:].strip()
+        out.append("DONE" if value == b"[DONE]" else json.loads(value))
+    return out
+
+
+def _emit(payload, include_usage=False) -> bytes:
+    return R.Handler._sse_bytes(json.dumps(payload).encode(), "auto",
+                                include_usage=include_usage)
+
+
+def _finish_of(events, reason):
+    return any(c.get("finish_reason") == reason
+               for e in events if isinstance(e, dict)
+               for c in e.get("choices") or [])
+
+
+@case
+def a_length_cut_is_not_reported_as_stop():
+    events = _events(_emit(_completion(finish="length")))
+    assert events[-1] == "DONE", events[-1]
+    assert _finish_of(events, "length"), "finish_reason length was lost"
+    assert not _finish_of(events, "stop"), "a length cut was reported as a clean stop"
+
+
+@case
+def usage_rides_only_when_the_client_asks():
+    asked = _events(_emit(_completion(), include_usage=True))
+    silent = _events(_emit(_completion(), include_usage=False))
+    assert any(e.get("usage") == USAGE and e.get("choices") == []
+               for e in asked if isinstance(e, dict)), "no usage chunk when requested"
+    assert not any("usage" in e for e in silent if isinstance(e, dict)), \
+        "usage chunk emitted without stream_options.include_usage"
+
+
+@case
+def usage_chunk_follows_the_finish_chunk():
+    events = _events(_emit(_completion(), include_usage=True))
+    finish_at = next(i for i, e in enumerate(events)
+                     if isinstance(e, dict)
+                     and any(c.get("finish_reason") for c in e.get("choices") or []))
+    usage_at = next(i for i, e in enumerate(events)
+                    if isinstance(e, dict) and e.get("usage"))
+    assert finish_at < usage_at < len(events) - 1, (finish_at, usage_at, events)
+    assert events[-1] == "DONE"
+
+
+@case
+def a_buffered_tool_call_keeps_its_finish_and_usage():
+    call = {"id": "call_1", "type": "function",
+            "function": {"name": "web_search", "arguments": '{"query": "x"}'}}
+    events = _events(_emit(_completion(finish="tool_calls", calls=[call]),
+                           include_usage=True))
+    assert any(e.get("choices") and (e["choices"][0].get("delta") or {}).get("tool_calls")
+               for e in events if isinstance(e, dict)), "tool_calls delta missing"
+    assert _finish_of(events, "tool_calls"), "finish_reason tool_calls was lost"
+    assert any(e.get("usage") == USAGE for e in events if isinstance(e, dict))
+    assert events[-1] == "DONE"
+
+
+@case
+def every_stream_starts_with_a_role_delta():
+    events = _events(_emit(_completion()))
+    first = events[0]
+    assert (first["choices"][0]["delta"] or {}).get("role") == "assistant", first
+
+
+@case
+def public_payload_relabels_the_tier_it_ran():
+    raw = json.dumps(_completion()).encode()
+    out = json.loads(R.Handler._public_payload(raw, "auto"))
+    assert out["model"] == "auto" and out["choices"][0]["finish_reason"] == "stop"
+    assert R.Handler._public_model("/v1/embeddings") == "embedding-model"
+    assert R.Handler._public_model("/v1/chat/completions") == "auto"
+
+
+def main() -> int:
+    failed = 0
+    for fn in CASES:
+        try:
+            fn()
+            print("%-52s PASS" % fn.__name__)
+        except AssertionError as exc:
+            failed += 1
+            print("%-52s FAIL  %s" % (fn.__name__, exc))
+    print("\n%d/%d passed" % (len(CASES) - failed, len(CASES)))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

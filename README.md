@@ -268,6 +268,9 @@ ran stays in the router's journal.
 Streaming is preserved end to end. The synthesis turn is buffered so it can be
 verified, then re-emitted as SSE if the client asked for a stream (one delta per
 line — the client still renders progressively, it just starts after verification).
+The re-emitted stream carries the model's real `finish_reason` (a `length` cut is
+not reported as `stop`) and, when the client set `stream_options.include_usage`,
+the final usage chunk. `scripts/wirecheck.py` pins that contract offline.
 
 ---
 
@@ -394,6 +397,7 @@ scripts/mcpcheck.py --token "$MCP_GATEWAY_AUTH_TOKEN"   # the whole MCP loop
 scripts/researchcheck.py --url http://127.0.0.1:10999   # agent plans (no model needed)
 scripts/filecheck.py                                    # shared-filesystem contract
 scripts/guardcheck.py                                   # refusal guard (offline, no model)
+scripts/wirecheck.py                                    # SSE finish/usage contract (offline)
 benchmark.sh --all
 ```
 
@@ -411,6 +415,9 @@ staging rule. `guardcheck.py` needs nothing at all: it pins the two predicates
 that decide what a refusal says and the language of every sentence the pipeline
 writes itself — the fixed fallback, the denial of an unstated role, the repair note
 — so a guard regression fails in a second instead of after a three-minute board run.
+`wirecheck.py` is offline too: it pushes buffered payloads through `_sse_bytes` and
+asserts that the real `finish_reason`, the usage chunk (only when requested) and
+`[DONE]` survive the re-emission.
 
 ---
 
@@ -500,6 +507,7 @@ scripts/researchcheck.py  agent-plan battery (research loop, image chain, policy
 scripts/filecheck.py      shared-filesystem contract battery
 scripts/budgetcheck.py    prompt-budget battery (fits, pairing, markers, idempotence)
 scripts/guardcheck.py     refusal-guard battery (markers, entities, fallback language)
+scripts/wirecheck.py      streaming wire battery (finish_reason, usage, [DONE])
 scripts/configcheck.py    routing-group battery (residency, heavy-tier mutual exclusion)
 scripts/bench_models.py   per-model throughput probe
 install.sh                install, build, download, tune, prune

@@ -2381,6 +2381,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         raw = self._read_body()
         path = self.path
+        # OpenAI only sends a usage chunk when the client asked for it. The
+        # native relay passes llama.cpp's own events through, but a buffered
+        # turn is re-emitted by _sse_bytes; keep the flag on the handler so
+        # every SSE path can honour it (see _forward and _emit_text).
+        self._include_usage = False
         if path.split("?")[0] in ("/tokenize", "/v1/tokenize"):
             return self._tokenize(raw)
         if path.startswith("/v1/embeddings"):
@@ -2406,6 +2411,9 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.loads(raw or b"{}")
             except Exception:
                 return self._json(400, {"error": {"message": "invalid json"}})
+            stream_options = body.get("stream_options")
+            self._include_usage = bool(
+                isinstance(stream_options, dict) and stream_options.get("include_usage"))
             # find_tool replies are JSON the router parses, not text the model
             # reads: a 1500-char cut turns the schema list into a broken object
             # and the run_tool hop can never be built.
@@ -2852,7 +2860,8 @@ class Handler(BaseHTTPRequestHandler):
             # SSE it asked for instead of a JSON body it cannot parse. One text
             # delta per line keeps the renderer smooth without pretending to be a
             # token stream.
-            body = self._sse_bytes(data, self._public_model(path))
+            body = self._sse_bytes(data, self._public_model(path),
+                                   include_usage=getattr(self, "_include_usage", False))
             self.send_response(resp.status)
             self.send_header("Content-Type", "text/event-stream")
             self._route_headers(route, model, why, ms, budget, extra)
@@ -3124,12 +3133,26 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             conn.close()
 
-    def _sse_bytes(self, data: bytes, model: str) -> bytes:
+    @staticmethod
+    def _sse_bytes(data: bytes, model: str, include_usage: bool = False) -> bytes:
+        """Re-emit a buffered completion as SSE without losing its contract.
+
+        The buffer was accumulated so the verifier could act on it, but the
+        client asked for a stream and must still read what OpenAI promises:
+        the finish_reason the model actually produced and, when
+        `stream_options.include_usage` was set, the usage chunk. Hardcoding
+        "stop" used to report a `length` cut as a normal end, and the usage
+        chunk was absent on every `synth`/ledger answer (measured on the board,
+        6 Dec 2026: the native `fast` stream carried usage, the buffered
+        `synth` stream did not).
+        """
         try:
             payload = json.loads(data or b"{}")
             message = payload["choices"][0]["message"]
             content = message.get("content") or ""
             calls = message.get("tool_calls") or []
+            finish = payload["choices"][0].get("finish_reason") or "stop"
+            usage = payload.get("usage") if include_usage else None
             ident = payload.get("id") or "chatcmpl-router"
             created = payload.get("created") or int(time.time())
         except Exception:
@@ -3142,6 +3165,21 @@ class Handler(BaseHTTPRequestHandler):
                  "model": model,
                  "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]},
                 ensure_ascii=False).encode() + b"\n\n"
+
+        def usage_event():
+            # OpenAI's shape: a final chunk with no choices and the totals. It
+            # comes after the finish_reason chunk and before [DONE].
+            return b"data: " + json.dumps(
+                {"id": chunk_id, "object": "chat.completion.chunk", "created": created,
+                 "model": model, "choices": [], "usage": usage},
+                ensure_ascii=False).encode() + b"\n\n"
+
+        def finish_events(stop_reason):
+            tail = [event({}, stop_reason)]
+            if usage:
+                tail.append(usage_event())
+            tail.append(b"data: [DONE]\n\n")
+            return tail
 
         out = [event({"role": "assistant", "content": ""})]
         if calls:
@@ -3157,13 +3195,11 @@ class Handler(BaseHTTPRequestHandler):
                                 "type": call.get("type") or "function", "function": fn})
             if emitted:
                 out.append(event({"tool_calls": emitted}))
-            out.append(event({}, "tool_calls"))
-            out.append(b"data: [DONE]\n\n")
+            out.extend(finish_events("tool_calls"))
             return b"".join(out)
         for start in range(0, len(content), 60):
             out.append(event({"content": content[start:start + 60]}))
-        out.append(event({}, "stop"))
-        out.append(b"data: [DONE]\n\n")
+        out.extend(finish_events(finish))
         return b"".join(out)
 
     def _repair_json(self, data: bytes, allowed: set) -> bytes:
@@ -3316,7 +3352,8 @@ class Handler(BaseHTTPRequestHandler):
                       for c in built)))
         names = ", ".join(c["function"]["name"] for c in built)
         if stream:
-            data = self._sse_bytes(data, "auto")
+            data = self._sse_bytes(data, "auto",
+                                   include_usage=getattr(self, "_include_usage", False))
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self._route_headers(route, "auto", why, ms, None, {"X-Meta": names})
@@ -3385,7 +3422,8 @@ class Handler(BaseHTTPRequestHandler):
         bump(route)
         log("route=%s by=%s %.0fms text %d chars" % (route, why, ms, len(text or "")))
         if stream:
-            data = self._sse_bytes(data, "auto")
+            data = self._sse_bytes(data, "auto",
+                                   include_usage=getattr(self, "_include_usage", False))
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self._route_headers(route, "auto", why, ms, None,
