@@ -261,6 +261,9 @@ correctly. `scripts/filecheck.py` is the battery.
 
 Response headers: `X-Route`, `X-Route-Model`, `X-Route-By`, `X-Route-Ms`,
 `X-Route-Budget`, `X-Verify`, `X-Verify-Ratio`, `X-Verify-Claims`.
+`X-Route-Model` and every response body / SSE event report the public model id
+(`auto`, or `embedding-model` for `/v1/embeddings`); the internal tier llama-swap
+ran stays in the router's journal.
 
 Streaming is preserved end to end. The synthesis turn is buffered so it can be
 verified, then re-emitted as SSE if the client asked for a stream (one delta per

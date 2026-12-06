@@ -2804,12 +2804,14 @@ class Handler(BaseHTTPRequestHandler):
         ctype = resp.getheader("Content-Type", "application/json")
         streaming = "text/event-stream" in ctype or resp.getheader("Transfer-Encoding") == "chunked"
         if streaming and not verify_items:
-            # Pure relay, byte-identical: nothing to check (no ledger, or the
-            # client pinned a model).
+            # Relay event by event: the body is forwarded as upstream wrote it
+            # except for the model id, which llama-swap fills with the tier it
+            # actually ran (`chat`, `tool`, `rag`). Those ids are ops-only; the
+            # client asked for `auto` and that is what it must read back.
             self.send_response(resp.status)
             self.send_header("Content-Type", ctype)
             self.send_header("X-Route", route)
-            self.send_header("X-Route-Model", model)
+            self.send_header("X-Route-Model", self._public_model(path))
             self.send_header("X-Route-By", why)
             self.send_header("X-Route-Ms", "%.1f" % ms)
             if budget is not None:
@@ -2821,15 +2823,7 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             self.end_headers()
             try:
-                if allowed:
-                    self._relay_repair(resp, allowed)
-                else:
-                    while True:
-                        chunk = resp.read(2048)
-                        if not chunk:
-                            break
-                        self.wfile.write(chunk)
-                        self.wfile.flush()
+                self._relay_repair(resp, allowed, self._public_model(path))
             except (BrokenPipeError, ConnectionResetError):
                 pass
             finally:
@@ -2858,7 +2852,7 @@ class Handler(BaseHTTPRequestHandler):
             # SSE it asked for instead of a JSON body it cannot parse. One text
             # delta per line keeps the renderer smooth without pretending to be a
             # token stream.
-            body = self._sse_bytes(data, model)
+            body = self._sse_bytes(data, self._public_model(path))
             self.send_response(resp.status)
             self.send_header("Content-Type", "text/event-stream")
             self._route_headers(route, model, why, ms, budget, extra)
@@ -2869,6 +2863,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
 
+        data = self._public_payload(data, self._public_model(path))
         self.send_response(resp.status)
         self.send_header("Content-Type", ctype)
         self._route_headers(route, model, why, ms, budget, extra)
@@ -2876,9 +2871,40 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    @staticmethod
+    def _public_model(path: str) -> str:
+        """The only model ids a client may see: `auto` and `embedding-model`.
+
+        llama-swap knows the real tiers (`chat`, `tool`, `rag`, `deep`, ...) and
+        answers with whichever one ran. Those are ops ids: the public surface is
+        `auto` for every chat/completion and `embedding-model` for embeddings,
+        so a response must be relabelled before it leaves the router.
+        """
+        return ("embedding-model" if path.split("?")[0].startswith("/v1/embeddings")
+                else "auto")
+
+    @staticmethod
+    def _public_payload(data: bytes, public: str) -> bytes:
+        """Relabel the `model` field of a buffered upstream body, in place.
+
+        A body that is not a JSON object or has no `model` is returned untouched;
+        everything else (choices, usage, finish_reason, tool calls) is preserved.
+        """
+        try:
+            payload = json.loads(data or b"{}")
+        except Exception:
+            return data
+        if not isinstance(payload, dict) or "model" not in payload:
+            return data
+        payload["model"] = public
+        return json.dumps(payload, ensure_ascii=False).encode()
+
     def _route_headers(self, route, model, why, ms, budget, extra):
         self.send_header("X-Route", route)
-        self.send_header("X-Route-Model", model)
+        # The internal tier id stays in the journal; the header names the public
+        # model the client asked for.
+        self.send_header("X-Route-Model",
+                         "embedding-model" if route == "embedding" else "auto")
         self.send_header("X-Route-By", why)
         self.send_header("X-Route-Ms", "%.1f" % ms)
         if budget is not None:
@@ -3378,14 +3404,16 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _relay_repair(self, resp, allowed: set) -> None:
-        """SSE relay that rewrites a leaked `<tool_call>` block into a real call.
+    def _relay_repair(self, resp, allowed: set | None, public: str) -> None:
+        """SSE relay: relabel `model`, rewrite a leaked `<tool_call>` block.
 
-        Everything else is byte-identical to the old pass-through relay: the only
-        thing this touches is `choices[].delta.content`, and only while the first
-        chars are still undecided (see TextCallSniffer).
+        The stream is otherwise untouched: with no allowed set (a client pinned
+        a model) the only edit is the top-level `model`, which names the public
+        id instead of the internal tier llama-swap ran. When a repair is armed,
+        `choices[].delta.content` is also rewritten while the first chars are
+        still undecided (see TextCallSniffer).
         """
-        sniffer = TextCallSniffer(allowed)
+        sniffer = TextCallSniffer(allowed) if allowed else None
         # Diagnostics only — the stream itself is never altered for native calls.
         # The arguments of a streamed call arrive as deltas and are already out
         # when the finish arrives, so they cannot be retracted here; accumulating
@@ -3405,9 +3433,11 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             payload = stripped[5:].strip()
             if payload == b"[DONE]":
-                calls, tail = sniffer.take(), sniffer.pending()
-                if calls or tail:
-                    self.wfile.write(self._sse_chunk({"content": tail} if tail else {}, calls))
+                if sniffer is not None:
+                    calls, tail = sniffer.take(), sniffer.pending()
+                    if calls or tail:
+                        self.wfile.write(
+                            self._sse_chunk({"content": tail} if tail else {}, calls))
                 self.wfile.write(line)
                 self.wfile.flush()
                 continue
@@ -3417,8 +3447,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(line)
                 self.wfile.flush()
                 continue
-            finish = self._track_calls(event, partial) or finish
-            if self._rewrite_event(event, sniffer):
+            touched = False
+            if isinstance(event, dict) and "model" in event:
+                event["model"] = public
+                touched = True
+            if sniffer is not None:
+                finish = self._track_calls(event, partial) or finish
+                touched = self._rewrite_event(event, sniffer) or touched
+            if touched:
                 line = b"data: " + json.dumps(event, ensure_ascii=False).encode() + b"\n"
             self.wfile.write(line)
             self.wfile.flush()

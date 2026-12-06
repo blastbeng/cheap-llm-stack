@@ -46,6 +46,7 @@ Exit code 0 when every case passes.
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 
@@ -368,6 +369,33 @@ CASES = [
     ("route-text-only-loop-unchanged",
      lambda: R.decide(TEXT_LOOP_AWAITING, {}, "127.0.0.1")[0] == "synth",
      True, "a text-only tool loop still lands on synth, as measured before"),
+
+    # --- the public surface is `auto` and `embedding-model` only --------------
+    # llama-swap answers with the tier it ran (`chat`, `tool`, `rag`, ...). Those
+    # ids are ops-only: a response body, an SSE event and the X-Route-Model
+    # header all have to name the public model the client asked for. Measured
+    # live before the fix: `model=chat` in the body, `"model":"chat"` in the
+    # stream and `X-Route-Model: chat` in the headers for `cheap/auto`.
+    ("public-model-chat",
+     lambda: R.Handler._public_model("/v1/chat/completions") == "auto",
+     True, "a chat response names the orchestrator, not the tier"),
+    ("public-model-embeddings",
+     lambda: R.Handler._public_model("/v1/embeddings?x=1") == "embedding-model",
+     True, "the embedding surface keeps its own public id"),
+    ("public-payload-relabel",
+     lambda: json.loads(R.Handler._public_payload(
+         b'{"model":"chat","choices":[]}', "auto"))["model"] == "auto",
+     True, "an upstream tier id is relabelled before the client reads it"),
+    ("public-payload-preserves",
+     lambda: (lambda d: d["choices"][0]["finish_reason"] == "stop"
+              and d["usage"]["total_tokens"] == 3)(
+         json.loads(R.Handler._public_payload(
+             b'{"model":"rag","choices":[{"finish_reason":"stop"}],'
+             b'"usage":{"total_tokens":3}}', "auto"))),
+     True, "relabelling changes only `model`"),
+    ("public-payload-non-json",
+     lambda: R.Handler._public_payload(b"data: [DONE]", "auto") == b"data: [DONE]",
+     True, "a body that is not JSON is never touched"),
 ]
 
 

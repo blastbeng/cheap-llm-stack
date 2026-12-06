@@ -86,10 +86,44 @@ else
     echo "  [FAIL] cheap/auto -> HTTP ${code}"; fail=1
 fi
 
+# The public surface is exactly `auto` and `embedding-model`: the tier llama-swap
+# actually ran (`chat`, `tool`, `rag`, ...) is ops-only. Measured live 6 Dec 2026:
+# `cheap/auto` returned `model=chat`, `"model":"chat"` in the stream and
+# `X-Route-Model: chat`. These three probes are the regression.
+echo "public model id (body, stream, header)"
+public=$(curl -s --max-time 90 "${ROUTER}/v1/chat/completions" \
+    -H 'Content-Type: application/json' \
+    -d '{"model":"cheap/auto","max_tokens":200,"messages":[{"role":"user","content":"ping"}]}' \
+    2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("model",""))' 2>/dev/null)
+if [ "${public}" = "auto" ]; then
+    echo "  [ok]   response model=auto"
+else
+    echo "  [FAIL] response model=${public:-?} (expected auto)"; fail=1
+fi
+public=$(curl -s -N --max-time 90 "${ROUTER}/v1/chat/completions" \
+    -H 'Content-Type: application/json' \
+    -d '{"model":"cheap/auto","max_tokens":8,"stream":true,"messages":[{"role":"user","content":"ping"}]}' \
+    2>/dev/null | sed -n 's/^data: \({.*}\)$/\1/p' | head -1 \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin).get("model",""))' 2>/dev/null)
+if [ "${public}" = "auto" ]; then
+    echo "  [ok]   stream model=auto"
+else
+    echo "  [FAIL] stream model=${public:-?} (expected auto)"; fail=1
+fi
+public=$(curl -s -D - -o /dev/null --max-time 90 "${ROUTER}/v1/chat/completions" \
+    -H 'Content-Type: application/json' \
+    -d '{"model":"cheap/auto","max_tokens":4,"messages":[{"role":"user","content":"ping"}]}' \
+    2>/dev/null | sed -n 's/^[Xx]-[Rr]oute-[Mm]odel: *\(.*\)\r$/\1/p')
+if [ "${public}" = "auto" ]; then
+    echo "  [ok]   X-Route-Model: auto"
+else
+    echo "  [FAIL] X-Route-Model: ${public:-?} (expected auto)"; fail=1
+fi
+
 echo "embedding-model (mandatory, always online)"
 if curl -fsS --max-time 60 "${ROUTER}/v1/embeddings" -H 'Content-Type: application/json' \
      -d '{"model":"embedding-model","input":"ping"}' 2>/dev/null \
-   | python3 -c 'import json,sys; d=json.load(sys.stdin); print("  dims=%d" % len(d["data"][0]["embedding"]))' 2>/dev/null; then :; else
+   | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("model") == "embedding-model", d.get("model"); print("  dims=%d model=%s" % (len(d["data"][0]["embedding"]), d["model"]))' 2>/dev/null; then :; else
     echo "  [FAIL] embeddings"; fail=1
 fi
 
