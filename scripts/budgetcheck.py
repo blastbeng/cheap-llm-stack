@@ -96,8 +96,54 @@ def the_measured_12499_fits_8k():
 
 @case
 def the_same_body_passes_untouched_at_16k():
+    # window admission, with the latency cap explicitly off: the window is a
+    # door, and 16 k does open for 13 k. The cap (next cases) is the policy.
     body = _loop_body(turns=7)
-    assert B.fit(body, 16384) is None, "16384 should admit the 13k body as-is"
+    assert B.fit(body, 16384, cap=0) is None, "16384 should admit the 13k body as-is"
+
+
+@case
+def a_body_that_fits_the_window_is_capped_for_latency():
+    # The board, 7 Dec 2026: 13 209 tokens on `chat` fit the 16 384 window and
+    # spent 866 621 ms in prefill (15.2 tok/s, one slot held for 14 minutes).
+    # The window said yes; the latency budget has to say no.
+    body = {"messages": [{"role": "user",
+                          "content": "A" * 44000 + "\nFINE DOCUMENTO\n"}]}
+    rep = B.fit(body, 16384, tier="chat")
+    assert rep is not None and rep.changed and rep.fits, rep and rep.line()
+    assert rep.latency, "the report must name the cap as the reason"
+    assert rep.after <= B.MAX["chat"], rep.line()
+    assert "latency cap" in rep.line(), rep.line()
+    assert "prompt budget" in body["messages"][-1]["content"], \
+        body["messages"][-1]["content"][-200:]
+    assert body["messages"][-1]["content"].rstrip().endswith("FINE DOCUMENTO")
+
+
+@case
+def the_tool_tier_keeps_room_for_its_schemas():
+    # 4-10 tool schemas are legitimate prompt weight on `tool` (all 31 MCP
+    # schemas are 7 640 tokens) and the 1.2B prefills at 87-90 tok/s, so its
+    # cap is 8 k, not the chat tier's 4 k.
+    body = {"messages": [{"role": "user", "content": "x" * 40000}]}
+    assert B.target_for(body, 16384, "tool") == B.MAX["tool"] == 8192, \
+        B.target_for(body, 16384, "tool")
+    assert B.target_for(body, 16384, "chat") == B.MAX["chat"] == 4096
+
+
+@case
+def a_short_turn_is_never_touched_by_the_cap():
+    body = {"messages": [{"role": "user", "content": "che tempo fa a Roma?"}]}
+    for tier in ("chat", "tool", "rag", "deep", "vision", "extract"):
+        assert B.fit(body, B.CTX.get(tier, B.CONTEXT_DEFAULT), tier) is None, tier
+
+
+@case
+def the_window_still_wins_when_it_is_smaller_than_the_cap():
+    # extract/embedding run a 4 096 window: the target must stay the window's,
+    # not the (larger) global cap.
+    body = {"messages": [{"role": "user", "content": "x" * 40000}]}
+    assert B.target_for(body, 4096, "extract") < B.MAX["chat"], \
+        B.target_for(body, 4096, "extract")
 
 
 @case
@@ -174,10 +220,14 @@ def images_are_counted_as_tokens_not_as_urls():
 
 @case
 def reserve_follows_the_client_max_tokens():
+    # the reserve rule lives in the window target; the tier cap is applied on
+    # top of it and can only lower the result.
     body = {"max_tokens": 4000, "messages": [{"role": "user", "content": "x"}]}
-    assert B.target_for(body, 8192) < B.target_for({"messages": []}, 8192)
+    assert B.window_target(body, 8192) < B.window_target({"messages": []}, 8192)
     body["max_tokens"] = 100000
-    assert B.target_for(body, 8192) >= 8192 // 3, B.target_for(body, 8192)
+    assert B.window_target(body, 8192) >= 8192 // 3, B.window_target(body, 8192)
+    assert B.target_for(body, 32768, "chat") == B.MAX["chat"]
+    assert B.target_for(body, 8192, "chat") <= B.window_target(body, 8192)
 
 
 @case

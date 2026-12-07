@@ -190,7 +190,16 @@ model is not asked to remember facts; it is asked to read the evidence in front 
    absence, so nothing is invented.
 12. **Budget** — the last gate before the wire (`router/budget.py`). Whatever the
    client accumulated is fitted to the window of the model actually chosen:
-   `ctx - max_tokens - 256`. Older tool results are excerpted to 400 chars, then
+   `min(ctx - max_tokens - 256, tier cap)`. The window says what *fits*, the cap
+   says what is worth *waiting for* (7 Dec 2026): a 13 209-token prompt on
+   `chat` fit the 16 384 window and spent **866 621 ms** in prefill (15.2 tok/s
+   — the tri-hybrid cost per token rises with the context: 21.6 ms/token at
+   2 247, 65.6 at 13 209), holding the model's only slot for fourteen minutes.
+   `ROUTER_BUDGET_MAX_CHAT=4096`, `MAX_TOOL=8192` (the 1.2B prefills at 87-90
+   tok/s and legitimately carries 4-10 schemas), `MAX_RAG=4096`; `deep`,
+   `vision`, `extract` and `embedding` already run a window that equals their
+   cap. A body the cap shortens is marked with a latency note, never silently.
+   Older tool results are excerpted to 400 chars, then
    the oldest *exchanges* (one assistant reply plus the tool replies that answer
    it) are replaced by a single system note, then the newest results, then the
    question itself — each step marked in the text, never silent, and an
@@ -376,6 +385,7 @@ Everything is an environment variable on `llm-router.service` (defaults in
 | `ROUTER_BUDGET_RESERVE` | `1024` | output room reserved (client `max_tokens` wins, capped at ctx/3) |
 | `ROUTER_BUDGET_SAFETY` | `256` | chat-template overhead |
 | `ROUTER_BUDGET_SHRINK_CHARS` | `400` | excerpt size for a tool result the budget cuts |
+| `ROUTER_BUDGET_MAX_TOKENS` | `4096` | latency cap on the prompt, per tier (`ROUTER_BUDGET_MAX_*`; `tool` 8192; 0 = window only) |
 
 Per-model knobs live in `config.yaml`. `ROUTER_DEBUG_BODY=1` logs the exact JSON sent
 upstream (off by default: bodies carry user text).

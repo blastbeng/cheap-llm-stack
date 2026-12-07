@@ -30,8 +30,13 @@
 #     Open WebUI automation with HTTP 413, 8 k on the synthesis/deep/vision tiers
 #     where the router rebuilds a compact turn, 4 k on extract/embedding.
 #     A big window is not a licence to send a big prompt: router/budget.py
-#     compacts to ctx - reserve - 256 before the wire, and context rot is real
-#     on small models (Chroma 2025).
+#     compacts to min(ctx - reserve - 256, tier cap) before the wire, and
+#     context rot is real on small models (Chroma 2025). The cap is latency,
+#     not capacity (7 Dec 2026): a 13 209-token prompt fit the 16 k window and
+#     spent 866 621 ms in prefill on `chat` (15.2 tok/s — the tri-hybrid cost
+#     per token rises with the context), holding the only slot for 14 minutes.
+#     ROUTER_BUDGET_MAX_CHAT=4096, MAX_TOOL=8192 (schemas + 87 tok/s prefill),
+#     MAX_RAG=4096; deep/vision/extract/embedding already equal their window.
 #   * resident set: embedding 0.64 + fast 1.05 + tool 0.66 + rag 1.22 + extract
 #     0.21 = 3.8 GB, leaving >7 GB of page cache for the VLM and tool results.
 #   * every text model is in `core` with persistent: true: an eviction costs a

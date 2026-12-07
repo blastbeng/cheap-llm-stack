@@ -73,6 +73,35 @@ SAFETY = _env_int("ROUTER_BUDGET_SAFETY", 256)
 SHRINK_CHARS = _env_int("ROUTER_BUDGET_SHRINK_CHARS", 400)
 # Absolute floor: below this a "budget" would truncate the question itself.
 MIN_TARGET = _env_int("ROUTER_BUDGET_MIN_TARGET", 1024)
+# Prompt size in tokens, per tier, as a LATENCY limit — not a window limit.
+#
+# Measured on the board, 7 Dec 2026: a 44 157-char prompt reached `chat` at
+# 13 209 tokens and its prefill alone took 866 621 ms (15.2 tok/s). The body fit
+# the 16 384 window, so `fit()` correctly left it alone: the window says what is
+# possible, not what is worth waiting for. LFM3 is a tri-hybrid backbone, so the
+# cost per token rises with the context — 21.6 ms/token at 2 247 tokens, 65.6 at
+# 13 209 — and one such turn holds the chat model's only slot for fourteen
+# minutes, which is a queue for every later request.
+#
+# So the target is `min(window - reserve - safety, cap)`:
+#
+#   chat 4096   hybrid backbone, 65 ms/token at 13 k -> 4 k is ~50 s
+#   tool 8192   the 1.2B prefills at 87-90 tok/s and legitimately carries
+#               4-10 tool schemas (7 640 tokens for all 31 MCP schemas)
+#   rag  4096   Qwen3-1.7B, ~46 tok/s -> 4 k is ~90 s
+#   deep/vision/extract/embedding: their own window is already the limit
+#
+# 0 disables the cap for that tier (the window is then the only limit).
+MAX_TOKENS = _env_int("ROUTER_BUDGET_MAX_TOKENS", 4096)
+MAX = {
+    "chat": _env_int("ROUTER_BUDGET_MAX_CHAT", MAX_TOKENS),
+    "tool": _env_int("ROUTER_BUDGET_MAX_TOOL", 8192),
+    "rag": _env_int("ROUTER_BUDGET_MAX_RAG", MAX_TOKENS),
+    "deep": _env_int("ROUTER_BUDGET_MAX_DEEP", 8192),
+    "vision": _env_int("ROUTER_BUDGET_MAX_VISION", 6144),
+    "extract": _env_int("ROUTER_BUDGET_MAX_EXTRACT", 4096),
+    "embedding-model": _env_int("ROUTER_BUDGET_MAX_EMBEDDING", 4096),
+}
 # An image becomes ~768 tokens for a 2B VLM; count it, do not count its URL.
 IMAGE_TOKENS = _env_int("ROUTER_BUDGET_IMAGE_TOKENS", 768)
 MESSAGE_OVERHEAD = 4
@@ -98,6 +127,12 @@ MARK = "[... %d characters cut by the router (prompt budget): re-run the tool " 
 DROP_NOTE = ("[prompt budget: %d earlier turn(s) removed by the router to fit "
              "this model's context. If the answer needs them, ask again or read "
              "a smaller part.]")
+# Same cut, different reason: the body fit the window and was still too slow to
+# prefill. The model should know the limit is time, not the model's capacity.
+CAP_NOTE = ("[prompt budget: %d earlier turn(s) removed by the router to keep "
+            "this turn's prefill inside the latency budget (%s tokens on this "
+            "board, well inside the window). Ask again with a narrower question "
+            "if the missing part matters.]")
 TRUNC_NOTE = "\n\n[... %d characters cut by the router (prompt budget) ...]"
 
 
@@ -105,7 +140,7 @@ class Report:
     """What the budget did. `changed` is false when the body is untouched."""
 
     __slots__ = ("before", "after", "target", "capped", "shrunk", "dropped",
-                 "truncated", "fits")
+                 "truncated", "fits", "latency")
 
     def __init__(self, before, after, target):
         self.before = before
@@ -116,6 +151,7 @@ class Report:
         self.dropped = 0     # whole turns removed
         self.truncated = 0   # last user message cut
         self.fits = after <= target
+        self.latency = False  # the target came from MAX, not from the window
 
     @property
     def changed(self) -> bool:
@@ -123,9 +159,10 @@ class Report:
             self.before != self.after
 
     def line(self) -> str:
-        return ("[budget] %d -> %d tok (target %d): %d result(s) shortened, "
+        return ("[budget] %d -> %d tok (target %d%s): %d result(s) shortened, "
                 "%d turn(s) dropped, %d message(s) truncated%s"
-                % (self.before, self.after, self.target, self.capped,
+                % (self.before, self.after, self.target,
+                   ", latency cap" if self.latency else "", self.capped,
                    self.dropped, self.truncated,
                    "" if self.fits else " -- STILL OVER"))
 
@@ -172,7 +209,16 @@ def estimate(body: dict) -> int:
     return total
 
 
-def target_for(body: dict, ctx: int) -> int:
+def cap_for(tier: str = "") -> int:
+    """The latency cap of `tier` in tokens; 0 means the window is the limit."""
+    try:
+        return int(MAX.get(tier, MAX_TOKENS) or 0)
+    except (TypeError, ValueError):
+        return MAX_TOKENS
+
+
+def window_target(body: dict, ctx: int) -> int:
+    """What the window admits: ctx - requested output room - template safety."""
     asked = body.get("max_tokens") or body.get("max_completion_tokens")
     try:
         reserve = int(asked) if asked else RESERVE
@@ -180,6 +226,20 @@ def target_for(body: dict, ctx: int) -> int:
         reserve = RESERVE
     reserve = max(64, min(reserve, max(64, ctx // 3)))
     return max(MIN_TARGET, ctx - reserve - SAFETY)
+
+
+def target_for(body: dict, ctx: int, tier: str = "",
+               cap: int | None = None) -> int:
+    """The prompt target: the window, or the tier's latency cap if smaller.
+
+    `cap` overrides the tier's configured cap; `cap=0` means "the window only".
+    """
+    window = window_target(body, ctx)
+    if cap is None:
+        cap = cap_for(tier)
+    if not cap:
+        return window
+    return max(MIN_TARGET, min(window, cap))
 
 
 def excerpt(text: str, limit: int) -> str:
@@ -334,7 +394,8 @@ def _drop_oldest_exchange(turn: list, keep_last: int = 1) -> bool:
     return True
 
 
-def fit(body: dict, ctx: int | None = None) -> Report | None:
+def fit(body: dict, ctx: int | None = None, tier: str = "",
+        cap: int | None = None) -> Report | None:
     """Compact `body['messages']` in place until it fits `ctx`.
 
     Returns None when there is nothing to do (no messages, or already inside the
@@ -344,12 +405,13 @@ def fit(body: dict, ctx: int | None = None) -> Report | None:
     if not isinstance(messages, list) or not messages:
         return None
     ctx = int(ctx or CONTEXT_DEFAULT)
-    target = target_for(body, ctx)
+    target = target_for(body, ctx, tier, cap)
     before = estimate(body)
     if before <= target:
         return None
 
     report = Report(before, before, target)
+    report.latency = target < window_target(body, ctx)
     head, turns = _split(messages)
     if not turns:                       # nothing user-shaped; leave it alone
         return None
@@ -360,6 +422,10 @@ def fit(body: dict, ctx: int | None = None) -> Report | None:
         return report.after <= target
 
     note = None
+
+    def note_for(n: int) -> str:
+        return (CAP_NOTE % (n, report.target)) if report.latency \
+            else (DROP_NOTE % n)
 
     # 1. results of earlier turns are the coldest text in the request.
     for turn in turns[:-1]:
@@ -374,7 +440,7 @@ def fit(body: dict, ctx: int | None = None) -> Report | None:
     while len(turns) > 1 and not fits():
         turns.pop(0)
         report.dropped += 1
-        note = DROP_NOTE % report.dropped
+        note = note_for(report.dropped)
     if fits():
         return _done(body, report)
 
@@ -396,7 +462,7 @@ def fit(body: dict, ctx: int | None = None) -> Report | None:
         if not _drop_oldest_exchange(current):
             break
         report.dropped += 1
-        note = DROP_NOTE % report.dropped
+        note = note_for(report.dropped)
     if fits():
         return _done(body, report)
 
@@ -408,19 +474,29 @@ def fit(body: dict, ctx: int | None = None) -> Report | None:
     if fits():
         return _done(body, report)
 
-    # 6. the question itself, last resort before losing the turn.
-    over = report.after - target
+    # 6. the question itself, last resort before losing the turn. The cut is
+    #    measured after it is made: the first pass aims at `over * 3.5` chars,
+    #    the marker it inserts costs ~90 more, and the estimate is not exact
+    #    (measured: 8 tokens over on a 12 581-token paste) — so it repeats,
+    #    tighter, until the body really is inside the target or it cannot cut.
     last_user = None
     for m in current:
         if isinstance(m, dict) and m.get("role") == "user":
             last_user = m
             break
-    if last_user is not None:
-        have = len(last_user.get("content") or "") \
-            if isinstance(last_user.get("content"), str) else 0
-        keep_chars = max(200, have - int(over * 3.5) - 200)
-        if _truncate_user(last_user, keep_chars):
-            report.truncated += 1
+    for _ in range(6):
+        if fits():
+            break
+        if last_user is None:
+            break
+        content = last_user.get("content")
+        if not isinstance(content, str) or len(content) <= 200:
+            break
+        over = max(1, report.after - target)
+        keep_chars = max(200, len(content) - int(over * 3.5) - 400)
+        if not _truncate_user(last_user, keep_chars):
+            break
+        report.truncated += 1
     fits()
 
     # 7. everything but the current exchange. A prompt that still does not fit
@@ -429,7 +505,7 @@ def fit(body: dict, ctx: int | None = None) -> Report | None:
     if not report.fits:
         while _drop_oldest_exchange(current, keep_last=1):
             report.dropped += 1
-        note = DROP_NOTE % max(1, report.dropped)
+        note = note_for(max(1, report.dropped))
         fits()
     return _done(body, report)
 
@@ -448,7 +524,7 @@ def fit_bytes(raw: bytes, model: str) -> tuple[bytes, Report | None]:
         body = json.loads(raw or b"{}")
     except Exception:
         return raw, None
-    report = fit(body, CTX.get(model, CONTEXT_DEFAULT))
+    report = fit(body, CTX.get(model, CONTEXT_DEFAULT), model)
     if report is None or not report.changed:
         return raw, report
     return json.dumps(body, ensure_ascii=False).encode(), report
@@ -456,4 +532,5 @@ def fit_bytes(raw: bytes, model: str) -> tuple[bytes, Report | None]:
 
 def config() -> dict:
     return {"enabled": ENABLED, "reserve": RESERVE, "safety": SAFETY,
-            "shrink_chars": SHRINK_CHARS, "context": dict(CTX)}
+            "shrink_chars": SHRINK_CHARS, "context": dict(CTX),
+            "max_tokens": dict(MAX)}
