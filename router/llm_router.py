@@ -823,6 +823,42 @@ def token_count(model: str, text: str) -> int | None:
         return None
 
 
+def tokenizer_cap(raw: bytes, model: str) -> int | None:
+    """A budget target the model's tokenizer agrees with, or None.
+
+    Only the window-limited tiers reach here, i.e. the ones where `target_for`
+    is the window itself (`deep`, `vision`, `extract`): on `chat`, `tool` and
+    `rag` the 4 k latency cap sits far below 16 k, so the estimate's error
+    cannot overflow. On a 4 k window it can, and did: a 44 157-char paste,
+    classed as extraction, was fitted to 3 703 estimated tokens for `extract`
+    and reached llama.cpp as 4 592 (board, 7 Dec 2026) — dense Italian is
+    ~2.9 chars/token, not 3.5, and `400 exceed_context_size_error` went back
+    to the client. The estimate is a guess; the tokenizer is not.
+
+    The measured count is taken on the body about to be fitted (its text plus
+    the schemas), so one fit with the corrected target replaces the guesswork
+    and still marks the cut. A failed count (None) leaves today's behaviour.
+    """
+    try:
+        body = json.loads(raw or b"{}")
+        ctx = BUDGET.CTX.get(model, BUDGET.CONTEXT_DEFAULT)
+        target = BUDGET.target_for(body, ctx, model)
+        if target < BUDGET.window_target(body, ctx):
+            return None                   # the latency cap binds, not the window
+        measured = token_count(model, BUDGET.wire_text(body))
+        if not measured:
+            return None
+        estimated = BUDGET.estimate(body)
+        tighter = BUDGET.correct_target(target, estimated, measured)
+        if tighter < target:
+            log("budget: %s tokenizer counts %d tokens where the estimator saw %d "
+                "(target %d -> %d)" % (model, measured, estimated, target, tighter))
+            return tighter
+    except Exception as exc:
+        log("budget: measured target skipped (%s)" % exc)
+    return None
+
+
 def embed(texts: list[str]) -> list[list[float]]:
     window = BUDGET.CTX.get("embedding-model", BUDGET.CONTEXT_DEFAULT)
     target = window - BUDGET.SAFETY
@@ -3040,7 +3076,7 @@ class Handler(BaseHTTPRequestHandler):
         # the model that was actually chosen. It is the only place where the
         # final body is known — the tool-cap pass above runs before the route is
         # decided and cannot see the synth turn the router rebuilds.
-        raw, trimmed = BUDGET.fit_bytes(raw, model)
+        raw, trimmed = BUDGET.fit_bytes(raw, model, tokenizer_cap(raw, model))
         if trimmed is not None and trimmed.changed:
             log(trimmed.line())
             if not trimmed.fits:

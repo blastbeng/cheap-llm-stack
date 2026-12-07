@@ -85,6 +85,11 @@ long reasoning question with no tools and no image, `extract` for schema-shaped
 JSON, `vision` when the turn carries a picture, `embedding-model` for
 `/v1/embeddings`.
 
+Prefill in that table is a **short-prompt** figure. The cost per token rises with
+the context (LFM3 is a tri-hybrid backbone), so the number that matters for a
+budget is the one measured at length: 7 Dec 2026, cold — `chat` 36.9 tok/s at
+4 724 tokens, `tool` 19.8 tok/s at 10 096, `rag` 10.6 tok/s at 4 096.
+
 A proxy prefix is not a second id. When an OpenAI connection is configured with a
 prefix (`cheap`), the client sends `cheap/auto`; the router strips the prefix and
 resolves the suffix against the tables above, so `cheap/auto` is `auto`,
@@ -195,10 +200,31 @@ model is not asked to remember facts; it is asked to read the evidence in front 
    `chat` fit the 16 384 window and spent **866 621 ms** in prefill (15.2 tok/s
    — the tri-hybrid cost per token rises with the context: 21.6 ms/token at
    2 247, 65.6 at 13 209), holding the model's only slot for fourteen minutes.
-   `ROUTER_BUDGET_MAX_CHAT=4096`, `MAX_TOOL=8192` (the 1.2B prefills at 87-90
-   tok/s and legitimately carries 4-10 schemas), `MAX_RAG=4096`; `deep`,
-   `vision`, `extract` and `embedding` already run a window that equals their
-   cap. A body the cap shortens is marked with a latency note, never silently.
+   `ROUTER_BUDGET_MAX_CHAT=4096`, `MAX_TOOL=8192` (schema room: 4-10 schemas,
+   all 31 MCP schemas are 7 640 tokens), `MAX_RAG=4096`; `deep`, `vision`,
+   `extract` and `embedding` already run a window that equals their cap. A body
+   the cap shortens is marked with a latency note, never silently.
+
+   What those caps actually cost, measured on the board (7 Dec 2026, cold,
+   `cache_prompt: false`): `chat` put **4 724** tokens on the wire and spent
+   **131 s** in prefill (27.3 ms/token, two runs 131.1/131.7 s); `tool` put
+   **10 096** tokens and spent **511 s** (50.5 ms/token, two runs 510.8/511.0);
+   `rag` put **6 460** and prefills at 7.5-10 tok/s, i.e. **11-14 min**. The
+   uncapped body was 13 209 tokens and 866 s. Two lessons: the cap is a
+   3.5-chars/token *estimate*, and each model's tokenizer counts the same
+   Italian text differently (LFM3 ~3.0 chars/token, Qwen3 ~2.2), so the wire
+   count is not the target. The `tool` and `rag` rows are the next caps to
+   recalibrate; they are not a claim that a capped turn is fast.
+
+   That estimate error used to reach the client as a 400. On 7 Dec 2026 a
+   44 157-char paste was classed as extraction, fitted to 3 703 tokens for
+   `extract`'s 4 096 window, and reached llama.cpp as 4 592:
+   `400 exceed_context_size_error`, the one thing the budget exists to prevent.
+   A window-sized target has no room for the guess, so on the tiers where the
+   window (not the cap) is the bound — `extract`, `vision`, `deep` — the router
+   now counts the body with that model's own tokenizer and tightens the target
+   by the measured ratio (`tokenizer_cap`; `budget.correct_target`). `chat`,
+   `tool` and `rag` keep the estimate: their cap sits far below the window.
    Older tool results are excerpted to 400 chars, then
    the oldest *exchanges* (one assistant reply plus the tool replies that answer
    it) are replaced by a single system note, then the newest results, then the

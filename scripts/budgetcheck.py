@@ -15,6 +15,7 @@ Pure unit tests, no network, no models:
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 
@@ -122,12 +123,111 @@ def a_body_that_fits_the_window_is_capped_for_latency():
 @case
 def the_tool_tier_keeps_room_for_its_schemas():
     # 4-10 tool schemas are legitimate prompt weight on `tool` (all 31 MCP
-    # schemas are 7 640 tokens) and the 1.2B prefills at 87-90 tok/s, so its
-    # cap is 8 k, not the chat tier's 4 k.
+    # schemas are 7 640 tokens), so its cap is 8 k, not the chat tier's 4 k.
+    # The cap is schema room, not a speed claim: measured on the board (7 Dec
+    # 2026) a fitted 8 k body reached `tool` as 10 096 tokens and prefilled at
+    # 50.5 ms/token (19.8 tok/s) — the 1.2B is not twice the 1.7B's speed.
     body = {"messages": [{"role": "user", "content": "x" * 40000}]}
     assert B.target_for(body, 16384, "tool") == B.MAX["tool"] == 8192, \
         B.target_for(body, 16384, "tool")
     assert B.target_for(body, 16384, "chat") == B.MAX["chat"] == 4096
+
+
+@case
+def the_tokenizer_correction_is_arithmetic_not_magic():
+    body = {"tools": [{"type": "function",
+                       "function": {"name": "web_search", "parameters": {}}}],
+            "messages": [{"role": "user", "content": "x" * 3500},
+                         _assistant_call("call_1")]}
+    text = B.wire_text(body)
+    assert "web_search" in text and "call_1" in text, text[:200]
+    assert "x" * 100 in text and "web_search" in text
+    # not optimistic: unchanged; no measurement: unchanged
+    assert B.correct_target(4000, 2000, 1500) == 4000
+    assert B.correct_target(4000, 2000, None) == 4000
+    assert B.correct_target(4000, 2000, 3000) == 2613     # 4000*2000/3000*0.98
+    assert B.correct_target(B.MIN_TARGET, 500, 900) == B.MIN_TARGET
+
+
+@case
+def a_dense_paste_is_cut_by_the_model_s_own_count():
+    # The board, 7 Dec 2026: a 44 157-char invoice paste, classed as extraction,
+    # was fitted to 3 703 estimated tokens for `extract` and reached llama.cpp
+    # as 4 592 -> `400 exceed_context_size_error`. Dense Italian runs ~2.9
+    # chars/token, 1.24x the estimator's 3.5, and a window-sized target has no
+    # room for that error. The tokenizer's count must tighten the target before
+    # the wire, not after the 400.
+    para = ("Fattura elettronica numero 0042 del 03/12/2026 - Fornitore Energia "
+            "Verde Srl, via del Ponte 18, partita IVA 01234567890, codice "
+            "destinatario ABC1234. Totale documento 118,75 euro. " )
+    body = {"messages": [{"role": "user",
+                          "content": (para * 100)[:44080] + "\nQuante voci?"}],
+            "max_tokens": 32}
+    ctx, drift = 4096, 1.240
+    est = B.estimate(body)
+    target = B.target_for(body, ctx, "extract")
+    window = B.window_target(body, ctx)
+    assert target == window == 3776, (target, window)   # the window is the bound
+    assert est > window
+    tighter = B.correct_target(target, est, int(est * drift))
+    assert tighter < target, (tighter, target)
+    rep = B.fit(body, ctx, "extract", cap=tighter)
+    assert rep is not None and rep.changed and rep.fits, rep and rep.line()
+    assert rep.target == tighter and rep.truncated == 1, rep.line()
+    assert rep.reason == "tokens" and "tokenizer count" in rep.line(), rep.line()
+    # what the model will count for the body we are about to send
+    assert rep.after * drift <= window, (rep.after, est, window)
+    assert "prompt budget" in body["messages"][-1]["content"]
+    assert body["messages"][-1]["content"].rstrip().endswith("Quante voci?")
+
+
+@case
+def a_caller_can_tighten_the_target():
+    raw = json.dumps({"messages": [{"role": "user", "content": "y" * 40000}]}).encode()
+    out, rep = B.fit_bytes(raw, "extract", cap=2000)
+    assert rep is not None and rep.target == 2000 and rep.fits, rep and rep.line()
+    assert len(out) < len(raw) and b"prompt budget" in out
+    assert B.fit_bytes(b"not json", "extract", cap=2000) == (b"not json", None)
+
+
+@case
+def the_cut_names_its_real_reason():
+    # Three different reasons to drop an earlier turn, and the model reads one
+    # note: the window (no cap), the latency cap, the model's own token count.
+    # Saying "latency budget" for a tokenizer cut is a lie the model can repeat
+    # to the user, so each note must name its own limit. Measured on the board
+    # (7 Dec 2026): a fitted extract body left the wire 496 tokens over and
+    # `400 exceed_context_size_error` was the answer.
+    dense = ("Fattura elettronica del 03/12/2026, fornitore Energia Verde Srl, "
+             "partita IVA 01234567890, totale documento 118,75 euro. ") * 20
+    def body():
+        return {"messages": [{"role": "user", "content": dense + " domanda %d" % i}
+                             for i in range(6)]}
+
+    def note(rep_body):
+        found = [m.get("content") or "" for m in rep_body["messages"]
+                 if m.get("role") == "system" and "prompt budget" in (m.get("content") or "")]
+        assert found, "a dropped turn must leave a note"
+        return found[0]
+
+    raw = body()
+    window = B.fit(raw, 4096, cap=0)
+    assert window is not None and window.dropped >= 1, window and window.line()
+    assert not window.latency and window.reason == "", window.line()
+    assert "latency budget" not in note(raw) and "tokenizer" not in note(raw)
+
+    capped = body()
+    slow = B.fit(capped, 16384, tier="chat")
+    assert slow is not None and slow.latency and slow.reason == "", slow.line()
+    assert "latency budget" in note(capped), note(capped)
+
+    measured = body()
+    tight = B.fit(measured, 16384, cap=2000)
+    assert tight is not None and tight.reason == "tokens", tight.line()
+    assert not tight.latency, "a cap the caller measured did not come from MAX"
+    assert "tokenizer count" in tight.line(), tight.line()
+    assert "own tokenizer" in note(measured), note(measured)
+    assert "latency budget" not in note(measured), note(measured)
 
 
 @case

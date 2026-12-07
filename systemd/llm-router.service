@@ -55,11 +55,15 @@ Environment=ROUTER_BUDGET_SHRINK_CHARS=400
 # prompt fits 16 384 and spent 866 621 ms of prefill on `chat` (15.2 tok/s:
 # the tri-hybrid backbone's per-token cost rises with the context), so the
 # chat model's single slot was held for 14 minutes and every later request
-# queued behind it. The budget target is now min(ctx - reserve - 256, cap):
-#   chat 4096    ~50 s of prefill at the measured curve
-#   tool 8192    the 1.2B prefills at 87-90 tok/s and carries 4-10 schemas
-#   rag  4096    Qwen3-1.7B at ~46 tok/s -> ~90 s
+# queued behind it. The budget target is now min(ctx - reserve - 256, cap),
+# and the caps were measured on the board:
+#   chat 4096    4 724 tokens on the wire -> 131 s cold (27.3 ms/token)
+#   tool 8192    10 096 tokens -> 511 s (50.5 ms/token): schema room
+#   rag  4096    6 460 tokens (Qwen3 tokenizer) -> 11-14 min at 7.5-10 tok/s
 # deep/vision/extract/embedding keep their window (already the limit).
+# The caps are estimates in 3.5-chars/token; `tokenizer_cap` in the router
+# corrects them with the model's own count when the window is the bound, so a
+# window-sized target cannot overflow (7 Dec 2026: extract answered 400).
 # 0 disables the cap for that tier; the cut is always marked in the text.
 Environment=ROUTER_BUDGET_MAX_CHAT=4096
 Environment=ROUTER_BUDGET_MAX_TOOL=8192

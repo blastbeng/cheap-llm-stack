@@ -35,8 +35,13 @@
 #     not capacity (7 Dec 2026): a 13 209-token prompt fit the 16 k window and
 #     spent 866 621 ms in prefill on `chat` (15.2 tok/s — the tri-hybrid cost
 #     per token rises with the context), holding the only slot for 14 minutes.
-#     ROUTER_BUDGET_MAX_CHAT=4096, MAX_TOOL=8192 (schemas + 87 tok/s prefill),
-#     MAX_RAG=4096; deep/vision/extract/embedding already equal their window.
+#     ROUTER_BUDGET_MAX_CHAT=4096 (measured: 4 724 tokens -> 131 s cold),
+#     MAX_TOOL=8192 (schema room; measured 10 096 tokens -> 511 s),
+#     MAX_RAG=4096 (measured 6 460 tokens, 11-14 min at 7.5-10 tok/s);
+#     deep/vision/extract/embedding already equal their window. The caps are
+#     estimates in 3.5 chars/token: on a window-limited tier the router
+#     measures with the model's tokenizer before the wire (7 Dec 2026: a
+#     fitted extract body left the wire 496 tokens over and answered 400).
 #   * resident set: embedding 0.64 + fast 1.05 + tool 0.66 + rag 1.22 + extract
 #     0.21 = 3.8 GB, leaving >7 GB of page cache for the VLM and tool results.
 #   * every text model is in `core` with persistent: true: an eviction costs a

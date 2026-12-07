@@ -202,6 +202,50 @@ def select_query_is_capped():
             and all(len(b) < G.MAX_QUERY_CHARS for b in seen[0]))
 
 
+def window_limited_target_is_measured():
+    """The window-limited tiers are counted, the cap-limited ones are not.
+
+    Measured on the board, 7 Dec 2026: a 44 157-char Italian paste was classed
+    as extraction, fitted to 3 703 tokens for `extract`'s 4 096 window and
+    reached llama.cpp as 4 592 — `400 exceed_context_size_error`, the one answer
+    the budget exists to prevent. `tokenizer_cap` is the fix and it had no case:
+    the estimate is 3.5 chars/token, dense Italian is ~2.9, so on `chat` the
+    4 096 cap sits far below the window and measuring would be wasted work,
+    while on `extract` the window IS the target and the guess has no room.
+    """
+    raw = json.dumps({"model": "auto", "max_tokens": 64, "messages": [
+        {"role": "user",
+         "content": ("Fattura elettronica del 03/12/2026, fornitore Energia "
+                     "Verde Srl, totale documento 118,75 euro. ") * 500}]}).encode()
+    body = json.loads(raw)
+    est = R.BUDGET.estimate(body)
+    target = R.BUDGET.target_for(body, R.BUDGET.CTX["extract"], "extract")
+    assert est > target, (est, target)          # the paste is genuinely too big
+    calls, real = [], R.token_count
+
+    def fake(model, text):
+        calls.append(model)
+        return int(est * 1.240)                 # the board's measured ratio
+
+    R.token_count = fake
+    try:
+        extract = R.tokenizer_cap(raw, "extract")
+        chat = R.tokenizer_cap(raw, "chat")     # the cap binds, not the window
+    finally:
+        R.token_count = real
+    if calls != ["extract"] or chat is not None:
+        return False
+    if extract != R.BUDGET.correct_target(target, est, int(est * 1.240)):
+        return False
+    # a tokenizer that agrees with the estimator never tightens anything
+    R.token_count = lambda model, text: est
+    try:
+        honest = R.tokenizer_cap(raw, "extract")
+    finally:
+        R.token_count = real
+    return extract < target and honest is None
+
+
 # (name, callable, expected, note)
 # Bodies for the routing cases at the bottom: the measured shape of an Open WebUI
 # multimodal agent turn — schemas attached, a call issued, its result handed back.
@@ -396,6 +440,11 @@ CASES = [
     ("public-payload-non-json",
      lambda: R.Handler._public_payload(b"data: [DONE]", "auto") == b"data: [DONE]",
      True, "a body that is not JSON is never touched"),
+
+    # --- the window-limited target comes from the tokenizer, not the guess ---
+    ("budget-window-tokenizer",
+     window_limited_target_is_measured,
+     True, "extract/deep/vision are counted; chat/tool/rag keep the estimate"),
 ]
 
 

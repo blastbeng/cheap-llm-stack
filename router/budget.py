@@ -85,11 +85,20 @@ MIN_TARGET = _env_int("ROUTER_BUDGET_MIN_TARGET", 1024)
 #
 # So the target is `min(window - reserve - safety, cap)`:
 #
-#   chat 4096   hybrid backbone, 65 ms/token at 13 k -> 4 k is ~50 s
-#   tool 8192   the 1.2B prefills at 87-90 tok/s and legitimately carries
-#               4-10 tool schemas (7 640 tokens for all 31 MCP schemas)
-#   rag  4096   Qwen3-1.7B, ~46 tok/s -> 4 k is ~90 s
+#   chat 4096   measured: 4 724 tokens on the wire, 131 s of cold prefill
+#               (27.3 ms/token; the same text at 13 209 tokens was 866 s)
+#   tool 8192   schema room (4-10 schemas; all 31 are 7 640 tokens), not a
+#               speed claim: measured 10 096 tokens on the wire and 511 s
+#               (50.5 ms/token — the 1.2B is not twice the 1.7B's speed)
+#   rag  4096   measured: Qwen3's tokenizer counts 6 460 tokens for that body
+#               (2.2 chars/token on dense Italian) and prefill runs at
+#               7.5-10 tok/s, i.e. 11-14 min
 #   deep/vision/extract/embedding: their own window is already the limit
+#
+# The cap is an estimate (the 3.5-chars/token guess); the wire count depends on
+# the model's own tokenizer. Where the window, not the cap, is the bound that
+# error overflowed the extract window and produced a 400 — `correct_target`
+# plus the router's `tokenizer_cap` measure it before the wire instead.
 #
 # 0 disables the cap for that tier (the window is then the only limit).
 MAX_TOKENS = _env_int("ROUTER_BUDGET_MAX_TOKENS", 4096)
@@ -133,6 +142,13 @@ CAP_NOTE = ("[prompt budget: %d earlier turn(s) removed by the router to keep "
             "this turn's prefill inside the latency budget (%s tokens on this "
             "board, well inside the window). Ask again with a narrower question "
             "if the missing part matters.]")
+# Same cut again, and a third reason: the body was inside the window by the
+# 3.5-chars-per-token estimate and over it by the model's own count. Saying
+# "latency budget" there would be a lie the model could repeat to the user.
+TOK_NOTE = ("[prompt budget: %d earlier turn(s) removed by the router to fit "
+            "this model's context window (%d tokens by its own tokenizer, which "
+            "counted the body higher than the router's estimate did). Ask again "
+            "with a narrower question if the missing part matters.]")
 TRUNC_NOTE = "\n\n[... %d characters cut by the router (prompt budget) ...]"
 
 
@@ -140,7 +156,7 @@ class Report:
     """What the budget did. `changed` is false when the body is untouched."""
 
     __slots__ = ("before", "after", "target", "capped", "shrunk", "dropped",
-                 "truncated", "fits", "latency")
+                 "truncated", "fits", "latency", "reason")
 
     def __init__(self, before, after, target):
         self.before = before
@@ -152,6 +168,7 @@ class Report:
         self.truncated = 0   # last user message cut
         self.fits = after <= target
         self.latency = False  # the target came from MAX, not from the window
+        self.reason = ""      # "tokens": the target came from the model's count
 
     @property
     def changed(self) -> bool:
@@ -159,10 +176,11 @@ class Report:
             self.before != self.after
 
     def line(self) -> str:
+        why = ", latency cap" if self.latency else \
+            (", tokenizer count" if self.reason == "tokens" else "")
         return ("[budget] %d -> %d tok (target %d%s): %d result(s) shortened, "
                 "%d turn(s) dropped, %d message(s) truncated%s"
-                % (self.before, self.after, self.target,
-                   ", latency cap" if self.latency else "", self.capped,
+                % (self.before, self.after, self.target, why, self.capped,
                    self.dropped, self.truncated,
                    "" if self.fits else " -- STILL OVER"))
 
@@ -207,6 +225,52 @@ def estimate(body: dict) -> int:
         if calls:
             total += tokens(len(json.dumps(calls, ensure_ascii=False)))
     return total
+
+
+def wire_text(body: dict) -> str:
+    """The text a body puts on the wire, in the shape `estimate` walks.
+
+    The model's own tokenizer counts this; the ratio between that count and
+    `estimate` is what turns the 3.5-chars-per-token guess into a number the
+    window can be trusted with. Images are left out: `estimate` charges them
+    IMAGE_TOKENS each and their real cost belongs to the vision encoder.
+    """
+    parts = []
+    tools = body.get("tools")
+    if tools:
+        parts.append(json.dumps(tools, ensure_ascii=False))
+    for m in body.get("messages") or []:
+        if not isinstance(m, dict):
+            continue
+        parts.append(str(m.get("role") or ""))
+        content = m.get("content")
+        if isinstance(content, str):
+            parts.append(content)
+        elif isinstance(content, list):
+            for chunk in content:
+                if isinstance(chunk, str):
+                    parts.append(chunk)
+                elif isinstance(chunk, dict) and isinstance(chunk.get("text"), str):
+                    parts.append(chunk["text"])
+        calls = m.get("tool_calls")
+        if calls:
+            parts.append(json.dumps(calls, ensure_ascii=False))
+    return "\n".join(parts)
+
+
+def correct_target(target: int, estimated: int, measured: int) -> int:
+    """`target` corrected by the model's own count, keeping 2% of margin.
+
+    `estimated` is `estimate(body)`; `measured` is the tokenizer's count of the
+    same body. Dense Italian runs ~2.9 chars/token, 1.24x what the estimator
+    sees, so a body fitted to an extract-sized window left the wire 496 tokens
+    over it (board, 7 Dec 2026: 3 703 estimated, 4 592 on the wire, llama.cpp
+    `400 exceed_context_size_error`). Never raises the target, never goes below
+    MIN_TARGET, and returns it unchanged when the estimate was not optimistic.
+    """
+    if not measured or not estimated or measured <= estimated:
+        return target
+    return max(MIN_TARGET, min(target, int(target * estimated / measured * 0.98)))
 
 
 def cap_for(tier: str = "") -> int:
@@ -411,7 +475,10 @@ def fit(body: dict, ctx: int | None = None, tier: str = "",
         return None
 
     report = Report(before, before, target)
-    report.latency = target < window_target(body, ctx)
+    if cap:                     # the caller measured it; MAX did not pick it
+        report.reason = "tokens"
+    else:
+        report.latency = target < window_target(body, ctx)
     head, turns = _split(messages)
     if not turns:                       # nothing user-shaped; leave it alone
         return None
@@ -424,8 +491,11 @@ def fit(body: dict, ctx: int | None = None, tier: str = "",
     note = None
 
     def note_for(n: int) -> str:
-        return (CAP_NOTE % (n, report.target)) if report.latency \
-            else (DROP_NOTE % n)
+        if report.reason == "tokens":
+            return TOK_NOTE % (n, report.target)
+        if report.latency:
+            return CAP_NOTE % (n, report.target)
+        return DROP_NOTE % n
 
     # 1. results of earlier turns are the coldest text in the request.
     for turn in turns[:-1]:
@@ -516,15 +586,21 @@ def _done(body: dict, report: Report) -> Report:
     return report
 
 
-def fit_bytes(raw: bytes, model: str) -> tuple[bytes, Report | None]:
-    """Fit a serialized request for `model`; untouched bytes when it fits."""
+def fit_bytes(raw: bytes, model: str,
+              cap: int | None = None) -> tuple[bytes, Report | None]:
+    """Fit a serialized request for `model`; untouched bytes when it fits.
+
+    `cap` overrides the tier's latency cap. The router passes a tightened one
+    when the model's tokenizer says the estimate was optimistic and the window,
+    not the cap, is the bound (see `correct_target`).
+    """
     if not ENABLED:
         return raw, None
     try:
         body = json.loads(raw or b"{}")
     except Exception:
         return raw, None
-    report = fit(body, CTX.get(model, CONTEXT_DEFAULT), model)
+    report = fit(body, CTX.get(model, CONTEXT_DEFAULT), model, cap)
     if report is None or not report.changed:
         return raw, report
     return json.dumps(body, ensure_ascii=False).encode(), report
