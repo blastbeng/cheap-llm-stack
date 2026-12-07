@@ -728,6 +728,42 @@ def bare_model(name: str) -> str:
     return text
 
 
+# ---------------------------------------------------------- response headers ---
+# The X-Route vocabulary: every value it may carry is a routing decision this
+# router made, never a model id and never a string copied from the request.
+# `chat`, `tool`, `rag`, `deep`, `extract`, `vision` and `embedding-model` are
+# ops ids — a client header must not name them — and a client-supplied id can
+# carry CRLF, which `send_header` writes as a second header. Both were measured
+# on the board, 8 Dec 2026: `model: chat` answered `X-Route: chat`, `model: rag`
+# `X-Route: rag`, a chat on `embedding-model` `X-Route: embedding-model`, and
+# `model: "x\r\nX-Injected: yes"` returned `X-Injected: yes` in the response.
+WIRE_ROUTES = frozenset(ROUTE_MODEL) | {"passthrough", "client"}
+
+_HEADER_UNSAFE = re.compile(r"[^\x20-\x7e]")
+
+
+def wire_route(route: str) -> str:
+    """The value for X-Route: a route name, or `client` for a pinned id.
+
+    An id this router does not recognise as a route is what a client asked for
+    verbatim (a tier id for debugging, or a typo); it is not a routing decision,
+    so the header says `client` and the journal keeps the details.
+    """
+    name = str(route or "")
+    return name if name in WIRE_ROUTES else "client"
+
+
+def header_safe(value, limit: int = 64) -> str:
+    """One header value: printable ASCII only, bounded, no CR/LF.
+
+    `http.server.send_header` writes the value as-is, so a CRLF in anything that
+    carries client text (a model id, a classifier label) would start a new
+    header; a non-Latin-1 byte would raise after the model already answered.
+    Both are impossible past this function.
+    """
+    return _HEADER_UNSAFE.sub(" ", str(value))[:limit].strip()
+
+
 # --------------------------------------------------------------- prototypes ---
 # One short utterance per intent, in English and Italian (this stack is used in
 # Italian). They are embedded once at startup with the always-on embedding model.
@@ -3180,8 +3216,10 @@ class Handler(BaseHTTPRequestHandler):
                     body.pop("tool_choice", None)
                     log("stripped tool schemas for %s (no tools capability)" % requested)
                     return self._forward(json.dumps(body).encode(), path, requested,
-                                         requested, "client", 0.0, None, allowed)
-                return self._forward(edited, path, requested, requested, "client", 0.0, None,
+                                         "client", "client", 0.0, None, allowed)
+                # `route` is a routing decision: a pinned id is not one, so the
+                # header says `client` (the model id stays in the journal).
+                return self._forward(edited, path, requested, "client", "client", 0.0, None,
                                      allowed)
 
             t0 = time.time()
@@ -3539,13 +3577,9 @@ class Handler(BaseHTTPRequestHandler):
             # client asked for `auto` and that is what it must read back.
             self.send_response(resp.status)
             self.send_header("Content-Type", ctype)
-            self.send_header("X-Route", route)
-            self.send_header("X-Route-Model", self._public_model(path))
-            self.send_header("X-Route-By", why)
-            self.send_header("X-Route-Ms", "%.1f" % ms)
-            if budget is not None:
-                self.send_header("X-Route-Budget", str(budget))
-            self.send_header("X-Accel-Buffering", "no")
+            # One header emitter for both the relay and the buffered path: the
+            # sanitizer and the route vocabulary live there, not here.
+            self._route_headers(route, model, why, ms, budget, None)
             # connection-close framing: simplest reliable way to relay SSE verbatim
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
@@ -3666,17 +3700,21 @@ class Handler(BaseHTTPRequestHandler):
         return json.dumps(payload, ensure_ascii=False).encode()
 
     def _route_headers(self, route, model, why, ms, budget, extra):
-        self.send_header("X-Route", route)
+        # X-Route names a routing decision, never a model id and never a string
+        # copied from the request (see wire_route/header_safe). Every value here
+        # goes through the one sanitizer, including X-Route-By, which can carry a
+        # classifier label.
+        self.send_header("X-Route", header_safe(wire_route(route)))
         # The internal tier id stays in the journal; the header names the public
         # model the client asked for.
         self.send_header("X-Route-Model",
                          "embedding-model" if route == "embedding" else "auto")
-        self.send_header("X-Route-By", why)
+        self.send_header("X-Route-By", header_safe(why, 48))
         self.send_header("X-Route-Ms", "%.1f" % ms)
         if budget is not None:
             self.send_header("X-Route-Budget", str(budget))
         for key, value in (extra or {}).items():
-            self.send_header(key, str(value))
+            self.send_header(key, header_safe(value))
         self.send_header("X-Accel-Buffering", "no")
 
     def _best_sample(self, data: bytes, raw: bytes, path: str, items) -> bytes:

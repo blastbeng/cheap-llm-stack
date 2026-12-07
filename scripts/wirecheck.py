@@ -146,6 +146,54 @@ def the_buffered_body_loses_the_citation_markers():
 
 
 @case
+def a_model_id_never_becomes_the_route_header():
+    # Measured on the board, 8 Dec 2026: `model: chat` answered `X-Route: chat`,
+    # `model: rag` `X-Route: rag`, `model: embedding-model` (on a chat turn)
+    # `X-Route: embedding-model` — ops ids in a client header, the one place the
+    # public surface forbids them. The header names the route decision, or
+    # `client` when the request pinned an id.
+    # `vision`, `extract` and `deep` are both a route name and a model id: a
+    # route decision on one of them is a legitimate label (the route vocabulary
+    # is the thing X-Route documents), so they stay.
+    for pinned in ("chat", "tool", "rag", "embedding-model",
+                   "not-a-model", "cheap/bogus"):
+        assert R.wire_route(pinned) == "client", pinned
+    for decided in ("fast", "assistant", "reason", "tools", "synth",
+                    "extract", "vision", "vision-docs", "deep", "embedding",
+                    "passthrough", "client"):
+        assert R.wire_route(decided) == decided, decided
+
+
+@case
+def a_client_id_cannot_split_the_header_block():
+    # `http.server.send_header` writes the value as-is, so CRLF in a model id
+    # starts a new header. Measured on the board, 8 Dec 2026: posting
+    # `model: "x\r\nX-Injected: yes"` returned `X-Injected: yes`. A non-Latin-1
+    # id (any non-ASCII byte) would raise after the model already answered.
+    evil = "x\r\nX-Injected: yes"
+    assert R.wire_route(evil) == "client"
+    assert R.header_safe(evil) == "x  X-Injected: yes"
+    assert R.header_safe("caf\u00e9") == "caf"
+    assert len(R.header_safe("a" * 300)) == 64
+
+    class Fake:
+        def __init__(self):
+            self.sent = []
+
+        def send_header(self, key, value):
+            self.sent.append((key, value))
+
+    fake = Fake()
+    R.Handler._route_headers(fake, evil, evil, evil, 1.0, None,
+                             {"X-Meta": "y\r\nZ: 1"})
+    names = [k for k, _ in fake.sent]
+    assert dict(fake.sent)["X-Route"] == "client", fake.sent
+    assert "X-Injected" not in names and "Z" not in names, names
+    assert all("\r" not in v and "\n" not in v and v.isascii()
+               for _, v in fake.sent), fake.sent
+
+
+@case
 def a_citation_marker_never_reaches_the_client():
     # The ledger numbering stays in the router. Asked "19*23", the grounded
     # answer arrived at Open WebUI as "437[S1]" (measured 7 Dec 2026): the
