@@ -414,7 +414,9 @@ REFUSAL_SYSTEM = (
     "of the question with two short sentences: you cannot verify it because no "
     "search results or documents were provided, and the user can enable web search "
     "(or repeat the question with a source) to get an answer with citations. Do not "
-    "answer the question itself and do not add facts, dates, names or numbers.")
+    "answer the question itself and do not add facts, dates, names or numbers. "
+    "Both sentences, and every word in them, must be in the language of the "
+    "question: never leave an English phrase in a non-English answer.")
 # The last resort when the model's own refusal does not survive the guard. It is
 # a fixed sentence, so it cannot follow a language it was not written in: it was
 # English only, and an Italian user asking about a small-town mayor got it
@@ -1513,6 +1515,65 @@ def _adds_entity(answer: str, question: str) -> bool:
             continue
         return True
     return False
+
+
+# The refusal is the one sentence a model writes for the pipeline, and a 1.7B
+# translates the first half of it and leaves the second half in the prompt's
+# language. Measured on the board, 7 Dec 2026, twice on the same question:
+#   "Il sindaco ... 2026 non è stato verificato. You cannot verify it because no
+#    search results or documents were provided, and the user can enable web search
+#    (or repeat the question with a source) to get an answer with citations."
+# `_refusal_ok` accepted it (a refusal marker is present) and the user read a
+# bilingual answer. The deterministic lines of the pipeline already follow the
+# question's language; this is the model-written one, so it needs the same check.
+# These are the function words that tell the two languages apart, not a language
+# detector: a tie or an unknown code stays usable rather than guessing.
+LANGUAGE_WORDS = {
+    "it": {"il", "lo", "la", "gli", "del", "dei", "dello", "della", "delle",
+           "degli", "che", "non", "sono", "stato", "nessun", "nessuna", "senza",
+           "puoi", "attiva",
+           "ripeti", "ricerca", "risultati", "documenti", "citare", "verificato",
+           "verificare", "invece", "inventarlo", "domanda", "risposta", "fonte"},
+    "en": {"the", "and", "because", "cannot", "can", "you", "your", "provided",
+           "enable", "search", "results", "documents", "citations", "question",
+           "answer", "with", "this", "that", "repeat", "source", "would",
+           "rather", "know", "invent"},
+}
+WORD_SPLIT_RE = re.compile(r"[A-Za-zÀ-ÿ']+")
+
+
+def refusal_language_ok(answer: str, language: str) -> bool:
+    """False when the refusal is in the other language, or mixes both.
+
+    Only `it`/`en` are judged: they are the codes the pipeline has a fixed
+    sentence for, and guessing a language it does not know is how the English
+    fallback reached an Italian user in the first place. Three function words of
+    the other language are enough to call it a mix when the asked language also
+    has three; a borrowed name, a URL or a short answer is never a rejection.
+    """
+    lang = (language or "").strip().lower().split("-")[0].split("_")[0]
+    other = {"it": "en", "en": "it"}.get(lang)
+    if not other:
+        return True
+    words = [word.lower() for word in WORD_SPLIT_RE.findall(answer or "")]
+    mine = sum(1 for word in words if word in LANGUAGE_WORDS[lang])
+    theirs = sum(1 for word in words if word in LANGUAGE_WORDS[other])
+    if theirs < 3:
+        return True
+    return not (mine >= 3 or theirs > mine)
+
+
+def refusal_usable(answer: str, question: str, language: str) -> bool:
+    """The model's own refusal, or False when the fixed sentence must go out.
+
+    One predicate on purpose: the guard has three jobs (it must refuse, it must
+    not answer, it must be in the question's language) and `_refuse` should not
+    be the place where one of them is forgotten. `scripts/guardcheck.py` pins
+    all three against the texts measured on the board.
+    """
+    return (bool((answer or "").strip()) and _refusal_ok(answer, question)
+            and not _adds_entity(answer, question)
+            and refusal_language_ok(answer, language))
 
 
 def _norm_number(text: str) -> str:
@@ -3083,6 +3144,7 @@ class Handler(BaseHTTPRequestHandler):
         rejected Italian refusal is replaced by an Italian sentence, not English.
         """
         started = t0 if t0 is not None else time.time()
+        language = language_code(question)
         text = ""
         if REFUSAL_MODEL:
             try:
@@ -3097,10 +3159,10 @@ class Handler(BaseHTTPRequestHandler):
                 text = (payload["choices"][0]["message"].get("content") or "").strip()
             except Exception as exc:
                 log("refusal: model unavailable (%s), using the fixed answer" % exc)
-        if not text or not _refusal_ok(text, question) or _adds_entity(text, question):
+        if not refusal_usable(text, question, language):
             # classify() already ran for this question in decide(), so the cache
             # answers: no extra model call on the refusal path.
-            text = refusal_fallback(language_code(question))
+            text = refusal_fallback(language)
         log("route=%s model=%s by=%s refused: named entity, no evidence" % (route, model, why))
         return self._emit_text(route, why, text, stream, started,
                                extra={"X-Verify": "refused"})

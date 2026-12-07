@@ -194,8 +194,19 @@ model is not asked to remember facts; it is asked to read the evidence in front 
    second 100-second regeneration (measured: a grounded 6/6 answer shipped with zero
    citations).
 11. **Refusal** — a **factual** question about a named entity, with no tool surface
-   and no evidence, is answered by a **deterministic refusal in 0 ms** rather than by
-   a model's memory. The gate is narrow on purpose: an action (*"send me…"*), a
+   and no evidence, is **refused** rather than answered from a model's memory. The
+   wording is one RAG call (`ROUTER_REFUSAL_MODEL=1`, 7.3 s median measured 7 Dec
+   2026); the guarantee is the guard around it. `refusal_usable` asks three things
+   — it is a refusal, it adds no entity, it is in the question's language — and on
+   rejection the fixed sentence keyed by the classifier's language goes out
+   (`ROUTER_REFUSAL_MODEL=0` is that sentence in 0 ms). The language check is a
+   predicate, not a hope: a 1.7B translated the first sentence and copied the
+   second one from the English prompt — *"… non è stato verificato. You cannot
+   verify it because no search results or documents were provided…"* — so an
+   Italian user read two languages in one refusal, three runs out of three. A
+   refusal dominated by the other language, or mixed by both, is replaced; a
+   borrowed name, a URL or an unknown code is never judged. The gate is narrow on
+   purpose: an action (*"send me…"*), a
    meta question, a translation and a background task are never refused. A role the
    question asks for and no evidence states gets one deterministic closing line
    (*"Nei risultati non è indicato: corriere."*) — the verifier just proved the
@@ -416,6 +427,7 @@ Everything is an environment variable on `llm-router.service` (defaults in
 | `ROUTER_VERIFY_MIN_RATIO` | `0.9` | supported share to pass unchanged |
 | `ROUTER_VERIFY_REPAIR` | `1` | one bounded rewrite when ≥2 claims fail |
 | `ROUTER_STRICT_FACTS` | `1` | deterministic refusal for named entities without evidence |
+| `ROUTER_REFUSAL_MODEL` | `1` | let the RAG model word the refusal (guarded; `0` = the fixed sentence) |
 | `ROUTER_TOOLS_DYNAMIC` | `1` | trim the tool surface to the relevant schemas |
 | `ROUTER_TOOLS_MAX` | `4` | schemas kept per request |
 | `ROUTER_MAX_QUERY_CHARS` | `4000` | selector's working budget for the question (marked cut) |
@@ -454,7 +466,7 @@ Board: Orange Pi Zero 3W, kernel 6.18, llama.cpp 1.1.0 (`-fa on`, KV `q8_0`,
 | tool calling, 9-case battery | `tools` | **9/9** (one argument warning: collection name typo) | 4.3–23 s/case |
 | MCP end to end, 4-case battery | `tools`→`synth` | **4/4** (`find_tool`→`run_tool`→answer, incl. 128×2 via SymPy) | 25–60 s/case |
 | grounded answers, 7-case battery | `synth` | **6/7** | 9–85 s/call |
-| named entity, no tools | `assistant` | deterministic refusal | **0 ms** |
+| named entity, no tools | `assistant` | refusal in the question's language (fixed sentence when the model mixes) | 7.3 s median, 12.6 s worst |
 | capability question | `assistant` | answer built from the connected surface | **0 ms** |
 | research plan, fixtures | `agent` | 4–8 hops, constraints respected, Telegram sent | instant (no model) |
 | general question | `assistant` | correct, cited-less | 4–10 s |
@@ -503,8 +515,10 @@ the background-task passthrough and the refusal gate are all graded offline, wit
 no internet and no llama.cpp. `filecheck.py` pins the path mapping and the
 staging rule. `guardcheck.py` needs nothing at all: it pins the two predicates
 that decide what a refusal says and the language of every sentence the pipeline
-writes itself — the fixed fallback, the denial of an unstated role, the repair note
-— so a guard regression fails in a second instead of after a three-minute board run.
+writes itself — the fixed fallback, the denial of an unstated role, the repair note,
+and the model-written refusal (a bilingual answer is replaced by the sentence in the
+question's language) — so a guard regression fails in a second instead of after a
+three-minute board run.
 `wirecheck.py` is offline too: it pushes buffered payloads through `_sse_bytes` and
 asserts that the real `finish_reason`, the usage chunk (only when requested) and
 `[DONE]` survive the re-emission. `jsoncheck.py` and `policycheck.py` are the same

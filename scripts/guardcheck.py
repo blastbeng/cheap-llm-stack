@@ -335,6 +335,43 @@ CASES = [
          "consegna e il trasporto minimo fatturabile.", MAYOR),
      True, "negation of the datum, not of the knowledge"),
 
+    # --- the refusal is in the question's language -------------------------
+    # Measured on the board, 7 Dec 2026, twice on the same question: LFM3-1.7B
+    # translated the first sentence and left the second one in the language of
+    # the English prompt. `_refusal_ok` only asks for a refusal marker, so the
+    # bilingual sentence reached the user.
+    ("refuse-language-mixed",
+     lambda: R.refusal_usable(
+         "Il sindaco del comune di Miradolo Terme nel 2026 non è stato verificato. "
+         "You cannot verify it because no search results or documents were provided, "
+         "and the user can enable web search (or repeat the question with a source) "
+         "to get an answer with citations.", MAYOR, "it"),
+     False, "measured: Italian question, half-English refusal"),
+    ("refuse-language-italian",
+     lambda: R.refusal_usable(
+         "Il sindaco del comune di Miradolo Terme nel 2026 non è stato verificato. "
+         "Puoi abilitare una ricerca web per ottenere informazioni più recenti.",
+         MAYOR, "it"),
+     True, "the measured Italian refusal stays a refusal"),
+    ("refuse-language-english",
+     lambda: R.refusal_usable(
+         "I cannot verify the mayor in 2026: no search results or documents were "
+         "provided. Enable web search and I will answer with sources.",
+         "Who is the mayor of Miradolo Terme in 2026?", "en"),
+     True, "an English refusal for an English question"),
+    ("refuse-language-unknown",
+     lambda: R.refusal_usable(
+         "Non posso verificarlo: non sono arrivati risultati di ricerca.",
+         MAYOR, ""),
+     True, "an unknown language is not judged"),
+    ("refuse-language-mixed-same-question",
+     lambda: R.refusal_usable(
+         "Il sindaco del comune di Miradolo Terme nel 2026 non è stato verificato. "
+         "You cannot verify it because no search results or documents were provided, "
+         "and the user can enable web search (or repeat the question with a source) "
+         "to get an answer with citations.", MAYOR, "en"),
+     False, "the same bilingual sentence is mixed in either direction"),
+
     # --- an answer is not a refusal ----------------------------------------
     ("answer-entity",
      lambda: R._refusal_ok(
