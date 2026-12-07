@@ -2813,8 +2813,16 @@ def _decide_cold(msgs: list[dict], text: str, body: dict) -> tuple[str, str]:
             and extraction_has_source(ask)):
         return "extract", "extract-json"
 
-    # 4b. summarization of a long input
-    if SUMMARY_RE.search(text) and (len(text) > 2500 or words > 400):
+    # 4b. summarization of a long input. Judged on the last user turn, never on
+    # the concatenation: Open WebUI sends a ~1.5-3 kB system prompt on every
+    # turn, so "riassumi questa frase" with a one-line body was routed to
+    # `reason` (the slow thinking tier) merely because the wrapper was long.
+    # Measured 7 Dec 2026: the same short request went `assistant`/default
+    # without a system prompt and `reason`/summarize-long with a neutral 3.7 kB
+    # one. `ask` is what the user actually wrote; a genuinely long pasted
+    # document still clears the threshold on its own, and a multi-turn
+    # conversation never reaches here cold (a sticky route holds it).
+    if SUMMARY_RE.search(ask) and (len(ask) > 2500 or len(ask.split()) > 400):
         return "reason", "summarize-long"
 
     # 5a. small talk: greetings, thanks, "are you there"

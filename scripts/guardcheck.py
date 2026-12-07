@@ -470,6 +470,35 @@ def auto_stays_off_a_disabled_deep():
         R.DEEP_ENABLED = prev
 
 
+# A short "summarize this sentence" wrapped in the kind of long system prompt a
+# client sends on every turn. Measured on the board, 7 Dec 2026: the same 11-word
+# request routed `assistant`/default without a system prompt and
+# `reason`/summarize-long with a neutral 3.7 kB one, because the branch measured
+# the whole concatenation (`text`) instead of the user's turn (`ask`).
+_SHORT_SUMMARIZE = "Riassumi in una frase: Il gatto dorme sul divano tutto il giorno."
+_LONG_WRAPPER = ("You are a helpful assistant integrated with a tool surface. "
+                 * 60).strip()
+_LONG_USER_SUMMARIZE = ("Riassumi in una frase:\n"
+                        + "Questa è una riga di riempimento con parole ripetute "
+                          "per allungare il contesto. " * 120)
+
+
+def summarize_short_turn_ignores_wrapper():
+    """A long system prompt must not make a short summarize a long one."""
+    msgs = [{"role": "system", "content": _LONG_WRAPPER},
+            {"role": "user", "content": _SHORT_SUMMARIZE}]
+    text = R.message_text(msgs)
+    return R._decide_cold(msgs, text, {"messages": msgs})[1] != "summarize-long"
+
+
+def summarize_long_user_turn_still_reason():
+    """A genuinely long pasted document still takes the reasoning tier."""
+    msgs = [{"role": "user", "content": _LONG_USER_SUMMARIZE}]
+    text = R.message_text(msgs)
+    route, why = R._decide_cold(msgs, text, {"messages": msgs})
+    return why == "summarize-long" and route == "reason"
+
+
 CASES = [
     # --- a refusal is recognised -------------------------------------------
     ("refuse-production",
@@ -703,6 +732,14 @@ CASES = [
     ("route-deep-tier-off",
      auto_stays_off_a_disabled_deep,
      True, "ROUTER_DEEP_TIER=0: a long reasoning turn stays on rag"),
+
+    # --- summarize-long is the user's turn, not the client's wrapper ---------
+    ("summarize-short-wrapper",
+     summarize_short_turn_ignores_wrapper,
+     True, "a long system prompt does not make a short summarize a long one"),
+    ("summarize-long-user",
+     summarize_long_user_turn_still_reason,
+     True, "a genuinely long pasted document still takes the reasoning tier"),
 
     # --- the public surface is `auto` and `embedding-model` only --------------
     # llama-swap answers with the tier it ran (`chat`, `tool`, `rag`, ...). Those
