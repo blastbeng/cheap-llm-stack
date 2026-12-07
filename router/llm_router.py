@@ -156,6 +156,13 @@ TOOLS_MIN_MAX_TOKENS = int(os.environ.get("ROUTER_TOOLS_MIN_MAX_TOKENS", "800"))
 # one cold rewrite. The value is short by construction (the client asked for
 # JSON), so this is a rewrite budget, not an answer budget.
 JSON_REPAIR_TOKENS = int(os.environ.get("ROUTER_JSON_REPAIR_TOKENS", "600"))
+# A JSON value shares max_tokens with the model's thought block, and the
+# assistant route gives it 96 tokens of thinking. Measured on the board,
+# 7 Dec 2026: a `json_object` request with max_tokens 80 answered on the
+# assistant route came back with EMPTY content and finish_reason length (the
+# whole budget was spent thinking), max_tokens 100 with the value. Same rule as
+# TOOLS_MIN_MAX_TOKENS: raise the ceiling, never lower a client's value.
+JSON_MIN_MAX_TOKENS = int(os.environ.get("ROUTER_JSON_MIN_MAX_TOKENS", "256"))
 # The reasoning route (`reason`, thinking on) must be allowed the thought *and* the
 # answer inside max_tokens, because they share it. Measured on the board, 1 Dec
 # 2026: max_tokens 200 -> 356 chars of reasoning_content and an EMPTY content;
@@ -2065,6 +2072,16 @@ class TextCallSniffer:
 def apply_route_knobs(body: dict, route: str) -> dict:
     """Per-route sampling knobs: thinking budget, a token floor, a temperature floor."""
     msgs = body.get("messages") or []
+    if wants_json(body):
+        # A JSON value shares max_tokens with the thought block; see
+        # JSON_MIN_MAX_TOKENS. Applied before the per-route branches because
+        # every one of them can return early.
+        fields = ([f for f in ("max_tokens", "max_completion_tokens") if f in body]
+                  or ["max_tokens"])
+        for field in fields:
+            value = body.get(field)
+            if not isinstance(value, int) or value < JSON_MIN_MAX_TOKENS:
+                body[field] = JSON_MIN_MAX_TOKENS
     if route == "synth":
         # The synthesis turn is a fidelity job. The RAG model was trained on
         # question + context, is not a tool caller and has no thinking mode, so
@@ -3363,8 +3380,13 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(message, dict) or message.get("tool_calls"):
             return data, {}
         content = message.get("content")
-        if not isinstance(content, str) or not content.strip():
+        if not isinstance(content, str):
             return data, {}
+        # An empty content is not an answer, and it is not nothing either: most
+        # often the whole budget went into the thought block (finish_reason
+        # length) and the client sees a blank message. The contract still owes
+        # one rewrite or an honest `X-Json` label, so it falls through instead
+        # of returning silence.
         extra = {}
         value = json_value(content)
         missing = json_missing(value, wants.get("schema"))
@@ -3405,15 +3427,21 @@ class Handler(BaseHTTPRequestHandler):
         schema = wants.get("schema")
         if schema:
             note += " JSON schema: %s" % json.dumps(schema, ensure_ascii=False)[:1200]
+        if not (answer or "").strip():
+            # There is nothing to reformat: the first turn spent its budget
+            # thinking and returned no content. Answer the question instead.
+            prompt = ("Question: %s\n\nReturn ONE valid JSON value that answers it."
+                      % (question or "(not available)"))
+        else:
+            prompt = ("Question: %s\n\nPrevious reply (not valid JSON):\n%s\n\n"
+                      "Rewrite it as ONE valid JSON value, surrounded by nothing else. "
+                      "Change only the formatting, never the content."
+                      % (question or "(not available)", answer[:4000]))
         body = {
             "model": model,
             "messages": [
                 {"role": "system", "content": note},
-                {"role": "user", "content": (
-                    "Question: %s\n\nPrevious reply (not valid JSON):\n%s\n\n"
-                    "Rewrite it as ONE valid JSON value, surrounded by nothing else. "
-                    "Change only the formatting, never the content."
-                    % (question or "(not available)", answer[:4000]))},
+                {"role": "user", "content": prompt},
             ],
             "temperature": 0,
             "reasoning_budget_tokens": 0,

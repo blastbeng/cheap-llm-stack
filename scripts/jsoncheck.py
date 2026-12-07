@@ -244,6 +244,39 @@ def an_extraction_with_the_text_still_reaches_the_specialist():
 
 
 @case
+def a_tight_client_cap_still_has_room_for_the_value():
+    """max_tokens 80 and the assistant route's 96-token thought = empty content.
+
+    Measured on the board, 7 Dec 2026: max_tokens 80 -> content "" with
+    finish_reason length; max_tokens 100 -> the value. The JSON floor raises a
+    tight cap to 256 (the tools route already raises its own to 800) and leaves
+    a bigger one alone.
+    """
+    tight = {"response_format": {"type": "json_object"}, "max_tokens": 80,
+             "messages": [{"role": "user", "content": "Capitale dell'Italia?"}]}
+    out = R.apply_route_knobs(tight, "assistant")
+    assert out["max_tokens"] == R.JSON_MIN_MAX_TOKENS, out
+    assert out["reasoning_budget_tokens"] == 96, out
+    roomy = {"response_format": {"type": "json_object"}, "max_tokens": 500,
+             "messages": [{"role": "user", "content": "Capitale dell'Italia?"}]}
+    assert R.apply_route_knobs(roomy, "assistant")["max_tokens"] == 500
+
+
+@case
+def an_empty_answer_gets_one_rewrite_and_a_label():
+    payload = _completion("")
+    out, extra = _enforce(payload, repair=('{"capitale": "Roma"}', None))
+    assert json.loads(out["choices"][0]["message"]["content"]) == {"capitale": "Roma"}
+    assert extra.get("X-Json") == "repaired", extra
+
+
+@case
+def an_empty_answer_without_a_rewrite_is_labelled():
+    out, extra = _enforce(_completion(""), repair=(None, None))
+    assert extra.get("X-Json") == "invalid", extra
+
+
+@case
 def an_error_body_passes_through():
     err = {"error": {"message": "boom", "type": "upstream_error"}}
     out, extra = _enforce(err)
