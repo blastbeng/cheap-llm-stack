@@ -435,6 +435,21 @@ CAPABILITY_SYSTEM = (
     "about them in the language of the question: one short bullet per capability, "
     "with what it is for, and never claim a capability that is not in the records. "
     "No preamble, no closing question.")
+# Identity is not a world fact and not a capability record: asked "who are you"
+# the small chat model declares the model it was trained as (measured 7 Dec 2026:
+# "sono un Liquid Foundation Model") and the reasoning tier invents a persona
+# ("sono Leonardo"). The product answers for itself, with a fixed sentence, in the
+# language of the question: no model call, nothing to fabricate.
+SELF_DESCRIPTION = {
+    "it": ("Sono auto, un assistente che gira interamente su un server locale: "
+           "rispondo in streaming, uso strumenti (ricerca web, calcoli esatti, "
+           "file, immagini) quando la domanda li richiede e cito le fonti. Quando "
+           "non posso verificare un fatto, dico che non lo so invece di inventarlo."),
+    "en": ("I am auto, an assistant running entirely on a local server: I answer "
+           "in streaming, use tools (web search, exact maths, files, images) when a "
+           "question needs them, and cite sources. When I cannot verify a fact I "
+           "say I do not know instead of inventing it."),
+}
 INTENTS = {"chitchat", "question", "explain", "code", "math", "translate",
            "summarize", "extract", "shopping", "research", "image", "action"}
 CLASS_ROUTES = {
@@ -2809,11 +2824,21 @@ class Handler(BaseHTTPRequestHandler):
                 body = keep_language(body)
 
             # "What can you do?" is a question about this surface, not about the
-            # world: answer it from the tools the client actually connected.
+            # world: answer it from the tools the client actually connected. Two
+            # meta questions are not about the surface and must not reach the
+            # ledger: identity ("who are you", answered by the product itself)
+            # and a capability question with no tools recognised (nothing to
+            # describe, so the model answers like any other turn).
             if AGENT and POLICY.is_meta(question):
-                return self._synth_ledger(POLICY.capability_items(client_tools),
-                                          question, client_stream, t0, "capability",
-                                          system=CAPABILITY_SYSTEM)
+                identity = POLICY.is_identity(question)
+                surface = [] if identity else POLICY.capability_items(client_tools)
+                if not surface:
+                    text = SELF_DESCRIPTION[POLICY.language(question)]
+                    return self._emit_text("assistant",
+                                           "identity" if identity else "no-surface",
+                                           text, client_stream, t0)
+                return self._synth_ledger(surface, question, client_stream, t0,
+                                          "capability", system=CAPABILITY_SYSTEM)
 
             items = []
             if why == "task":

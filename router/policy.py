@@ -120,7 +120,7 @@ ITALIAN_RE = re.compile(
     r"su|al|alla|puoi|vorrei|grazie|prego|anche|pi[ùu]|questo|questa|quello|"
     r"quella|senza|entro|massimo|migliori|cosa|sai|sai fare|fare|dammi|dimmi|"
     r"serve|posso|devo|usare|utilizzare|funziona|hai|ho|avete|hanno|strumenti|"
-    r"disposizione|potrei|saprei)\b",
+    r"disposizione|potrei|saprei|chi|sei|siamo|siete|chiami)\b",
     re.I,
 )
 
@@ -168,6 +168,22 @@ def is_meta(text: str) -> bool:
     return bool(META_RE.search(text or ""))
 
 
+# "chi sei" is a question about the assistant, not about the tools it has: it
+# used to land on the capability ledger and answer a self-description with tool
+# records (measured 7 Dec 2026: "cosa sei?" -> "capability: answer general
+# questions with no external source"). Identity is answered like any other
+# question, by the model.
+IDENTITY_RE = re.compile(
+    r"\b(chi sei|cosa sei|chi siete|what are you|who are you|what is this model|"
+    r"come ti chiami|what is your name|your capabilities)\b",
+    re.I,
+)
+
+
+def is_identity(text: str) -> bool:
+    return bool(IDENTITY_RE.search(text or ""))
+
+
 def is_action(text: str) -> bool:
     return bool(ACTION_RE.search(text or ""))
 
@@ -187,7 +203,14 @@ def listwise(tools: list) -> list[str]:
 
 
 def capability_items(tools: list) -> list[dict]:
-    """The connected surface as ledger records, for the synthesis turn."""
+    """The connected surface as ledger records, for the synthesis turn.
+
+    Empty when nothing recognisable is connected: the ledger describes the
+    client's tools, so with no tools there is nothing to describe and the
+    question is answered like any other. It used to fall back to a record named
+    "answer general questions with no external source", which the model then
+    quoted back verbatim as the answer (measured 7 Dec 2026).
+    """
     names = listwise(tools)
     short = [n.rsplit("_", 1)[-1] if "_" in n else n for n in names]
     labels = []
@@ -198,7 +221,7 @@ def capability_items(tools: list) -> list[dict]:
             if label not in labels:
                 labels.append(label)
     if not labels:
-        labels = ["answer general questions with no external source"]
+        return []
     items = [{"id": "S%d" % (index + 1), "source": "",
               "text": "capability: %s" % label}
              for index, label in enumerate(labels[:10])]

@@ -76,6 +76,48 @@ def a_local_verb_next_to_a_lookup_still_gets_the_tool_surface():
 
 
 @case
+def identity_is_not_a_capability_question():
+    # "chi sei" used to reach the capability ledger and answer a self-description
+    # with tool records ("capability: answer general questions with no external
+    # source", measured 7 Dec 2026). Identity is answered by the product itself.
+    assert P.is_meta("Chi sei?")
+    assert P.is_identity("Chi sei?")
+    assert P.is_identity("cosa sei?")
+    assert P.is_identity("who are you?")
+    # A capability question is meta but not identity: it keeps the ledger.
+    assert P.is_meta("spiegami cosa sai fare")
+    assert not P.is_identity("spiegami cosa sai fare")
+    assert not P.is_identity("quali tool hai?")
+
+
+@case
+def a_two_word_identity_question_is_italian():
+    # The self-description is written in the language of the question, and this
+    # detector needs two Italian words. "Chi sei?" had none (measured 7 Dec
+    # 2026: an Italian identity question answered in English).
+    assert P.language("Chi sei?") == "it"
+    assert P.language("Cosa sei?") == "it"
+    assert P.language("Who are you?") == "en"
+    assert P.language("What are you?") == "en"
+
+
+@case
+def no_tools_means_no_capability_records():
+    # The ledger describes the surface the client connected. With nothing
+    # connected it is empty, so the turn is answered like any other instead of
+    # quoting an invented "answer general questions" record back at the user.
+    assert P.capability_items([]) == []
+    assert P.capability_items([{"type": "function",
+                                "function": {"name": "unknown_tool"}}]) == []
+    items = P.capability_items([
+        {"type": "function", "function": {"name": "mcp-tools-lite_web_search"}},
+        {"type": "function", "function": {"name": "find_tool"}},
+    ])
+    texts = " ".join(item["text"] for item in items)
+    assert "search the web" in texts and "100+ catalogue tools" in texts
+
+
+@case
 def the_existing_exclusions_still_hold():
     assert not _needs("cosa sai fare?")
     assert not _needs("ciao")
