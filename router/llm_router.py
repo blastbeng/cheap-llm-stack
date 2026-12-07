@@ -931,6 +931,26 @@ def tokenizer_cap(raw: bytes, model: str) -> int | None:
     return None
 
 
+# The tool surface re-embeds the same schemas on every turn: the ~31 MCP
+# blurbs are ~15 k chars of prompt and the embedding model prefills this board
+# at ~28 tok/s on one long text, so the selector paid ~22 s per tool turn
+# (measured 7 Dec 2026) to recompute vectors it had already built on the reply
+# before. An exact-text cache at this chokepoint makes the next turn pay only
+# for the question (nothing at all on a regenerate), covers the routing
+# prototypes and the classifier the same way, and never changes a vector:
+# embeddings are deterministic and the model is resident for the process
+# lifetime. Set ROUTER_EMBED_CACHE=0 to disable it.
+EMBED_CACHE_MAX = int(os.environ.get("ROUTER_EMBED_CACHE", "512"))
+_embed_cache: dict[str, list[float]] = {}
+_embed_lock = threading.Lock()
+
+
+def clear_embed_cache() -> None:
+    """Drop the memoised vectors (tests; never needed by the running router)."""
+    with _embed_lock:
+        _embed_cache.clear()
+
+
 def embed(texts: list[str]) -> list[list[float]]:
     window = BUDGET.CTX.get("embedding-model", BUDGET.CONTEXT_DEFAULT)
     target = window - BUDGET.SAFETY
@@ -948,12 +968,32 @@ def embed(texts: list[str]) -> list[list[float]]:
     if cut:
         log("embed: %d char(s) fitted to the %d-token window (%d text(s))"
             % (cut, window, len(texts)))
-    out = upstream_json(
-        "/v1/embeddings",
-        {"model": "embedding-model", "input": fitted, "encoding_format": "float"},
-        timeout=60,
-    )
-    return [d["embedding"] for d in out["data"]]
+    unique = list(dict.fromkeys(fitted))
+    with _embed_lock:
+        vectors = {t: _embed_cache[t] for t in unique if t in _embed_cache}
+    missing = [t for t in unique if t not in vectors]
+    if missing:
+        out = upstream_json(
+            "/v1/embeddings",
+            {"model": "embedding-model", "input": missing, "encoding_format": "float"},
+            timeout=60,
+        )
+        got = [d["embedding"] for d in out["data"]]
+        if len(got) != len(missing):
+            # Never pair a vector with the wrong text: the caller treats this as
+            # a failed measurement (lexical fallback), not as a result.
+            raise RuntimeError("embedding model returned %d vector(s) for %d input(s)"
+                               % (len(got), len(missing)))
+        vectors.update(zip(missing, got))
+        if EMBED_CACHE_MAX > 0:
+            with _embed_lock:
+                for t in missing:
+                    _embed_cache[t] = vectors[t]
+                while len(_embed_cache) > EMBED_CACHE_MAX:
+                    _embed_cache.pop(next(iter(_embed_cache)))
+    if len(unique) > len(missing):
+        log("embed: %d/%d text(s) from cache" % (len(unique) - len(missing), len(unique)))
+    return [vectors[t] for t in fitted]
 
 
 def fit_embedding_input(value):

@@ -332,6 +332,38 @@ def select_query_is_capped():
             and all(len(b) < G.MAX_QUERY_CHARS for b in seen[0]))
 
 
+def embed_reuses_vectors_for_the_same_text():
+    """The tool surface re-embeds its schemas on every turn.
+
+    Measured on the board, 7 Dec 2026: a 31-schema turn spent 22.1 s in the
+    routing phase, ~21 s of it embedding the same blurbs it had embedded on the
+    reply before. The exact-text cache must serve the second call with no
+    upstream request and send only the new text on the third, keeping
+    duplicates and input order intact.
+    """
+    calls = []
+    real = R.upstream_json
+
+    def fake(path, payload=None, timeout=120.0):
+        calls.append(list(payload["input"]))
+        return {"data": [{"embedding": [float(len(t)), 1.0]}
+                         for t in payload["input"]]}
+
+    R.upstream_json = fake
+    R.clear_embed_cache()
+    try:
+        a = R.embed(["alpha", "beta", "alpha"])
+        b = R.embed(["alpha", "beta"])
+        c = R.embed(["alpha", "gamma"])
+    finally:
+        R.upstream_json = real
+        R.clear_embed_cache()
+    return (a == [[5.0, 1.0], [4.0, 1.0], [5.0, 1.0]]
+            and b == a[:2]
+            and calls == [["alpha", "beta"], ["gamma"]]
+            and c == [[5.0, 1.0], [5.0, 1.0]])
+
+
 def window_limited_target_is_measured():
     """The window-limited tiers are counted, the cap-limited ones are not.
 
@@ -705,6 +737,9 @@ CASES = [
     ("select-query-capped",
      select_query_is_capped,
      True, "the question is clipped to the selector's working budget, marked"),
+    ("embed-text-cache",
+     embed_reuses_vectors_for_the_same_text,
+     True, "the same text is embedded once; a new one is sent alone"),
 
     # --- a proxy prefix is not part of the model id --------------------------
     # `cheap/auto` is what a client with an OpenAI connection prefix sends; the
