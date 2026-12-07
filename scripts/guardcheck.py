@@ -57,6 +57,9 @@ import llm_router as R  # noqa: E402  (path first, then the module under test)
 
 MAYOR = "Chi è il sindaco del comune di Miradolo Terme nel 2026? Se non lo sai, dillo."
 AUTHOR = "Chi ha scritto «Il fu Mattia Pascal»?"
+# Measured on the board, 7 Dec 2026: the classifier's first object said "en"
+# and then corrected itself in prose; the English refusal went out.
+ITALIAN_TIME = "Quanti giorni mancano a Natale 2026?"
 # The `gap` question of the factcheck battery, verbatim. Italian, and the courier it
 # asks for is not in the payload: the answer ends with the deterministic denial line.
 GAP = ("In base ai risultati di ricerca: che giorno della settimana consegnano a Via "
@@ -78,6 +81,39 @@ def _without_classifier(fn):
         return fn()
     finally:
         R.classify = saved
+
+
+def _with_classifier_reply(content, fn):
+    """Run `fn` while the classifier model answers `content` verbatim.
+
+    The only way to pin what a model wrote, including the reply that is not the
+    JSON it was asked for. `classify` caches verdicts, so the cache is cleared
+    around the call.
+    """
+    saved = R.upstream_json
+    R.upstream_json = lambda *args, **kwargs: {
+        "choices": [{"message": {"content": content}}]}
+    R._class_cache.clear()
+    try:
+        return fn()
+    finally:
+        R.upstream_json = saved
+        R._class_cache.clear()
+
+
+def _clock_context_twice():
+    saved = R.CLOCK.ENABLED
+    R.CLOCK.ENABLED = True
+    try:
+        q = "Cosa è successo oggi?"
+        once = R.with_clock_context(
+            {"messages": [{"role": "user", "content": q}]}, q)
+        twice = R.with_clock_context(once, q)
+        return (len(once["messages"]) == 2 and len(twice["messages"]) == 2
+                and twice["messages"][0]["content"].startswith("Current date:"))
+    finally:
+        R.CLOCK.ENABLED = saved
+
 
 TOOLS = [{"type": "function",
           "function": {"name": "t%d" % i, "description": d,
@@ -409,6 +445,40 @@ CASES = [
              "Qui est le maire de Miradolo Terme en 2026 ?")))
          == R.REFUSAL_FALLBACK["en"],
      True, "a French question is not guessed as Italian"),
+
+    # --- a verdict is the whole reply, not its first object -----------------
+    # Measured on the board, 7 Dec 2026: the classifier answered
+    # `{"language": "en"}` and then corrected itself in prose ("Wait, the user
+    # asked in Italian"). The old parser kept the first object, so an Italian
+    # question went out with the English fixed sentence.
+    ("polluted-verdict-italian",
+     lambda: _with_classifier_reply(
+         '{"intent": "question", "language": "en"} Wait, the user asked in Italian.',
+         lambda: R.language_code(ITALIAN_TIME)) == "it",
+     True, "prose after the JSON: the label is a guess, the words are Italian"),
+    ("clean-wrong-verdict-italian",
+     lambda: _with_classifier_reply(
+         '{"intent": "question", "language": "en"}',
+         lambda: R.language_code(ITALIAN_TIME)) == "it",
+     True, "three Italian function words override a contradictory model label"),
+    ("clean-english-verdict",
+     lambda: _with_classifier_reply(
+         '{"intent": "question", "language": "en"}',
+         lambda: R.language_code("What day is it today?")) == "en",
+     True, "an English question keeps the English verdict"),
+    ("prose-is-not-a-verdict",
+     lambda: R._json_object('{"a": 1} Wait, no.'),
+     None, "a JSON object followed by prose is not a verdict"),
+
+    # --- the date is evidence, and it is added once -------------------------
+    ("clock-context-once",
+     lambda: _clock_context_twice(),
+     True, "a relative-time turn gets one date line; a retry does not stack it"),
+    ("clock-context-only-time",
+     lambda: R.with_clock_context(
+         {"messages": [{"role": "user", "content": "Spiega la fotosintesi."}]},
+         "Spiega la fotosintesi.")["messages"][0]["content"] == "Spiega la fotosintesi.",
+     True, "a prompt with no relative time is untouched"),
 
     # --- an answer is not a refusal ----------------------------------------
     ("answer-entity",

@@ -142,6 +142,20 @@ def the_existing_exclusions_still_hold():
     assert not _needs("### Task: generate a title\n### Chat History: ...")
 
 
+@case
+def the_language_guess_covers_a_short_time_question():
+    # Measured on the board, 7 Dec 2026: this sentence carries one listed
+    # function word ("quanti"), so the silent-classifier fallback left it
+    # unknown and an English fixed sentence reached an Italian user. "giorni"
+    # and "mancano" are in the list now, so the timestamped question is Italian
+    # and an English one still is not.
+    assert P.italian_score("Quanti giorni mancano a Natale 2026?") >= 3
+    assert P.language_guess("Quanti giorni mancano a Natale 2026?") == "it"
+    assert P.language_guess("Che giorno era ieri?") == "it"
+    assert P.language_guess("What day is it today?") == ""
+    assert P.language_guess("Quel jour sommes-nous ?") == ""
+
+
 def main() -> int:
     failed = 0
     for fn in CASES:

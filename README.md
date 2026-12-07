@@ -151,7 +151,12 @@ model is not asked to remember facts; it is asked to read the evidence in front 
    actually connected; chit-chat, explanations and rewriting go to a text route
    with the schemas removed; Open WebUI's background jobs (`### Task:` + chat
    transcript: titles, tags, follow-ups) are forwarded untouched, with thinking
-   off, and are never refused.
+   off, and are never refused. A calendar question is answered before any model:
+   the board clock is evidence (`router/clock.py`), not a fact to recall.
+   Measured on the board, 7 Dec 2026, `Che giorno è oggi?` reached the chat tier
+   and answered `2026-02-18`; the deterministic answer is the real date in it/en
+   (0 ms), and a relative-time turn (`oggi`, `this week`) gets the date as one
+   system line. `ROUTER_CLOCK=0` removes both.
 4. **Tool surface** — if the turn really is a tool turn, the router keeps the
    most relevant `ROUTER_TOOLS_MAX` schemas plus any tool already used in the loop.
    31 MCP schemas are 7 640 prompt tokens on this board; dynamic retrieval is reported
@@ -210,7 +215,11 @@ model is not asked to remember facts; it is asked to read the evidence in front 
    (`ROUTER_CLASSIFIER=0`, a timeout while another turn holds the model's only
    slot, or a failure the cache remembers) `policy.language_guess` reads the
    Italian function words deterministically, so an Italian question is still
-   refused in Italian and a French one is not guessed as English. The gate is
+   refused in Italian and a French one is not guessed as English. A label can
+   also be present and wrong: the same day the classifier's first object said
+   `"en"` for `Quanti giorni mancano a Natale 2026?` and then corrected itself in
+   prose — a reply that is not one JSON object is no verdict, and three Italian
+   function words override a contradictory code. The gate is
    narrow on purpose: an action (*"send me…"*), a
    meta question, a translation and a background task are never refused. A role the
    question asks for and no evidence states gets one deterministic closing line
@@ -433,6 +442,8 @@ Everything is an environment variable on `llm-router.service` (defaults in
 | `ROUTER_VERIFY_REPAIR` | `1` | one bounded rewrite when ≥2 claims fail |
 | `ROUTER_STRICT_FACTS` | `1` | deterministic refusal for named entities without evidence |
 | `ROUTER_REFUSAL_MODEL` | `1` | let the RAG model word the refusal (guarded; `0` = the fixed sentence) |
+| `ROUTER_CLOCK` | `1` | deterministic date answer + date context (`0` = model memory only) |
+| `ROUTER_TZ` | local | IANA zone for "today"; the UTC offset is always reported |
 | `ROUTER_TOOLS_DYNAMIC` | `1` | trim the tool surface to the relevant schemas |
 | `ROUTER_TOOLS_MAX` | `4` | schemas kept per request |
 | `ROUTER_MAX_QUERY_CHARS` | `4000` | selector's working budget for the question (marked cut) |
@@ -473,6 +484,7 @@ Board: Orange Pi Zero 3W, kernel 6.18, llama.cpp 1.1.0 (`-fa on`, KV `q8_0`,
 | grounded answers, 7-case battery | `synth` | **6/7** | 9–85 s/call |
 | named entity, no tools | `assistant` | refusal in the question's language (fixed sentence when the model mixes) | 7.3 s median, 12.6 s worst |
 | capability question | `assistant` | answer built from the connected surface | **0 ms** |
+| calendar question | `assistant` | the board date in it/en (`2026-12-07`), no model call | **0 ms** (3 ms median, 26 ms worst) |
 | research plan, fixtures | `agent` | 4–8 hops, constraints respected, Telegram sent | instant (no model) |
 | general question | `assistant` | correct, cited-less | 4–10 s |
 | image + OCR | `vision` | on demand | seconds after load |
@@ -505,6 +517,7 @@ scripts/guardcheck.py                                   # refusal guard (offline
 scripts/wirecheck.py                                    # SSE finish/usage contract (offline)
 scripts/jsoncheck.py                                    # response_format contract (offline)
 scripts/policycheck.py                                  # tool-surface intent gate (offline)
+scripts/clockcheck.py                                   # calendar answers (offline, frozen clock)
 benchmark.sh --all
 ```
 
@@ -522,8 +535,11 @@ staging rule. `guardcheck.py` needs nothing at all: it pins the two predicates
 that decide what a refusal says and the language of every sentence the pipeline
 writes itself — the fixed fallback, the denial of an unstated role, the repair note,
 and the model-written refusal (a bilingual answer is replaced by the sentence in the
-question's language, and the language survives a silent classifier) — so a guard
-regression fails in a second instead of after a three-minute board run.
+question's language, and the language survives a silent classifier or a polluted,
+self-contradicting verdict) — so a guard regression fails in a second instead of
+after a three-minute board run. `clockcheck.py` freezes the calendar and pins the
+date answer, the requested `YYYY-MM-DD` form, the year/leap-day boundaries and the
+relative-time gate; it is the only battery that can fail on a wrong weekday.
 `wirecheck.py` is offline too: it pushes buffered payloads through `_sse_bytes` and
 asserts that the real `finish_reason`, the usage chunk (only when requested) and
 `[DONE]` survive the re-emission. `jsoncheck.py` and `policycheck.py` are the same
@@ -611,6 +627,7 @@ router/research.py        deterministic research/image plans (plan -> calls -> r
 router/extract.py         price / depth / class extraction, product records
 router/files.py           shared-filesystem contract (client path -> /tmp, staging)
 router/budget.py          deterministic prompt budget (fits the body to the window)
+router/clock.py           board clock as evidence (date answer, relative-time context)
 systemd/                  llama-swap, llm-router, update timer, earlyoom args
 scripts/toolcheck.py      9-case tool-calling battery
 scripts/factcheck.py      memory + grounded factuality battery
@@ -622,6 +639,7 @@ scripts/guardcheck.py     refusal-guard battery (markers, entities, fallback lan
 scripts/wirecheck.py      streaming wire battery (finish_reason, usage, [DONE])
 scripts/jsoncheck.py      response_format battery (extraction, repair, schema keys)
 scripts/policycheck.py    tool-surface intent battery (local jobs vs lookups)
+scripts/clockcheck.py     calendar battery (frozen clock, formats, boundaries)
 scripts/configcheck.py    routing-group battery (residency, heavy-tier mutual exclusion)
 scripts/bench_models.py   per-model throughput probe
 install.sh                install, build, download, tune, prune

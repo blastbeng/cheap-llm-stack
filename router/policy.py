@@ -115,12 +115,18 @@ DO_RE = re.compile(
 )
 
 ITALIAN_RE = re.compile(
-    r"\b(il|lo|la|le|gli|che|quale|quanto|quanti|come|dove|perch[ée]|del|della|"
-    r"dei|degli|delle|di|sono|[èe]|non|con|per|una|un|uno|nel|nella|mi|ti|ci|da|"
-    r"su|al|alla|puoi|vorrei|grazie|prego|anche|pi[ùu]|questo|questa|quello|"
-    r"quella|senza|entro|massimo|migliori|cosa|sai|sai fare|fare|dammi|dimmi|"
-    r"serve|posso|devo|usare|utilizzare|funziona|hai|ho|avete|hanno|strumenti|"
-    r"disposizione|potrei|saprei|chi|sei|siamo|siete|chiami)\b",
+    r"\b(il|lo|la|le|gli|che|quale|quanto|quanti|quanta|quante|come|dove|perch[ée]|"
+    r"del|della|dei|degli|delle|di|sono|[èe]|non|con|per|una|un|uno|nel|nella|"
+    r"mi|ti|ci|da|su|al|alla|puoi|vorrei|grazie|prego|anche|pi[ùu]|questo|questa|"
+    r"quello|quella|questi|queste|quelli|quelle|senza|entro|massimo|migliori|"
+    r"cosa|sai|sai fare|fare|dammi|dimmi|serve|posso|devo|usare|utilizzare|"
+    r"funziona|hai|ho|avete|hanno|strumenti|disposizione|potrei|saprei|chi|sei|"
+    r"siamo|siete|chiami|quando|adesso|dopo|prima|ancora|sempre|mai|molto|molta|"
+    r"molti|molte|poco|poca|pochi|poche|troppo|quindi|allora|mentre|durante|ogni|"
+    r"tutto|tutta|tutti|tutte|altro|altra|altri|altre|stesso|stessa|cos[ìi]|gi[àa]|"
+    r"noi|voi|loro|lui|lei|mio|mia|tuo|tua|suo|sua|per[òo]|invece|giorno|giorni|"
+    r"oggi|ieri|domani|settimana|settimane|mese|mesi|anno|anni|ora|ore|minuti|"
+    r"minuto|manca|mancano)\b",
     re.I,
 )
 
@@ -156,6 +162,16 @@ CAPABILITIES = (
 )
 
 
+def italian_score(text: str) -> int:
+    """How many Italian function words `text` carries (the deterministic hint).
+
+    2 is the bar for `language_guess` (the classifier is silent); 3 is the bar
+    for overriding a classifier label that contradicts the text, which is a
+    stronger claim and needs a stronger signal.
+    """
+    return len(ITALIAN_RE.findall(text or ""))
+
+
 def language_guess(text: str) -> str:
     """'it' when the text is unmistakably Italian, '' when it is not.
 
@@ -171,7 +187,7 @@ def language_guess(text: str) -> str:
     7 Dec 2026, with the classifier silent: `language_code` returned '' and an
     Italian factual question was refused with the English sentence.
     """
-    return "it" if len(ITALIAN_RE.findall(text or "")) >= 2 else ""
+    return "it" if italian_score(text) >= 2 else ""
 
 
 def language(text: str) -> str:

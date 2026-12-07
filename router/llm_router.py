@@ -85,6 +85,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import budget as BUDGET
+import clock as CLOCK
 import files as FILES
 import grounding as G
 import metatools as MT
@@ -473,14 +474,24 @@ _class_lock = threading.Lock()
 
 
 def _json_object(text: str):
-    """The first JSON object in a model reply, or None."""
+    """The model's verdict, only when the whole reply is one JSON object.
+
+    A classifier that appends "Wait, the user asked in Italian..." after its JSON
+    has told us it is unsure; the first object is then a guess, not a verdict.
+    Measured on the board, 7 Dec 2026: `Quanti giorni mancano a Natale 2026?` got
+    `{"language": "en"}` followed by a prose self-correction, and the English
+    label sent an English refusal to an Italian user. Only a reply that is
+    exactly one object (optionally in one fence) is a verdict; anything else
+    leaves `classify` with None, which is a supported state.
+    """
     text = (text or "").strip()
-    start = text.find("{")
-    end = text.rfind("}")
-    if start < 0 or end <= start:
+    if not text:
         return None
+    fence = re.fullmatch(r"```[A-Za-z]*\s*(.*?)\s*```", text, re.S)
+    if fence:
+        text = fence.group(1).strip()
     try:
-        value = json.loads(text[start:end + 1])
+        value = json.loads(text)
     except Exception:
         return None
     return value if isinstance(value, dict) else None
@@ -546,9 +557,19 @@ def language_code(question: str) -> str:
     refused with the English fallback. `grounding.line_language` already guesses
     it/en from the question for the denial and caveat lines; this is the same
     fallback for the refusal, from the one deterministic hint in `policy`.
+
+    A label can also be wrong while being present: measured on the board, the
+    same day, `Quanti giorni mancano a Natale 2026?` was labelled `"en"` by the
+    classifier's first object, which then corrected itself in prose. A confident
+    Italian score (three function words) overrides a contradictory code, because
+    the sentences the pipeline writes cannot follow a guess.
     """
     code = str((classify(question) or {}).get("language") or "").strip().lower()
     code = code.split("-")[0].split("_")[0]
+    if code == "it":
+        return "it"
+    if POLICY.italian_score(question) >= 3:
+        return "it"
     return code or POLICY.language_guess(question)
 
 
@@ -1251,6 +1272,24 @@ def keep_language(body: dict) -> dict:
     if any(isinstance(m, dict) and m.get("role") == "system" for m in msgs):
         return body
     body["messages"] = [{"role": "system", "content": LANG_HINT}] + msgs
+    return body
+
+
+def with_clock_context(body: dict, question: str) -> dict:
+    """Give a relative-time turn the board's date, once.
+
+    "Cosa è successo oggi?" is not a calendar question (that is answered directly
+    by `clock.answer`), but its answer still depends on which day "today" is.
+    The line is a system message, prepended so the small templates see it before
+    the user turn; it is idempotent, because a retry must not stack two dates.
+    """
+    if not CLOCK.ENABLED or not CLOCK.is_time_question(question):
+        return body
+    msgs = list(body.get("messages") or [])
+    if msgs and isinstance(msgs[0], dict) \
+            and str(msgs[0].get("content") or "").startswith("Current date:"):
+        return body
+    body["messages"] = [{"role": "system", "content": CLOCK.context_line()}] + msgs
     return body
 
 
@@ -2876,6 +2915,18 @@ class Handler(BaseHTTPRequestHandler):
             msgs = body.get("messages") or []
             question = last_user_text(msgs)
             client_stream = bool(body.get("stream")) or self._json_stream
+            # The board clock is evidence, not a model's memory: a calendar
+            # question is answered here (it/en, 0 ms) instead of letting a 1.7B
+            # recall a date it cannot know. Measured 7 Dec 2026: the chat tier
+            # answered "2026-02-18" for "Che giorno è oggi?". A loop in flight,
+            # an image turn, a background job and a JSON request keep their path.
+            if CLOCK.ENABLED and not self._json_wants \
+                    and not POLICY.is_task_prompt(question) \
+                    and not has_tool_history(msgs) and not has_image(msgs):
+                clock_text = CLOCK.answer(question)
+                if clock_text:
+                    return self._emit_text("assistant", "clock", clock_text,
+                                           client_stream, t0)
             client_tools = list(body.get("tools") or [])
             forced_name = None
             # Agent plans run before any model: research over shops ("find the
@@ -2972,6 +3023,10 @@ class Handler(BaseHTTPRequestHandler):
                 body = add_stop_markers(normalize_reasoning(body))
             if route == "fast":
                 body = keep_language(body)
+            # A turn whose answer depends on "today" gets the board date as a
+            # system line; the calendar answer itself was handled above.
+            if CLOCK.ENABLED and why != "task":
+                body = with_clock_context(body, question)
 
             # "What can you do?" is a question about this surface, not about the
             # world: answer it from the tools the client actually connected. Two
