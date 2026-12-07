@@ -201,8 +201,12 @@ def the_cut_names_its_real_reason():
     dense = ("Fattura elettronica del 03/12/2026, fornitore Energia Verde Srl, "
              "partita IVA 01234567890, totale documento 118,75 euro. ") * 20
     def body():
-        return {"messages": [{"role": "user", "content": dense + " domanda %d" % i}
-                             for i in range(6)]}
+        # Real history: a question, the answer that came back, the next question.
+        msgs = []
+        for i in range(6):
+            msgs.append({"role": "user", "content": dense + " domanda %d" % i})
+            msgs.append({"role": "assistant", "content": "risposta %d" % i})
+        return {"messages": msgs}
 
     def note(rep_body):
         found = [m.get("content") or "" for m in rep_body["messages"]
@@ -228,6 +232,33 @@ def the_cut_names_its_real_reason():
     assert "tokenizer count" in tight.line(), tight.line()
     assert "own tokenizer" in note(measured), note(measured)
     assert "latency budget" not in note(measured), note(measured)
+
+
+@case
+def a_router_instruction_is_not_a_new_turn():
+    # Measured on the board, 7 Dec 2026: a `response_format` request gets
+    # `JSON_NOTE` appended as a second user message (llm_router), and the
+    # ladder read that as "an earlier turn" — it dropped the 44 157-char
+    # invoice and kept the instruction, so a 350M answered about the note.
+    # Two adjacent user messages are one turn; the question is never the
+    # thing that gets dropped first.
+    para = ("Fattura elettronica numero 0042 del 03/12/2026 - Fornitore Energia "
+            "Verde Srl, via del Ponte 18, partita IVA 01234567890, codice "
+            "destinatario ABC1234. Totale documento 118,75 euro. ")
+    note = ("Reply with one valid JSON value only: no markdown fences, no prose. "
+            "If the request names a shape, use exactly its keys.")
+    paste = (para * 300)[:44157]
+    body = {"messages": [{"role": "user", "content": paste},
+                         {"role": "user", "content": note}]}
+    rep = B.fit(body, 4096, "extract")
+    assert rep is not None and rep.dropped == 0 and rep.truncated == 1, rep.line()
+    assert len(body["messages"]) == 2, [m.get("role") for m in body["messages"]]
+    assert body["messages"][1]["content"] == note, "the instruction must be intact"
+    first = body["messages"][0]["content"]
+    assert "prompt budget" in first, first[-200:]
+    assert first.rstrip().endswith(paste[-60:]), first[-120:]
+    assert not any(m.get("role") == "system" for m in body["messages"]), \
+        "nothing was dropped, so nothing is noted"
 
 
 @case

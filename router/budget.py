@@ -383,13 +383,22 @@ def _split(messages: list) -> tuple[list, list]:
     """Split into a leading head (system turns) and turns.
 
     A turn starts at a `user` message and carries everything up to the next one.
+    Two user messages in a row are ONE turn: the router appends its JSON
+    instruction that way (llm_router.JSON_NOTE), and a turn boundary there lets
+    the compaction ladder drop the data the instruction is about. Measured on
+    the board, 7 Dec 2026: a 44 157-char invoice paste was dropped and the
+    extract model answered about the note instead of the invoice.
     """
     head: list = []
     turns: list = []
     for m in messages:
         role = m.get("role") if isinstance(m, dict) else ""
         if role == "user":
-            turns.append([m])
+            last = turns[-1][-1] if turns and turns[-1] else None
+            if isinstance(last, dict) and last.get("role") == "user":
+                turns[-1].append(m)
+            else:
+                turns.append([m])
         elif turns:
             turns[-1].append(m)
         else:
@@ -571,11 +580,15 @@ def fit(body: dict, ctx: int | None = None, tier: str = "",
 
     # 7. everything but the current exchange. A prompt that still does not fit
     #    can only be a schema block bigger than the window, and that is reported
-    #    instead of being hidden.
-    if not report.fits:
+    #    instead of being hidden. `fits()` is asked again — `report.fits` is the
+    #    value from before the cuts — and a note is only written when a turn was
+    #    really dropped (measured on the board, 7 Dec 2026: the stale flag put
+    #    "1 earlier turn(s) removed" in front of a body where nothing was).
+    if not fits():
         while _drop_oldest_exchange(current, keep_last=1):
             report.dropped += 1
-        note = note_for(max(1, report.dropped))
+        if report.dropped:
+            note = note_for(report.dropped)
         fits()
     return _done(body, report)
 
