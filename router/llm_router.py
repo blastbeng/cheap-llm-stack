@@ -532,14 +532,24 @@ def route_for(verdict) -> str:
 
 
 def language_code(question: str) -> str:
-    """The classifier's ISO code for the question, '' when it named nothing.
+    """The question's ISO code: the classifier's, or the deterministic guess.
 
     The fixed sentences of the pipeline (the refusal, the denial of an unstated
     role, the verification note) are keyed by code, so they need the code and not
     the English name. Same cache as `answer_language`: no extra model call.
+
+    The classifier is a model call and it can name nothing: ROUTER_CLASSIFIER=0,
+    a timeout while another turn holds the model's only slot, or a failure the
+    cache remembers for its TTL. The language of a sentence the machine writes
+    must not disappear with it — measured on the board, 7 Dec 2026, with the
+    classifier silent, an Italian factual question fell through to '' and was
+    refused with the English fallback. `grounding.line_language` already guesses
+    it/en from the question for the denial and caveat lines; this is the same
+    fallback for the refusal, from the one deterministic hint in `policy`.
     """
     code = str((classify(question) or {}).get("language") or "").strip().lower()
-    return code.split("-")[0].split("_")[0]
+    code = code.split("-")[0].split("_")[0]
+    return code or POLICY.language_guess(question)
 
 
 def answer_language(question: str) -> str:

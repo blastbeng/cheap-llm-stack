@@ -205,8 +205,13 @@ model is not asked to remember facts; it is asked to read the evidence in front 
    verify it because no search results or documents were provided…"* — so an
    Italian user read two languages in one refusal, three runs out of three. A
    refusal dominated by the other language, or mixed by both, is replaced; a
-   borrowed name, a URL or an unknown code is never judged. The gate is narrow on
-   purpose: an action (*"send me…"*), a
+   borrowed name, a URL or an unknown code is never judged. The code itself does
+   not depend on the classifier being available: when it names nothing
+   (`ROUTER_CLASSIFIER=0`, a timeout while another turn holds the model's only
+   slot, or a failure the cache remembers) `policy.language_guess` reads the
+   Italian function words deterministically, so an Italian question is still
+   refused in Italian and a French one is not guessed as English. The gate is
+   narrow on purpose: an action (*"send me…"*), a
    meta question, a translation and a background task are never refused. A role the
    question asks for and no evidence states gets one deterministic closing line
    (*"Nei risultati non è indicato: corriere."*) — the verifier just proved the
@@ -517,8 +522,8 @@ staging rule. `guardcheck.py` needs nothing at all: it pins the two predicates
 that decide what a refusal says and the language of every sentence the pipeline
 writes itself — the fixed fallback, the denial of an unstated role, the repair note,
 and the model-written refusal (a bilingual answer is replaced by the sentence in the
-question's language) — so a guard regression fails in a second instead of after a
-three-minute board run.
+question's language, and the language survives a silent classifier) — so a guard
+regression fails in a second instead of after a three-minute board run.
 `wirecheck.py` is offline too: it pushes buffered payloads through `_sse_bytes` and
 asserts that the real `finish_reason`, the usage chunk (only when requested) and
 `[DONE]` survive the re-emission. `jsoncheck.py` and `policycheck.py` are the same

@@ -64,6 +64,21 @@ GAP = ("In base ai risultati di ricerca: che giorno della settimana consegnano a
 GAP_EN = ("Based on the search results: which courier delivers to Via Garzia 11 on "
           "Tuesdays?")
 
+
+def _without_classifier(fn):
+    """Run `fn` while `classify` names nothing, as when the classifier is down.
+
+    `ROUTER_CLASSIFIER=0` is a supported mode, and a timeout or a cached failure
+    leaves the same hole: the model call that names the language answered
+    nothing. The fixed sentences must not change language because of it.
+    """
+    saved = R.classify
+    R.classify = lambda question: None
+    try:
+        return fn()
+    finally:
+        R.classify = saved
+
 TOOLS = [{"type": "function",
           "function": {"name": "t%d" % i, "description": d,
                        "parameters": {"type": "object",
@@ -371,6 +386,29 @@ CASES = [
          "and the user can enable web search (or repeat the question with a source) "
          "to get an answer with citations.", MAYOR, "en"),
      False, "the same bilingual sentence is mixed in either direction"),
+
+    # --- the classifier is silent, the language is not --------------------
+    # `language_code` reads the classifier, and the classifier is a model call:
+    # with ROUTER_CLASSIFIER=0, or after a timeout that the cache remembers, it
+    # names nothing. Measured on the board, 7 Dec 2026: `language_code` was ''
+    # and an Italian factual question went out with the English fixed sentence.
+    ("silent-classifier-italian",
+     lambda: _without_classifier(
+         lambda: R.refusal_fallback(R.language_code(MAYOR)))
+         == R.REFUSAL_FALLBACK["it"],
+     True, "no classifier: the Italian question is still refused in Italian"),
+    ("silent-classifier-english",
+     lambda: _without_classifier(
+         lambda: R.refusal_fallback(R.language_code(
+             "Who is the mayor of Miradolo Terme in 2026?")))
+         == R.REFUSAL_FALLBACK["en"],
+     True, "no classifier: English keeps the English default"),
+    ("silent-classifier-french",
+     lambda: _without_classifier(
+         lambda: R.refusal_fallback(R.language_code(
+             "Qui est le maire de Miradolo Terme en 2026 ?")))
+         == R.REFUSAL_FALLBACK["en"],
+     True, "a French question is not guessed as Italian"),
 
     # --- an answer is not a refusal ----------------------------------------
     ("answer-entity",

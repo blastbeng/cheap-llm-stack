@@ -102,6 +102,23 @@ def a_two_word_identity_question_is_italian():
 
 
 @case
+def the_language_guess_never_invents_english():
+    # `language_guess` is the fallback the router uses when the classifier names
+    # no code (ROUTER_CLASSIFIER=0, a timeout, a cached failure). It detects
+    # Italian and leaves everything else unknown, so a French or German question
+    # is not relabelled English — the fixed-sentence tables only carry it/en.
+    mayor = "Chi è il sindaco del comune di Miradolo Terme nel 2026?"
+    assert P.language_guess(mayor) == "it"
+    assert P.language_guess("Who is the mayor of Miradolo Terme in 2026?") == ""
+    assert P.language_guess("Qui est le maire de Miradolo Terme en 2026 ?") == ""
+    assert P.language_guess("Wer ist der Bürgermeister von Miradolo Terme?") == ""
+    # `language` keeps its English default, which is what the identity sentence
+    # needs for every language it does not know.
+    assert P.language(mayor) == "it"
+    assert P.language("Who is the mayor?") == "en"
+
+
+@case
 def no_tools_means_no_capability_records():
     # The ledger describes the surface the client connected. With nothing
     # connected it is empty, so the turn is answered like any other instead of

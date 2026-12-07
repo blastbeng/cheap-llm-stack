@@ -156,8 +156,26 @@ CAPABILITIES = (
 )
 
 
+def language_guess(text: str) -> str:
+    """'it' when the text is unmistakably Italian, '' when it is not.
+
+    The deterministic answer to "which language is this question", for the
+    sentences the pipeline writes itself. It is deliberately asymmetric: two
+    Italian function words are the bar, and *not* Italian is left unknown
+    instead of being guessed as English, because a French or German question is
+    not an English one and the fixed-sentence tables only carry it/en.
+
+    The classifier that normally names the language is a model call; when it is
+    unavailable (ROUTER_CLASSIFIER=0, a timeout, or a cached failure) this is
+    the fallback that keeps an Italian refusal Italian. Measured on the board,
+    7 Dec 2026, with the classifier silent: `language_code` returned '' and an
+    Italian factual question was refused with the English sentence.
+    """
+    return "it" if len(ITALIAN_RE.findall(text or "")) >= 2 else ""
+
+
 def language(text: str) -> str:
-    return "it" if len(ITALIAN_RE.findall(text or "")) >= 2 else "en"
+    return language_guess(text) or "en"
 
 
 def is_task_prompt(text: str) -> bool:
