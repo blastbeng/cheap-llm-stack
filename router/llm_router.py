@@ -665,6 +665,22 @@ REASON_RE = re.compile(
 TRANSLATE_RE = re.compile(r"\b(translate|traduci|traduzione|in inglese|in italiano)\b", re.IGNORECASE)
 SUMMARY_RE = re.compile(r"\b(summar(y|ize|ise)|tl;?dr|riassum(i|ere|to)|sintesi)\b", re.IGNORECASE)
 EXTRACT_RE = re.compile(r"\b(estrai|estrarre|extract|in json|json con|schema|campi)\b", re.IGNORECASE)
+# "JSON" in a request is an output format far more often than an extraction task:
+# "rispondi solo con un oggetto JSON con le chiavi capitale e paese per l'Italia"
+# is a closed-book question that wants a JSON answer. The 350M extractor has no
+# world knowledge, so routing it there is a wrong answer, not a slower one —
+# measured on the board, 7 Dec 2026: that prompt came back
+# {"lingua": "Italiano", "periodo": "Renaissance", "contesto": ...} in 42 s
+# (cold load of `extract` included), while `chat`/`rag` answered
+# {"capitale": "Roma", "paese": "Italia"} in 10-14 s. The extractor is used only
+# when the turn carries the text to extract from: a long last user message, or a
+# phrase that points at one.
+EXTRACT_SOURCE_RE = re.compile(
+    r"\b(questo testo|dal testo|dai dati|seguente|qui sotto|sotto riportat\w*"
+    r"|this text|from the text|following text|below|given text|dataset)\b",
+    re.IGNORECASE,
+)
+EXTRACT_SOURCE_CHARS = 400
 OCR_RE = re.compile(
     r"\b(ocr|screenshot|receipt|invoice|scanned|scan\b|table|spreadsheet|csv|form\b|document"
     r"|scontrino|ricevuta|fattura|tabella|foglio|modulo|documento"
@@ -2312,6 +2328,17 @@ def decide(body: dict, headers, client_ip: str) -> tuple[str, str]:
     return route, reason
 
 
+def extraction_has_source(ask: str) -> bool:
+    """True when the last user turn carries text to extract fields from.
+
+    A short "json con le chiavi ..." is an answer request in JSON format, not an
+    extraction: the 350M specialist invents the keys when there is nothing in
+    the prompt to read (see EXTRACT_SOURCE_RE above). Long input is a document.
+    """
+    ask = ask or ""
+    return len(ask) > EXTRACT_SOURCE_CHARS or bool(EXTRACT_SOURCE_RE.search(ask))
+
+
 def _decide_cold(msgs: list[dict], text: str, body: dict) -> tuple[str, str]:
     low = text.lower().strip()
     words = len(low.split())
@@ -2345,8 +2372,11 @@ def _decide_cold(msgs: list[dict], text: str, body: dict) -> tuple[str, str]:
     if REASON_RE.search(text) and (words > 18 or len(text) > 160):
         return "reason", "reasoning"
 
-    # 4. schema-shaped extraction -> the 350M specialist (42 tok/s, on demand)
-    if EXTRACT_RE.search(text) and not has_image(msgs) and "json" in text.lower():
+    # 4. schema-shaped extraction -> the 350M specialist (42 tok/s, on demand),
+    #    but only when the turn carries the text to extract from. A JSON output
+    #    format on a question is answered by a model that has world knowledge.
+    if (EXTRACT_RE.search(text) and not has_image(msgs) and "json" in text.lower()
+            and extraction_has_source(ask)):
         return "extract", "extract-json"
 
     # 4b. summarization of a long input
@@ -2380,6 +2410,11 @@ def _decide_cold(msgs: list[dict], text: str, body: dict) -> tuple[str, str]:
     #    the classifier is for. Cached per question, so a session pays ~3 s once.
     verdict = classify(ask)
     route = route_for(verdict)
+    if route == "extract" and not extraction_has_source(ask):
+        # Same rule as step 4 for the classifier's reading: intent `extract` with
+        # no document in the turn is a request for a JSON answer, and a 350M
+        # extractor would invent the fields.
+        route = "assistant"
     if route:
         return route, "llm:%s/%s" % (verdict.get("intent"),
                                      verdict.get("complexity") or "-")
@@ -2717,13 +2752,22 @@ class Handler(BaseHTTPRequestHandler):
                 body.pop("tools", None)
                 body.pop("tool_choice", None)
             route, why = decide(body, self.headers, self.address_string())
-            if self._json_wants and route == "fast":
+            if self._json_wants and route in ("fast", "extract") \
+                    and not extraction_has_source(question):
                 # A document request is not small talk. The classifier reads a
                 # JSON instruction with no question mark as chitchat/low, and the
                 # fast prompt answered {"chiave": "Italia", "paese": "Italy"}
                 # while the assistant turn answered the same object correctly
                 # (measured through Open WebUI, 6 Dec 2026).
-                log("json: fast -> assistant (a document is not chitchat)")
+                #
+                # `extract` is the same mistake one tier down, and here is the
+                # choke point that also covers a sticky session pinned there by a
+                # previous extraction: a JSON answer with no document to read is
+                # answered by the assistant route, with the JSON contract intact.
+                log("json: %s -> assistant (%s)" % (
+                    route,
+                    "a document is not chitchat" if route == "fast"
+                    else "a JSON answer has no document to read"))
                 route, why = "assistant", "json"
             model = ROUTE_MODEL.get(route, ROUTE_MODEL["assistant"])
             body["model"] = model

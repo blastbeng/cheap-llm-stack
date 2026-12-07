@@ -281,6 +281,16 @@ and a failure is labelled `X-Json: invalid` instead of being sent as if it were
 JSON. `json_schema` is checked on validity plus its top-level `required` list
 (the router is stdlib-only). `scripts/jsoncheck.py` pins it offline.
 
+The `extract` tier is not part of that path. A short "json con le chiavi …" is a
+JSON **output format**, not an extraction, and the 350M specialist has no world
+knowledge: measured on the board, 7 Dec 2026, "rispondi solo con un oggetto JSON
+con le chiavi capitale e paese per l'Italia" was answered by `extract` (after a
+30 s cold load) with `{"lingua": "Italiano", "periodo": "Renaissance", …}` — the
+asked keys were never produced, while `chat` returned `{"capitale": "Roma",
+"paese": "Italia"}` in 9.6 s. Only a turn that carries the text to read (a last
+user message over 400 chars, or one that points at it: "questo testo", "dal
+testo", "seguente", "this text") goes to the extractor.
+
 The tool surface follows intent, not availability: Open WebUI attaches its MCP
 schemas to every message, so the router drops them for prompts answered from the
 text itself — counting, arithmetic whose operands are given, reformatting,

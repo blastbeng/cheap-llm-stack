@@ -209,6 +209,41 @@ def a_missing_required_key_triggers_the_repair():
 
 
 @case
+def a_json_answer_is_not_routed_to_the_extractor():
+    """A JSON output format is not an extraction task.
+
+    Measured on the board, 7 Dec 2026: this exact prompt matched "json con" in
+    EXTRACT_RE, went to the 350M `extract` tier after a 30 s cold load, and came
+    back as {"lingua": "Italiano", "periodo": "Renaissance", ...} — the asked
+    keys were never produced, and X-Json reported `repaired` because the value
+    was valid JSON. `chat` answered {"capitale": "Roma", "paese": "Italia"}.
+    """
+    ask = ("Rispondi solo con un oggetto JSON con le chiavi capitale e paese "
+           "per l'Italia.")
+    msgs = [{"role": "user", "content": ask}]
+    body = {"response_format": {"type": "json_object"}, "messages": msgs}
+    assert not R.extraction_has_source(ask)
+    saved, R.CLASSIFIER = R.CLASSIFIER, False
+    try:
+        route, why = R._decide_cold(msgs, ask, body)
+    finally:
+        R.CLASSIFIER = saved
+    assert route != "extract", (route, why)
+
+
+@case
+def an_extraction_with_the_text_still_reaches_the_specialist():
+    doc = ("Mario Rossi, nato a Vattelapesca il 3 marzo 1970, residente in via "
+           "dei Mille 12, codice fiscale RSSMRA70C03L219X. ") * 6
+    ask = "Estrai i campi da questo testo e rispondi in JSON.\n\n" + doc
+    msgs = [{"role": "user", "content": ask}]
+    body = {"response_format": {"type": "json_object"}, "messages": msgs}
+    assert R.extraction_has_source(ask)
+    route, why = R._decide_cold(msgs, ask, body)
+    assert (route, why) == ("extract", "extract-json"), (route, why)
+
+
+@case
 def an_error_body_passes_through():
     err = {"error": {"message": "boom", "type": "upstream_error"}}
     out, extra = _enforce(err)
