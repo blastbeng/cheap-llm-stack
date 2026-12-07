@@ -13,7 +13,10 @@ from becoming a swap storm on a 12 GB machine:
   * a model with `ttl: 0` (meant to stay resident) sits in a group that is
     `persistent: true`, so another group can never evict it;
   * the two heavy on-demand tiers - `deep` and `vision` - share one group with
-    `swap: true`, so loading one evicts the other.
+    `swap: true`, so loading one evicts the other;
+  * the systemd unit keeps `ROUTER_DEEP_TIER=0`: with the 16k windows the
+    resident core set is a measured 8.6 GB and the 4B tier does not fit beside
+    it (measured 7 Dec 2026: zram 100 %, earlyoom SIGTERMed deep).
 
 The last case is the regression. Measured on the board, 6 Dec 2026: `deep` sat
 in llama-swap's implicit `(default)` group, which is `exclusive: true`, and
@@ -36,6 +39,8 @@ import os
 import sys
 
 CONFIG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "config.yaml")
+UNIT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "systemd",
+                    "llm-router.service")
 
 
 def _strip_comment(line: str) -> str:
@@ -176,12 +181,27 @@ def cases(models: dict, groups: dict):
         assert groups[gid]["persistent"], "the embedding model's group must be persistent"
         assert not groups[gid]["swap"], "the embedding model's group must keep all members loaded"
 
+    def unit_does_not_load_a_tier_that_cannot_fit():
+        # Measured on the board, 7 Dec 2026: with the 16k windows the resident
+        # core set is 8.6 GB committed and the 4B `deep` tier reached 3.6 GB.
+        # Loading it drove zram to 100 % (MemAvailable 422 MB) and earlyoom
+        # SIGTERMed deep. The unit must keep it off until >=2 GB are freed.
+        with open(UNIT, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+        enabled = [ln.strip() for ln in lines
+                   if ln.strip().startswith("Environment=ROUTER_DEEP_TIER=")
+                   and ln.strip() != "Environment=ROUTER_DEEP_TIER=0"]
+        assert not enabled, (
+            "systemd enables the deep tier, but core+deep does not fit in 12 GB: %r"
+            % enabled)
+
     return [
         ("model_in_at_most_one_group", no_duplicate_membership, ""),
         ("resident_models_are_persistent", resident_models_are_persistent, ""),
         ("persistent_members_never_ttl_out", persistent_members_never_ttl_out, ""),
         ("deep_and_vision_swap_each_other", heavy_tiers_share_a_swapping_group, ""),
         ("embedding_group_is_persistent", core_is_persistent_and_not_swapping, ""),
+        ("deep_tier_stays_off", unit_does_not_load_a_tier_that_cannot_fit, ""),
     ]
 
 

@@ -50,13 +50,16 @@ curl/agents─┘    │  · dynamic tool surface (top-k schemas)       │
                   0.6B      1.7B     1.2B-T   1.7B     (on demand)
 ```
 
-`core` group (always resident): embedding + fast + tool + rag + extract = **3.8 GB**.
-`deep` and `vision` share the non-resident `heavy` group and are **mutually
-exclusive**: loading one evicts the other, so the peak is core + one heavy tier,
-never both. Measured 6 Dec 2026, when they could coexist: core 4.4 GB + deep
-3.2 GB + vision 2.4 GB filled the 5.9 GB zram swap, MemAvailable fell to 120 MB
-and the board stopped answering SSH until llama-swap was stopped. The rest of
-the 12 GB is page cache and KV.
+`core` group (always resident): embedding + fast + tool + rag + extract. Those
+GGUF files are **3.8 GB**, but with the 16k windows the group's *committed*
+memory is **8.6 GB** (RSS + swap, measured 7 Dec 2026: chat 2.2, rag 3.1,
+tool 1.5, embedding 1.4, extract 0.5) — KV cache and compute buffers are real,
+not page cache. `vision` (~2.4 GB) still loads on top of that and fits. `deep`
+does not: it reached 3.6 GB, drove zram to 100 % (swap free 25 MB,
+MemAvailable 422 MB) and earlyoom killed it after ~2 minutes, so
+`ROUTER_DEEP_TIER=0` and `auto` never selects it (`model: deep` is re-homed to
+`rag`). `deep` and `vision` still share the `heavy` group so they can never be
+resident together. Turning `deep` back on needs **>=2 GB freed from core first**.
 
 ---
 
@@ -69,7 +72,7 @@ the 12 GB is page cache and KV.
 | `tool` | LFM2-1.2B-Tool Q4_0 | 0.66 GB | 14 tok/s | 87 tok/s | emits one native tool call, non-thinking |
 | `rag` | Qwen3-1.7B Q4_K_M | 1.22 GB | 7.3 tok/s | 30 tok/s | synthesis from the evidence pack; the reasoning tier, thinking on for `reason` turns |
 | `extract` | LFM2-350M-Extract Q4_0 | 0.21 GB | 42 tok/s | 278 tok/s | schema-shaped JSON extraction |
-| `deep` | Qwen3-4B-Instruct-2507 Q4_K_M | 2.38 GB | 3.4 tok/s | 12 tok/s | precision tier, on demand: a long reasoning turn with no tools and no image, or `model: deep` |
+| `deep` | Qwen3-4B-Instruct-2507 Q4_K_M | 2.38 GB | 3.4 tok/s | 12 tok/s | opt-in precision tier: **not reachable on this board** (`ROUTER_DEEP_TIER=0`) — 8.6 GB core + 3.6 GB deep exhausts zram; `model: deep` is re-homed to `rag` |
 | `vision` | LFM3-VL-2B + mmproj | 1.25 GB | — | — | images, OCR, screenshots |
 
 Every model answers to exactly one id: llama-swap carries no `aliases:` entries,
@@ -85,12 +88,14 @@ is just never listed. A client can also send the router's *route* names —
 `reason`/`synth` → `rag`, `tools` → `tool`, `extract` → `extract`, `vision`/
 `vision-docs` → `vision`, `deep` → `deep`, `embedding` → `embedding-model` — plus
 the magic `auto`; the router resolves a route to its model and that route's
-sampling knobs before the request reaches llama-swap. Every llama-swap model is
-reachable that way, and `auto` reaches all of them by itself: `chat` for a short
-turn, `tool` when a call is needed, `rag` for synthesis or reasoning, `deep` for a
-long reasoning question with no tools and no image, `extract` for schema-shaped
-JSON, `vision` when the turn carries a picture, `embedding-model` for
-`/v1/embeddings`.
+sampling knobs before the request reaches llama-swap. One exception: `deep` is
+turned off on this board (`ROUTER_DEEP_TIER=0`): `auto` never selects it, and an
+explicit `model: deep` is re-homed to `rag` rather than loading a tier that does
+not fit.
+Otherwise `auto` reaches every tier by itself: `chat` for a short turn, `tool`
+when a call is needed, `rag` for synthesis or reasoning, `extract` for
+schema-shaped JSON, `vision` when the turn carries a picture, `embedding-model`
+for `/v1/embeddings`.
 
 Prefill in that table is a **short-prompt** figure. The cost per token rises with
 the context (LFM3 is a tri-hybrid backbone), so the number that matters for a

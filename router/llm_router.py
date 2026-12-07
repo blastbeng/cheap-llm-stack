@@ -3092,7 +3092,19 @@ class Handler(BaseHTTPRequestHandler):
                     return self._forward(json.dumps(body).encode(), path, model, "tools",
                                          "tools-on-tiny", 0.0,
                                          body.get("reasoning_budget_tokens"), allowed)
+                by = "client-route"
                 route = asked if ROUTE_MODEL.get(asked, asked) != asked else ""
+                if asked in ROUTE_MODEL and not route_available(asked):
+                    # A tier the configuration turned off (deep with
+                    # ROUTER_DEEP_TIER=0). Forwarding the id verbatim would make
+                    # llama-swap load the 4B model, and it does not fit next to
+                    # the resident core set: measured on the board, 7 Dec 2026,
+                    # deep reached 3.6 GB, zram hit 100 % (swap free 25 MB,
+                    # MemAvailable 422 MB) and earlyoom SIGTERMed it, leaving the
+                    # core models swapped out. The flag is authoritative for an
+                    # explicit id too, not only for `auto`: re-home on `rag`.
+                    route = "reason"
+                    by = "tier-off"
                 if route and route_available(route):
                     model = ROUTE_MODEL[route]
                     body["model"] = model
@@ -3105,10 +3117,10 @@ class Handler(BaseHTTPRequestHandler):
                     if route == "fast":
                         body = keep_language(body)
                     bump(route)
-                    log("route=%s model=%s by=client-route (client asked %s)"
-                        % (route, model, requested))
+                    log("route=%s model=%s by=%s (client asked %s)"
+                        % (route, model, by, requested))
                     return self._forward(json.dumps(body).encode(), path, model, route,
-                                         "client-route", 0.0,
+                                         by, 0.0,
                                          body.get("reasoning_budget_tokens"), allowed)
                 # Third exception: the id names a model with no `tools`
                 # capability (`rag`, `deep`, `extract`). The schemas go even on the

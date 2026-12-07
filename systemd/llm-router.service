@@ -34,12 +34,19 @@ Environment=ROUTER_CTX_RAG=16384
 Environment=ROUTER_CTX_DEEP=8192
 Environment=ROUTER_CTX_VISION=6144
 Environment=ROUTER_CTX_EXTRACT=4096
-# `deep` (Qwen3-4B-Instruct, 3.4 tok/s) is one of the models llama-swap exposes,
-# so `auto` must be able to reach it: with this on, a long reasoning turn with no
-# tools and no image is routed there, while everything else stays on `rag`.
+# `deep` (Qwen3-4B-Instruct, 3.4 tok/s) does NOT fit on this 12 GB board. With
+# the 16k windows the resident core set is a measured 8.6 GB committed (RSS +
+# swap), not the 3.8 GB of GGUF files, and the 4B tier reached 3.6 GB on top of
+# it. Measured on the board, 7 Dec 2026: an `auto` turn routed to `deep` drove
+# zram to 100 % (swap free 25 MB, MemAvailable 422 MB) and earlyoom SIGTERMed the
+# deep llama-server after ~2 minutes, leaving the core models swapped out. So
+# `auto` never reaches it (the reasoning tier stays `rag`), and `model: deep` is
+# re-homed to `rag` too -- the flag is authoritative for an explicit id, not only
+# for `auto`. Turning it back on requires >=2 GB freed from core first (see the
+# memory table in README).
 # Escalation inside a tool loop stays off (ROUTER_DEEP_ESCALATE): a mid-loop swap
 # costs ~100 s and throws away the prompt cache holding the schemas.
-Environment=ROUTER_DEEP_TIER=1
+Environment=ROUTER_DEEP_TIER=0
 Environment=ROUTER_DEEP_ESCALATE=0
 # Deterministic prompt budget (30 Nov 2026). Before the wire the body is fitted
 # to `ctx - max_tokens - 256`: older tool results are excerpted, then the oldest

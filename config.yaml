@@ -110,8 +110,12 @@ routing:
         # the 5.9 GB zram swap; at MemAvailable 120 MB / swap free 0 the board
         # stopped answering SSH for ~20 minutes and only stopping llama-swap
         # recovered it. With both in `heavy`, a deep turn and an image turn evict
-        # each other and the peak is core + one heavy tier (~8 GB), never both.
-        # earlyoom (systemd/earlyoom.default) is the second line of defence.
+        # each other, never both.
+        # 7 Dec 2026: with the 16k windows the core set is a measured 8.6 GB
+        # committed (RSS+swap), so even core + one `deep` (3.6 GB) does not fit:
+        # ROUTER_DEEP_TIER=0 in systemd and the router re-homes `model: deep` to
+        # `rag`. `vision` (~2.4 GB) still fits on top of core. earlyoom
+        # (systemd/earlyoom.default) is the second line of defence.
         heavy:
           swap: true
           exclusive: false
@@ -277,10 +281,13 @@ models:
   # --------------------------------------------------- deep (opt-in, 4B) ---
   # Qwen3-4B-Instruct-2507: the "I want the best answer and I will wait" tier.
   # Not in `core`: it runs at 3.4 tok/s decode and 12 tok/s prefill here, so a
-  # 1.5 kB evidence pack costs ~2 minutes before the first word. `auto` reaches
-  # it only for a long reasoning question with no tools and no image
-  # (ROUTER_DEEP_TIER=1); `model: deep` asks for it explicitly. ttl 600 unloads
-  # it again, and it has no `tools` capability: a tool turn never lands here.
+  # 1.5 kB evidence pack costs ~2 minutes before the first word. It does not fit
+  # beside the resident core set either: measured on the board, 7 Dec 2026, the
+  # 4B tier reached 3.6 GB, drove zram to 100 % (MemAvailable 422 MB, swap free
+  # 25 MB) and earlyoom SIGTERMed it. So ROUTER_DEEP_TIER=0 in systemd: `auto`
+  # never selects it, and `model: deep` is re-homed to `rag`. ttl 600 unloads it
+  # if an operator ever raises the flag, and it has no `tools` capability: a tool
+  # turn never lands here.
   deep:
     name: "Qwen3-4B-Instruct-2507 · opt-in precision · 3.4 tok/s"
     cmd: >

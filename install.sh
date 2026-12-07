@@ -344,8 +344,11 @@ fi
 # reads MemAvailable and SwapFree and kills the largest process while userspace
 # can still be scheduled. Measured 6 Dec 2026: a vision request on top of the
 # resident `deep` tier exhausted zram and the board stopped answering SSH for
-# ~20 minutes - the kernel OOM killer never got a turn. See
-# systemd/earlyoom.default for the thresholds and the process masks.
+# ~20 minutes - the kernel OOM killer never got a turn. Measured 7 Dec 2026:
+# even `deep` alone (3.6 GB) next to the 8.6 GB core set drove zram to 100 %
+# and earlyoom SIGTERMed deep at MemAvailable 422 MB / swap free 25 MB, which is
+# why ROUTER_DEEP_TIER stays 0. See systemd/earlyoom.default for the thresholds
+# and the process masks.
 log "Installing early OOM protection (earlyoom)..."
 if command -v earlyoom >/dev/null 2>&1; then
     log "earlyoom already installed"

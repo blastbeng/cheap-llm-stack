@@ -443,6 +443,32 @@ TEXT_LOOP_AWAITING = {
                          "function": {"name": "t0", "arguments": "{}"}}]},
         {"role": "tool", "tool_call_id": "c1", "content": "{\"result\": 4}"},
     ]}
+# A long reasoning turn with no tools and no image: the body that used to reach
+# `deep` when ROUTER_DEEP_TIER=1. Distinct client IP so no sticky entry from the
+# other routing cases can short-circuit the decision.
+DEEP_REASONING_BODY = {
+    "model": "auto",
+    "messages": [{"role": "user", "content": (
+        "Spiega passo per passo come funziona l'architettura di un database "
+        "distribuito, i trade-off tra consistenza e disponibilità e la "
+        "complessità delle operazioni di scrittura in un sistema partizionato.")}],
+}
+
+
+def auto_stays_off_a_disabled_deep():
+    """A long reasoning turn must not target a tier the config turned off.
+
+    Measured on the board, 7 Dec 2026: with ROUTER_DEEP_TIER=1 this body loaded
+    the 4B `deep` tier next to the 8.6 GB core set, drove zram to 100 % and
+    earlyoom SIGTERMed it. The flag has to keep `auto` off it.
+    """
+    prev = R.DEEP_ENABLED
+    R.DEEP_ENABLED = False
+    try:
+        return R.decide(DEEP_REASONING_BODY, {}, "192.0.2.77")[0] != "deep"
+    finally:
+        R.DEEP_ENABLED = prev
+
 
 CASES = [
     # --- a refusal is recognised -------------------------------------------
@@ -671,6 +697,12 @@ CASES = [
     ("route-text-only-loop-unchanged",
      lambda: R.decide(TEXT_LOOP_AWAITING, {}, "127.0.0.1")[0] == "synth",
      True, "a text-only tool loop still lands on synth, as measured before"),
+    # --- a tier turned off is not a routing target --------------------------
+    # Measured on the board, 7 Dec 2026: the 4B deep tier does not fit beside
+    # the 8.6 GB core set; earlyoom killed it at MemAvailable 422 MB / zram 100 %.
+    ("route-deep-tier-off",
+     auto_stays_off_a_disabled_deep,
+     True, "ROUTER_DEEP_TIER=0: a long reasoning turn stays on rag"),
 
     # --- the public surface is `auto` and `embedding-model` only --------------
     # llama-swap answers with the tier it ran (`chat`, `tool`, `rag`, ...). Those
