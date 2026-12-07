@@ -3,8 +3,9 @@
 #
 # Design rules (measured, see README):
 #   * no single model answers everything. Since 30 Nov 2026 the stack is a
-#     pipeline of small specialists, all resident (2.9 GB total), instead of one
-#     7.5 B dense model at 2.8 tok/s:
+#     pipeline of small specialists, all resident (3.8 GB of GGUF files, 8.6 GB
+#     committed at the 16 k windows), instead of one 7.5 B dense model at
+#     2.8 tok/s:
 #       chat     LFM3-1.7B          10 tok/s   chitchat, rewrite, one-liners
 #       tool     LFM2-1.2B-Tool     14 tok/s   emits tool calls (non-thinking)
 #       rag      Qwen3-1.7B          7 tok/s   answers ONLY from the evidence pack
@@ -42,8 +43,12 @@
 #     estimates in 3.5 chars/token: on a window-limited tier the router
 #     measures with the model's tokenizer before the wire (7 Dec 2026: a
 #     fitted extract body left the wire 496 tokens over and answered 400).
-#   * resident set: embedding 0.64 + fast 1.05 + tool 0.66 + rag 1.22 + extract
-#     0.21 = 3.8 GB, leaving >7 GB of page cache for the VLM and tool results.
+#   * resident set: the five GGUF files are 3.8 GB (embedding 0.64 + fast 1.05
+#     + tool 0.66 + rag 1.22 + extract 0.21), but the *committed* set is a
+#     measured 8.6 GB at the 16 k windows (RSS+swap, 7 Dec 2026: chat 2.2, rag
+#     3.1, tool 1.5, embedding 1.4, extract 0.5); KV cache and compute buffers
+#     are real, not page cache. About 3.5 GB of page cache remain, not >7 GB —
+#     which is why `deep` (another 3.6 GB) does not fit beside core.
 #   * every text model is in `core` with persistent: true: an eviction costs a
 #     microSD read and throws away the prompt cache holding the tool schemas.
 
@@ -88,9 +93,9 @@ routing:
       groups:
         # Always resident (swap:false = all members run together, persistent = never evicted).
         # exclusive:false so that loading the VLM never unloads this group.
-        #   embedding 0.64 + fast 1.05 + tool 0.66 + rag 1.22 + extract 0.21
-        #   = 3.8 GB resident: every stage of the pipeline is warm, so a tool turn
-        #   never pays a cold load (the 7.5B tier it replaces was 5.8 GB alone).
+        #   the five members commit 8.6 GB (RSS+swap at 16 k; 3.8 GB of GGUF
+        #   files): every stage of the pipeline is warm, so a tool turn never
+        #   pays a cold load (the 7.5B tier it replaces was 5.8 GB alone).
         core:
           swap: false
           exclusive: false
@@ -106,7 +111,8 @@ routing:
         # on the board, 6 Dec 2026, `deep` used to sit in llama-swap's implicit
         # `(default)` group (exclusive:true) while `heavy` is exclusive:false. The
         # result was one-way: loading `deep` evicted `vision`, but loading `vision`
-        # left `deep` resident. Core 4.4 GB + deep 3.2 GB + vision 2.4 GB exhausted
+        # left `deep` resident. Core 4.4 GB (at the then 8 k windows; 8.6 GB at
+        # 16 k) + deep 3.2 GB + vision 2.4 GB exhausted
         # the 5.9 GB zram swap; at MemAvailable 120 MB / swap free 0 the board
         # stopped answering SSH for ~20 minutes and only stopping llama-swap
         # recovered it. With both in `heavy`, a deep turn and an image turn evict

@@ -16,9 +16,12 @@ from becoming a swap storm on a 12 GB machine:
     `swap: true`, so loading one evicts the other;
   * the systemd unit keeps `ROUTER_DEEP_TIER=0`: with the 16k windows the
     resident core set is a measured 8.6 GB and the 4B tier does not fit beside
-    it (measured 7 Dec 2026: zram 100 %, earlyoom SIGTERMed deep).
+    it (measured 7 Dec 2026: zram 100 %, earlyoom SIGTERMed deep);
+  * config.yaml and README document that measured 8.6 GB committed set, not the
+    3.8 GB of GGUF files — the figure that made `deep` look affordable.
 
-The last case is the regression. Measured on the board, 6 Dec 2026: `deep` sat
+The `deep_and_vision_swap_each_other` case is the regression. Measured on the
+board, 6 Dec 2026: `deep` sat
 in llama-swap's implicit `(default)` group, which is `exclusive: true`, and
 `heavy` was `exclusive: false`. Loading `deep` evicted `vision`, but loading
 `vision` did NOT evict `deep`, so the two could be resident together: 4.4 GB
@@ -41,6 +44,7 @@ import sys
 CONFIG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "config.yaml")
 UNIT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "systemd",
                     "llm-router.service")
+README = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "README.md")
 
 
 def _strip_comment(line: str) -> str:
@@ -195,6 +199,33 @@ def cases(models: dict, groups: dict):
             "systemd enables the deep tier, but core+deep does not fit in 12 GB: %r"
             % enabled)
 
+    def documented_resident_set_is_committed():
+        # Measured on the board, 7 Dec 2026: 3.8 GB is the five GGUF files; the
+        # *committed* core set (RSS+swap) at the 16 k windows is 8.6 GB. The old
+        # 3.8 GB figure is how `deep` (3.6 GB) got treated as affordable and
+        # drove zram to 100 %, so neither file may present the GGUF size as the
+        # resident set again.
+        texts = {}
+        for path in (CONFIG, README):
+            with open(path, encoding="utf-8") as fh:
+                texts[path] = fh.read()
+        for path, text in texts.items():
+            for line in text.splitlines():
+                low = line.lower()
+                if "resident" not in low or "3.8 gb" not in low:
+                    continue
+                assert ("gguf" in low or "files" in low or "wrong" in low), (
+                    "%s still presents the 3.8 GB of GGUF files as the resident "
+                    "set: %r" % (os.path.basename(path), line.strip()))
+        row = [ln for ln in texts[README].splitlines()
+               if ln.startswith("| resident set |")]
+        assert row, "README has no `resident set` row in the measured table"
+        assert "8.6 GB" in row[0] and "committed" in row[0], (
+            "README resident-set row must carry the measured committed figure: %r"
+            % row[0])
+        assert "8.6 GB" in texts[CONFIG], (
+            "config design rules lost the 8.6 GB committed figure")
+
     return [
         ("model_in_at_most_one_group", no_duplicate_membership, ""),
         ("resident_models_are_persistent", resident_models_are_persistent, ""),
@@ -202,6 +233,8 @@ def cases(models: dict, groups: dict):
         ("deep_and_vision_swap_each_other", heavy_tiers_share_a_swapping_group, ""),
         ("embedding_group_is_persistent", core_is_persistent_and_not_swapping, ""),
         ("deep_tier_stays_off", unit_does_not_load_a_tier_that_cannot_fit, ""),
+        ("documented_resident_set_is_committed",
+         documented_resident_set_is_committed, ""),
     ]
 
 

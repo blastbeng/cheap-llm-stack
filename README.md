@@ -493,7 +493,7 @@ Board: Orange Pi Zero 3W, kernel 6.18, llama.cpp 1.1.0 (`-fa on`, KV `q8_0`,
 | research plan, fixtures | `agent` | 4–8 hops, constraints respected, Telegram sent | instant (no model) |
 | general question | `assistant` | correct, cited-less | 4–10 s |
 | image + OCR | `vision` | on demand | seconds after load |
-| resident set | — | **3.8 GB** + 1.25 GB when vision is loaded | — |
+| resident set | — | **8.6 GB committed** (RSS + swap; 3.8 GB of GGUF files) + ~2.4 GB when vision is loaded | — |
 
 Full 9-case tool battery: `telegram`, `web`, `mem`, `vec`, `wx`, `multi`, `none`,
 `synth`, `synthweb`. The 7-case grounded battery is `gs-grounded`, `gap`,
