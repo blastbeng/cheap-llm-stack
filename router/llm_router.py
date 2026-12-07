@@ -1476,8 +1476,12 @@ def _invented(answer: str, ledger: str) -> list[str]:
 
 # "[S1] " is the ledger's own numbering and it is never part of an answer. Told not
 # to print it, a 1.7B still emitted "[1] immagine inviata ..." (measured 1 Dec
-# 2026), so the marker is stripped instead of asked away.
+# 2026), so the marker is stripped instead of asked away. A marker at the END of
+# a line survived the anchored pattern: asked "19*23", the grounded answer
+# reached Open WebUI as "437[S1]" (measured 7 Dec 2026). Only the S# form is
+# removed inline, so a bracketed number in the answer itself stays.
 LEDGER_ID_RE = re.compile(r"^\s*(?:[-*•]\s*)?\[(?:S\d+|\d+)\]\s*", re.I)
+LEDGER_CITE_RE = re.compile(r"\s*\[S\d{1,3}\]")
 
 
 def ledger_fallback(ledger: str) -> str:
@@ -1494,7 +1498,7 @@ def ledger_fallback(ledger: str) -> str:
 def strip_ids(answer: str) -> str:
     out = []
     for line in (answer or "").splitlines():
-        out.append(LEDGER_ID_RE.sub("", line))
+        out.append(LEDGER_CITE_RE.sub("", LEDGER_ID_RE.sub("", line)))
     return "\n".join(out).strip()
 
 
@@ -3101,6 +3105,11 @@ class Handler(BaseHTTPRequestHandler):
                 % (extra.get("X-Verify", "-"), extra.get("X-Verify-Ratio", "-"),
                    extra.get("X-Verify-Claims", "-")))
 
+        # The ledger numbering is machine data and the verifier has already read
+        # it, so it goes before either emission path: the JSON body below and the
+        # re-emitted SSE above both hand the client the answer as it is here.
+        data = self._strip_answer_ids(data)
+
         if self._json_wants:
             # Last, so that a verifier that appended "Sources:" or a denial
             # cannot break the JSON contract the client asked for.
@@ -3131,6 +3140,27 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    @staticmethod
+    def _strip_answer_ids(data: bytes) -> bytes:
+        """Remove the ledger numbering from a buffered answer body.
+
+        Only the prose is touched: a tool-call body, an error body or a body
+        that carries no string content is returned as it arrived.
+        """
+        try:
+            payload = json.loads(data or b"{}")
+            message = payload["choices"][0]["message"]
+            content = message.get("content")
+        except Exception:
+            return data
+        if not isinstance(content, str):
+            return data
+        clean = strip_ids(content)
+        if clean == content:
+            return data
+        message["content"] = clean
+        return json.dumps(payload, ensure_ascii=False).encode()
 
     @staticmethod
     def _public_model(path: str) -> str:

@@ -130,6 +130,35 @@ def public_payload_relabels_the_tier_it_ran():
     assert R.Handler._public_model("/v1/chat/completions") == "auto"
 
 
+@case
+def the_buffered_body_loses_the_citation_markers():
+    # The verifier reads the markers; the client must not. This is the exact
+    # body that reached Open WebUI as "437[S1]" (measured 7 Dec 2026): the
+    # sentence verifier passed it through untouched.
+    raw = json.dumps(_completion(content="437[S1]")).encode()
+    out = json.loads(R.Handler._strip_answer_ids(raw))
+    assert out["choices"][0]["message"]["content"] == "437"
+    # A tool-call body and a non-string content are left alone.
+    calls = [{"id": "c1", "type": "function",
+              "function": {"name": "web_search", "arguments": "{\"query\": \"x\"}"}}]
+    raw = json.dumps(_completion(calls=calls)).encode()
+    assert R.Handler._strip_answer_ids(raw) == raw
+
+
+@case
+def a_citation_marker_never_reaches_the_client():
+    # The ledger numbering stays in the router. Asked "19*23", the grounded
+    # answer arrived at Open WebUI as "437[S1]" (measured 7 Dec 2026): the
+    # pattern was anchored to the start of the line, so a trailing marker
+    # survived it.
+    assert R.strip_ids("437[S1]") == "437"
+    assert R.strip_ids("- [S1] Roma è la capitale") == "Roma è la capitale"
+    assert R.strip_ids("nato il 7 agosto [S1]; deputato dal 1992 [S2].") \
+        == "nato il 7 agosto; deputato dal 1992."
+    # A bracketed number that is part of the answer is not a citation marker.
+    assert R.strip_ids("l'intervallo è [1] secondo") == "l'intervallo è [1] secondo"
+
+
 def main() -> int:
     failed = 0
     for fn in CASES:
