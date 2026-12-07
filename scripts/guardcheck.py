@@ -67,6 +67,85 @@ GAP = ("In base ai risultati di ricerca: che giorno della settimana consegnano a
 GAP_EN = ("Based on the search results: which courier delivers to Via Garzia 11 on "
           "Tuesdays?")
 
+# The compact-dryers turn, replayed as one ledger (measured 7 Dec 2026). The
+# MediaWorld URL slug says "648-cm-classe-a", while the page itself says class D
+# at 64.8 cm and 499 €. The old guard counted the slug's 648 as a known fact, so
+# an answer that read its specs out of the URL passed verification and reached
+# the user as "Bosch ... A, 648 cm deep, €649".
+DRYER_LEDGER = (
+    "[S1] request: category=asciugatrici; constraints=depth <= 55 cm; "
+    "energy class in A/B/C\n"
+    "[S2] partial (missing depth): Samsung DV80T5220AW, 9 kg, class C, "
+    "EUR 575.00 (Amazon.it, price from the product page) "
+    "https://amazon.it/dp/B08NWDWPPL\n"
+    "[S3] rejected (depth 66 cm > limit 55 cm): LG RH80V9AVHN, 8 kg, class C, "
+    "depth 66 cm, EUR 759.08 (MediaWorld, price from the product page) "
+    "https://www.mediaworld.it/it/product/_lg-rh80v9avhn-asciugatrice-690-mm-"
+    "classe-a-145100219.html\n"
+    "[S4] rejected (depth 64.8 cm > limit 55 cm; energy class D outside A/B/C): "
+    "BOSCH WTH85218II, 8 kg, class D, depth 64.8 cm, EUR 499.00 (MediaWorld, "
+    "price from the product page) https://www.mediaworld.it/it/product/_bosch-"
+    "wth85218ii-asciugatrice-8-kg-648-cm-classe-a-427224.html"
+    "\nQUESTION: Cerca le asciugatrici compatte e dimmi il prezzo"
+)
+DRYER_BAD = (
+    "No model meets the requirements.\n"
+    "Bosch WTH85218II — 8 kg, A, 648 cm deep, €649 — [MediaWorld]"
+    "(https://www.mediaworld.it/it/brand/bosch/asciugatrici)\n"
+    "Bosch WTH85218II — 8 kg, A, 648 cm deep, €649 — [ePrice](https://...)"
+)
+DRYER_FAITHFUL = (
+    "No model meets the requirements.\n"
+    "[S3] rejected (depth 66 cm > limit 55 cm): LG RH80V9AVHN, 8 kg, class C, "
+    "depth 66 cm, EUR 759.08 (MediaWorld, price from the product page) "
+    "https://www.mediaworld.it/it/product/_lg-rh80v9avhn-asciugatrice-690-mm-"
+    "classe-a-145100219.html"
+)
+
+
+def ledger_guard_catches_slug():
+    """The slug's 648 and a class A for a class-D Bosch are inventions."""
+    bad = set(R._invented(DRYER_BAD, DRYER_LEDGER))
+    return ({"648 cm", "€649", "class A"} <= bad
+            and any("brand/bosch" in item for item in bad))
+
+
+def ledger_guard_passes_record():
+    """A line copied from its own record is not an invention."""
+    return R._invented(DRYER_FAITHFUL, DRYER_LEDGER) == []
+
+
+def ledger_guard_drops_line():
+    """The fabricated product lines go, the honest header stays."""
+    kept, dropped = R._drop_invented_lines(DRYER_BAD, DRYER_LEDGER)
+    return dropped == 2 and kept.strip() == "No model meets the requirements."
+
+
+def ledger_guard_no_price_contradiction():
+    """A record with 759,08 € cannot be described as "no price"."""
+    return "no price" in R._invented(
+        "LG RH80V9AVHN — no price — MediaWorld", DRYER_LEDGER)
+
+
+def ledger_fallback_is_user_facing():
+    """The last resort is a data block, not field syntax and machine ids."""
+    text = R.ledger_fallback(DRYER_LEDGER)
+    return ("request:" not in text and "[S" not in text
+            and "EUR 759.08" in text
+            and text.startswith("Non ho potuto"))
+
+
+def ledger_fallback_english():
+    text = R.ledger_fallback(DRYER_LEDGER.replace(
+        "Cerca le asciugatrici compatte e dimmi il prezzo", "Find compact dryers"))
+    return text.startswith("The answer could not be verified")
+
+
+def repeated_line_dropped():
+    """The smartwatch degeneration: the same paragraph twice in one answer."""
+    line = "Asciugatrice LG RH80V9AVHN, 8 kg, class C, profondità 66 cm."
+    return R.drop_repeated_lines(line + "\n" + line).count("profondità") == 1
+
 
 def _without_classifier(fn):
     """Run `fn` while `classify` names nothing, as when the classifier is down.
@@ -636,6 +715,33 @@ CASES = [
     ("budget-window-tokenizer",
      window_limited_target_is_measured,
      True, "extract/deep/vision are counted; chat/tool/rag keep the estimate"),
+
+    # --- a ledger answer may not read its specs out of the URL slug ---------
+    # Measured on the board, 7 Dec 2026: the header was right and every product
+    # line was fabricated from the URL ("648 cm", class A) and the shop example
+    # ("€649"). The guard must catch it per record and then hand over the real
+    # records instead of the invented ones.
+    ("ledger-slug-not-a-fact",
+     ledger_guard_catches_slug,
+     True, "648 cm / €649 / class A from the slug are inventions"),
+    ("ledger-record-passes",
+     ledger_guard_passes_record,
+     True, "a line copied from its own record is not an invention"),
+    ("ledger-drops-fabricated-lines",
+     ledger_guard_drops_line,
+     True, "the fabricated product lines are removed, the header stays"),
+    ("ledger-no-price-contradiction",
+     ledger_guard_no_price_contradiction,
+     True, "a record with a price cannot be described as 'no price'"),
+    ("ledger-fallback-user-facing",
+     ledger_fallback_is_user_facing,
+     True, "no request: field syntax, no [S#] ids, Italian header, real prices"),
+    ("ledger-fallback-english",
+     ledger_fallback_english,
+     True, "an English question keeps the English fallback header"),
+    ("ledger-repeated-line",
+     repeated_line_dropped,
+     True, "the same paragraph twice is never two claims"),
 ]
 
 

@@ -1015,15 +1015,25 @@ def _reason(record: dict, plan: Plan) -> list[str]:
 
 
 def _line(record: dict, plan: Plan) -> str:
-    """One candidate in readable English: the model may translate, not recompute."""
+    """One candidate in readable English: the model may translate, not recompute.
+
+    A record whose page was not read still carries the specs the shop's own
+    snippet states, and `_reason` already reads them from there. The line has to
+    agree with the reason: listing "no class, no depth" next to "depth 66 cm >
+    limit 55 cm" is what let a synthesizer fill the gap from the URL slug and
+    report class A at 55.7 cm for a class-C, 66 cm dryer (measured 7 Dec 2026).
+    """
+    facts = X.fields("%s %s" % (record.get("text") or "", record.get("snippet") or ""))
+    capacity = record.get("capacity_kg") or facts.get("capacity_kg")
+    energy = X.normalise_class(record.get("energy_class") or facts.get("energy_class"))
+    depth = record.get("depth_cm") or facts.get("depth_cm")
     bits = [X.label(record)]
-    if record.get("capacity_kg"):
-        bits.append("%g kg" % record["capacity_kg"])
-    energy = X.normalise_class(record.get("energy_class"))
+    if capacity:
+        bits.append("%g kg" % capacity)
     if energy:
         bits.append("class %s" % energy)
-    if record.get("depth_cm"):
-        bits.append("depth %g cm" % record["depth_cm"])
+    if depth:
+        bits.append("depth %g cm" % depth)
     price = record.get("price")
     bits.append("EUR %.2f" % price if price is not None else "no price")
     where = "%s, %s" % (record.get("shop") or X.shop_of(record.get("url")),
@@ -1068,9 +1078,24 @@ def _ledger(plan: Plan, records: list[dict], selected: list[dict],
                 ("missing price" if record.get("price") is None else "partial data"))
         items.append({"id": "S%d" % (len(items) + 1), "source": record.get("url") or "",
                       "text": "partial (%s): %s" % (note, _line(record, plan))})
-    if not complete and not partial:
+    if not complete:
+        # No model fits, so the rejected records ARE the answer: their real specs
+        # and the exact constraint each one breaks. This used to run only when
+        # nothing at all was selected, so one partial record (a page with no depth)
+        # hid every rejected candidate — the synthesizer then kept only that
+        # partial and had no data for the others, which is how the dryer answer
+        # reported class A at 55.7 cm for a class-C 66 cm model (7 Dec 2026).
         seen, labels = 0, set()
+        listed = {r.get("url") for r in selected}
         for record in records:
+            url = record.get("url") or ""
+            if url in listed:
+                continue
+            # Only a shop detail page is a candidate. A comparator ("prezzo_…")
+            # and a brand category mix models and specs and would put a made-up
+            # "class A, 55.7 cm" line in front of the real product (measured).
+            if not _product_url(url) or _host_in(url, COMPARATORS):
+                continue
             why = _reason(record, plan)
             label = X.label(record)
             if not why or label in labels or label == "?":
@@ -1083,7 +1108,7 @@ def _ledger(plan: Plan, records: list[dict], selected: list[dict],
             seen += 1
             if seen >= 6:
                 break
-        if not seen:
+        if not seen and not selected:
             untrusted = not any(_trusted(r["url"], plan) for r in records)
             items.append({"id": "S%d" % (len(items) + 1), "source": "",
                           "text": ("no shop page was returned at all: only off-domain "

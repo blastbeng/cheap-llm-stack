@@ -1640,22 +1640,141 @@ def _ledger_tokens(ledger: str) -> tuple[set, set]:
     return urls, codes
 
 
-def _invented(answer: str, ledger: str) -> list[str]:
-    """Values in the answer that the ledger does not contain, in order."""
-    urls, codes = _ledger_tokens(ledger)
-    known = {_norm_number(value) for value in
-             re.findall(r"\d+(?:[.,]\d+)?", ledger or "")}
+def _numbers_of(text: str) -> dict:
+    """Numbers a text states with a unit, keyed by their normalised value.
+
+    URLs are removed first: the MediaWorld slug `...-648-cm-classe-a-...` carries
+    "648", and the old guard counted it as a known fact, so a synthesizer that
+    read "648 cm deep" straight out of the slug passed verification (measured
+    7 Dec 2026). A number inside a link is not a spec the record states.
+    """
+    out = {}
+    for found in FACT_RE.finditer(URL_RE.sub(" ", text or "")):
+        value = _norm_number(found.group(1) or found.group(3) or "")
+        out.setdefault(value, found.group(0).strip())
+    return out
+
+
+CLASS_CLAIM_RE = re.compile(
+    r"\bclass(?:e|i)?\b(?:\s+(?:energetica|di|in|efficienza))?\s*[:=]?\s*"
+    r"([A-G](?:\s*(?:[/,]|o|e|or|and)\s*[A-G])*)", re.I)
+# A product line often states the energy class as a bare letter ("8 kg, A,
+# 64.8 cm"), not as "class A". A range quoted by a record's reason ("outside
+# A/B/C") is a constraint, not a claim about the product, so list runs are
+# removed before a bare letter is read.
+BARE_CLASS_RE = re.compile(r"(?<![A-Za-z0-9])([A-G])(?![A-Za-z0-9])")
+CLASS_LIST_RE = re.compile(r"\b[A-G](?:\s*[/,]\s*[A-G])+\b")
+UNIT_RE = re.compile(r"\d\s*(?:kg|cm|mm|€|EUR|eur|euro)|(?:€|EUR|eur|euro)\s*\d",
+                     re.I)
+
+
+def _classes_of(text: str) -> set:
+    """Every energy class a text names, including a quoted constraint list."""
+    out = set()
+    for found in CLASS_CLAIM_RE.finditer(URL_RE.sub(" ", text or "")):
+        out |= set(re.findall(r"[A-G]", found.group(1).upper()))
+    return out
+
+
+def _class_claims(text: str) -> set:
+    """The classes a text claims for a product: named claims and bare letters.
+
+    Letters inside a quoted range ("outside A/B/C") are not claims about the
+    product, so they are removed before bare letters are read.
+    """
+    body = URL_RE.sub(" ", text or "")
+    out = _classes_of(body)
+    rest = CLASS_LIST_RE.sub(" ", CLASS_CLAIM_RE.sub(" ", body))
+    if UNIT_RE.search(rest):
+        out |= {found.group(1) for found in BARE_CLASS_RE.finditer(rest)}
+    return out
+
+
+def _reference_for(line: str, ledger: str) -> str:
+    """The ledger lines an answer line is allowed to draw facts from.
+
+    When the line names a model code, only the record(s) carrying that code are
+    evidence: otherwise a class A copied from another (also rejected) model would
+    validate a class-D Bosch. A line with no code is checked against the whole
+    ledger body.
+    """
+    head = (ledger or "").split("\nQUESTION: ")[0]
+    codes = set(MODEL_CODE_RE.findall(line or ""))
+    if codes:
+        picked = [ln for ln in head.splitlines()
+                  if any(code in ln for code in codes)]
+        if picked:
+            return "\n".join(picked)
+    return head
+
+
+NO_PRICE_RE = re.compile(
+    r"\b(?:no|senza|nessun[oa]?)\s+(?:prezzo|price)\b|\b(?:prezzo|price)\s+"
+    r"(?:non|not|un|is\s+not)\w*", re.I)
+NO_CLASS_RE = re.compile(
+    r"\b(?:no|senza|nessun[oa]?)\s+(?:classe|class)\b|\b(?:classe|class)\s+"
+    r"(?:non|not|un|is\s+not)\w*", re.I)
+NO_DEPTH_RE = re.compile(
+    r"\b(?:no|senza|nessun[oa]?)\s+(?:profondit[àa]|depth)\b|"
+    r"\b(?:profondit[àa]|depth)\s+(?:non|not|un|is\s+not)\w*", re.I)
+
+
+def _states_no(field: re.Pattern, text: str) -> bool:
+    return bool(field.search(URL_RE.sub(" ", text or "")))
+
+
+def _line_invented(line: str, ledger: str, urls=None, codes=None) -> list[str]:
+    if urls is None or codes is None:
+        urls, codes = _ledger_tokens(ledger)
     out = []
-    for found in URL_RE.findall(answer or ""):
+    for found in URL_RE.findall(line or ""):
         url = found.rstrip(".,;)")
-        if url not in urls and all(url not in known_url for known_url in urls):
+        if url not in urls and not any(url in known for known in urls):
             out.append(url)
-    for found in MODEL_CODE_RE.findall(answer or ""):
+    line_codes = set(MODEL_CODE_RE.findall(line or ""))
+    for found in line_codes:
         if found not in codes:
             out.append(found)
-    for found in FACT_RE.finditer(answer or ""):
-        if _norm_number(found.group(1) or found.group(3) or "") not in known:
-            out.append(found.group(0).strip())
+    reference = _reference_for(line, ledger)
+    allowed = _numbers_of(reference)
+    for value, raw in _numbers_of(line).items():
+        if value not in allowed:
+            out.append(raw)
+    allowed_classes = _classes_of(reference)
+    stated_classes = _class_claims(line)
+    for value in sorted(stated_classes - allowed_classes):
+        out.append("class %s" % value)
+    # A line that names a record may not claim a field is missing when that
+    # record carries it: the old dryers fallback said "no price" for a page whose
+    # buy box said 759,08 €.
+    if line_codes and any(code in reference for code in line_codes):
+        body = URL_RE.sub(" ", reference)
+        if _states_no(NO_PRICE_RE, line) and re.search(
+                r"(?:€|EUR|eur|euro)\s*\d|\d\s*(?:€|EUR|eur|euro)", body):
+            out.append("no price")
+        if _states_no(NO_CLASS_RE, line) and allowed_classes:
+            out.append("no class")
+        if _states_no(NO_DEPTH_RE, line) and re.search(
+                r"\d+(?:[.,]\d+)?\s*cm\b", body, re.I):
+            out.append("no depth")
+    return out
+
+
+def _invented(answer: str, ledger: str) -> list[str]:
+    """Values in the answer that the matching record does not contain, in order.
+
+    Per line, and per record when the line names a model code: the guard must
+    catch "Bosch ... class A, 648 cm deep, EUR 649" when the record says "class D,
+    depth 64.8 cm, EUR 499" — even though another rejected model is class A and
+    "648" sits in the product URL slug.
+    """
+    urls, codes = _ledger_tokens(ledger)
+    out, seen = [], set()
+    for line in (answer or "").splitlines():
+        for item in _line_invented(line, ledger, urls, codes):
+            if item not in seen:
+                seen.add(item)
+                out.append(item)
     return out
 
 
@@ -1669,38 +1788,92 @@ LEDGER_ID_RE = re.compile(r"^\s*(?:[-*•]\s*)?\[(?:S\d+|\d+)\]\s*", re.I)
 LEDGER_CITE_RE = re.compile(r"\s*\[S\d{1,3}\]")
 
 
-def ledger_fallback(ledger: str) -> str:
-    """The verified records as they are, when no wording could be verified."""
-    head = (ledger or "").split("\nQUESTION: ")[0]
-    records = [line.strip() for line in head.splitlines() if line.strip()]
+FALLBACK_HEADER = {
+    "it": ("Non ho potuto verificare la risposta contro i dati, quindi ecco i "
+           "record esattamente come sono stati recuperati:"),
+    "en": ("The answer could not be verified against the data, so here are the "
+           "records exactly as they were retrieved:"),
+}
+
+
+def ledger_fallback(ledger: str, language: str = "") -> str:
+    """The verified records as they are, when no wording could be verified.
+
+    The internal `request:` line is not a record (it restates the constraint in
+    field syntax) and the [S#] ids are machine numbering: neither belongs in an
+    answer. The header follows the question's language when the deterministic
+    hint can name it, so a fallback is never half English to an Italian user.
+    """
+    head, _, question = (ledger or "").partition("\nQUESTION: ")
+    records = []
+    for line in head.splitlines():
+        line = LEDGER_CITE_RE.sub("", line).strip()
+        if line and not line.lower().startswith("request:"):
+            records.append(line)
     if not records:
         return ""
-    return ("The answer could not be verified against the data, so here are the "
-            "records exactly as they were retrieved:\n" +
-            "\n".join("- " + line for line in records))
+    code = language or POLICY.language_guess(question)
+    header = FALLBACK_HEADER.get(code, FALLBACK_HEADER["en"])
+    return header + "\n" + "\n".join("- " + line for line in records)
+
+
+def drop_repeated_lines(answer: str) -> str:
+    """Remove a line whose text already appeared earlier in the same answer.
+
+    A 1.7B writing from a compact ledger degenerates into repeating an evidence
+    sentence: measured on the smartwatch turn (7 Dec 2026) the answer carried the
+    same paragraph twice and the client read it as two different claims. A line
+    that is identical to one already emitted is never information, so it is
+    dropped deterministically instead of asking the model not to do it. Short
+    lines (< 40 chars after whitespace collapse) are left alone: a repeated
+    header or a bullet label is not the failure.
+    """
+    out, seen = [], set()
+    for line in (answer or "").splitlines():
+        key = " ".join(line.split())
+        if len(key) >= 40:
+            if key in seen:
+                continue
+            seen.add(key)
+        out.append(line)
+    return "\n".join(out)
 
 
 def strip_ids(answer: str) -> str:
     out = []
     for line in (answer or "").splitlines():
         out.append(LEDGER_CITE_RE.sub("", LEDGER_ID_RE.sub("", line)))
-    return "\n".join(out).strip()
+    return drop_repeated_lines("\n".join(out).strip())
+
+
+def _record_ledger(ledger: str) -> bool:
+    """True when the ledger carries candidates, not one narrative sentence."""
+    head = (ledger or "").split("\nQUESTION: ")[0]
+    return any(("fits:" in line or "rejected (" in line or "partial (" in line)
+               for line in head.splitlines())
+
+
+def _cites_record(answer: str, ledger: str) -> bool:
+    urls, codes = _ledger_tokens(ledger)
+    text = answer or ""
+    return (any(url and url in text for url in urls)
+            or any(code in text for code in codes))
+
+
+def _needs_records(answer: str, ledger: str) -> bool:
+    """A candidate ledger answered without citing a single candidate."""
+    if not _record_ledger(ledger):
+        return False
+    urls, codes = _ledger_tokens(ledger)
+    return bool(urls or codes) and not _cites_record(answer, ledger)
 
 
 def _drop_invented_lines(answer: str, ledger: str) -> tuple[str, int]:
-    """Remove the bullet/line that carries an invented URL or model code."""
+    """Remove every line that states a value its record does not contain."""
     urls, codes = _ledger_tokens(ledger)
     kept, dropped = [], 0
     for line in (answer or "").splitlines():
-        bad = False
-        for found in URL_RE.findall(line):
-            url = found.rstrip(".,;)")
-            if url not in urls:
-                bad = True
-        for found in MODEL_CODE_RE.findall(line):
-            if found not in codes:
-                bad = True
-        if bad:
+        if _line_invented(line, ledger, urls, codes):
             dropped += 1
             continue
         kept.append(line)
@@ -1763,6 +1936,40 @@ def tool_result_count(messages: list[dict]) -> int:
     return total
 
 
+def compact_browser_result(value: str) -> str | None:
+    """A `browser_evaluate` reply reduced to the fields the plan reads, still JSON.
+
+    The eval script returns the page title, the DOM price list, up to eight JSON-LD
+    blobs and 4 000 chars of body text: 13-17 kB on a MediaWorld product page.
+    A head/tail cut at RESEARCH_RESULT_CHARS lands in the middle of that JSON, so
+    `research._json_part` decoded nothing and every spec (class, depth, price) was
+    lost — the synthesizer then filled them from the URL slug ("classe-a", "690-mm").
+    Compacting keeps the payload parseable: url, title, the price block and the
+    body text. `ld` is kept only when there is no DOM price to fall back on, and
+    truncated because `parse_ld` reads offers, not the review array.
+    """
+    if not isinstance(value, str) or "### Result" not in value[:80]:
+        return None
+    try:
+        payload = RESEARCH._json_part(value)
+    except Exception:
+        return None
+    if not isinstance(payload, dict) or not payload.get("url"):
+        return None
+    prices = [str(p)[:200] for p in (payload.get("prices") or [])[:12] if p]
+    small = {
+        "url": str(payload.get("url") or "")[:500],
+        "title": str(payload.get("title") or "")[:300],
+        "prices": prices,
+        "text": str(payload.get("text") or "")[:4000],
+    }
+    if not prices:
+        ld = payload.get("ld") or []
+        if ld:
+            small["ld"] = [str(ld[0])[:8000]]
+    return "### Result\n%s" % json.dumps(small, ensure_ascii=False)
+
+
 def cap_tool_results(messages: list[dict], limit: int = TOOL_RESULT_MAX_CHARS,
                      keep_ids: set | None = None) -> int:
     """Trim `role: tool` payloads in place; returns how many were cut.
@@ -1771,6 +1978,8 @@ def cap_tool_results(messages: list[dict], limit: int = TOOL_RESULT_MAX_CHARS,
     knows text is missing and can ask the tool again with a narrower query.
     `keep_ids` are replies the router itself has to parse (find_tool returns
     JSON schemas): a cut there is not a narrower prompt, it is an unparsable one.
+    A `browser_evaluate` reply is compacted instead of cut: a cut destroys the JSON
+    the research plan extracts products from (see `compact_browser_result`).
     """
     if limit <= 0:
         return 0
@@ -1781,6 +1990,10 @@ def cap_tool_results(messages: list[dict], limit: int = TOOL_RESULT_MAX_CHARS,
         nonlocal cut
         if not isinstance(value, str) or len(value) <= limit:
             return value
+        compact = compact_browser_result(value)
+        if compact is not None:
+            cut += 1
+            return compact
         head = int(limit * 0.8)
         tail = limit - head
         cut += 1
@@ -3463,21 +3676,27 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
         bad = _invented(clean, ledger)
-        if not bad:
+        missing = _needs_records(clean, ledger)
+        if not bad and not missing:
             return data, {"X-Verify": "ledger-pass"}
-        log("ledger guard: %d invented item(s): %s"
-            % (len(bad), ", ".join(sorted(set(bad))[:5])))
+        log("ledger guard: %d invented item(s), records cited=%s: %s"
+            % (len(bad), not missing, ", ".join(sorted(set(bad))[:5])))
+        if bad:
+            complaint = ("These are not in the data: %s."
+                         % ", ".join(sorted(set(bad))[:5]))
+        else:
+            complaint = ("The answer names none of the records, while the data "
+                         "carries candidates.")
         try:
             body = json.loads(raw or b"{}")
         except Exception:
             body = {}
         body["messages"] = list(body.get("messages") or []) + [
             {"role": "user", "content": (
-                "These are not in the data: %s. Rewrite the answer using only "
-                "the records that are present, with the same names, numbers and "
-                "links. If no record starts with 'fits:' then nothing qualifies, "
-                "and the answer must say so."
-                % ", ".join(sorted(set(bad))[:5]))}]
+                "%s Rewrite the answer using only the records that are present, "
+                "with the same names, numbers and links, and name the candidates "
+                "the records carry. If no record starts with 'fits:' then nothing "
+                "qualifies, and the answer must say so." % complaint)}]
         conn, headers = self._upstream("POST", path)
         try:
             conn.request("POST", path, body=json.dumps(body).encode(), headers=headers)
@@ -3490,14 +3709,19 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             conn.close()
         still = _invented(second, ledger)
-        if not still:
-            return retry, {"X-Verify": "ledger-repaired"}
-        cleaned, dropped = _drop_invented_lines(strip_ids(second), ledger)
+        cleaned = strip_ids(second)
+        changed = bool(still) or _needs_records(cleaned, ledger)
+        dropped = 0
+        if changed:
+            cleaned, dropped = _drop_invented_lines(cleaned, ledger)
+            if _needs_records(cleaned, ledger):
+                cleaned, dropped = "", 0
         if not cleaned.strip():
             # Nothing survived: the model rewrote the whole answer around a
-            # fabrication. Hand the client the records themselves — an English
-            # data block is worse prose than a sentence and infinitely better than
-            # an invented price, a shop or a link.
+            # fabrication, or answered a candidate ledger without citing one.
+            # Hand the client the records themselves — a data block is worse
+            # prose than a sentence and infinitely better than an invented price,
+            # a shop or a link.
             cleaned = ledger_fallback(ledger)
             dropped = 0
         try:
@@ -3509,7 +3733,7 @@ class Handler(BaseHTTPRequestHandler):
             retry = json.dumps(payload, ensure_ascii=False).encode()
         except Exception:
             pass
-        return retry, {"X-Verify": "ledger-clean"}
+        return retry, {"X-Verify": "ledger-clean" if changed else "ledger-repaired"}
 
     def _verify_payload(self, data: bytes, items, question: str, model: str, path: str):
         """Check the answer against the ledger, one bounded repair, then a caveat.

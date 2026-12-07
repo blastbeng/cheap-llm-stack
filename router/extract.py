@@ -233,9 +233,22 @@ def card_text(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip(" |,;:·-–")
 
 
+# MediaWorld prints a whole-euro price as "499,– €" (comma + en dash for the
+# zero decimals). Neither half of PRICE_RE can match it, so the product page's
+# own DOM price was lost and the ledger said "no price" for a Bosch dryer whose
+# buy box clearly showed 499 (measured 7 Dec 2026). Turn the dash into the zero
+# it stands for before any price regex runs.
+DASH_ZERO_RE = re.compile(r"(\d)\s*([.,])\s*[–—‒-]\s*(?=\s*(?:€|EUR|eur|euro|\b))")
+
+
+def _dash_zero(text: str) -> str:
+    return DASH_ZERO_RE.sub(lambda m: m.group(1) + m.group(2) + "00", text or "")
+
+
 def _amounts(text: str) -> list[float]:
     # "599, 49 €" is how a split whole/decimal price renders once the newline
     # between the two halves is collapsed: glue it back before matching.
+    text = _dash_zero(text)
     text = re.sub(r"(\d)\s*([.,])\s+(\d{1,2})(?=\s*(?:€|EUR|\b))", r"\1\2\3", text or "")
     out = []
     for found in PRICE_RE.finditer(text):
@@ -292,7 +305,7 @@ def snippet_price(text: str):
     the price now. Only used for a trusted shop host, and tagged in the report.
     """
     amounts = []
-    for found in PRICE_RE.finditer(text or ""):
+    for found in PRICE_RE.finditer(_dash_zero(text)):
         value = found.group(1) or found.group(2)
         try:
             amount = float(value.replace(".", "").replace(",", "."))

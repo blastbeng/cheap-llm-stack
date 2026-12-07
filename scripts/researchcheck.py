@@ -21,8 +21,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "router"))
 import urllib.error
 import urllib.request
 
@@ -448,8 +452,135 @@ def case_refusal(runner: Runner):
     return problems, answer
 
 
+MEDIAWORLD_URL = "https://www.mediaworld.it/it/search.html?query=asciugatrice%208%20kg"
+RH80 = ("https://www.mediaworld.it/it/product/_lg-rh80v9avhn-asciugatrice-690-mm-"
+        "classe-a-145100219.html")
+RNA = ("https://www.mediaworld.it/it/product/_lg-rna1008nwk-asciugatrice-8-kg-60-cm-"
+       "classe-a-463719.html")
+BOSCH = ("https://www.mediaworld.it/it/product/_bosch-wth83208ii-asciugatrice-7-kg-"
+         "613-cm-classe-a-394845.html")
+AMZ = "https://amazon.it/dp/B0DK91MTM8"
+
+LEDGER_SERP = """1. ASCIUGATRICE LG RH80V9AVHN Elettrico, 8 kg, profondità 66 ... - MediaWorld
+   %s
+   ASCIUGATRICE LG RH80V9AVHN Elettrico, 8 kg, profondità 66 cm, Bianco, Classe C.
+2. Asciugatrice LG RNA1008NWK, a pompa di calore, 8 kg ... - MediaWorld
+   %s
+   Asciugatrice LG RNA1008NWK, a pompa di calore, 8 kg, profondità 60 cm, Classe D.
+3. BOSCH WTH83208II asciugatrice 7 kg ... - MediaWorld
+   %s
+   Bosch asciugatrice 8 kg, profondità 65,1 cm, Classe E.
+4. Bosch Serie 4 WTH85208II 8 kg
+   %s
+   Bosch Serie 4 asciugatrice 8 kg pompa di calore.
+""" % (RH80, RNA, BOSCH, AMZ)
+
+
+def _browser_payload(url: str, text: str, prices, pad: int = 9000) -> dict:
+    """A MediaWorld `browser_evaluate` reply big enough to need compaction.
+
+    The live page returns 13-17 kB (ld blobs + 4 000 chars of body). The router
+    used to head/tail cut that at 9 000 chars, which broke the JSON and lost
+    every spec: the synthesizer then read class A from the "classe-a" URL slug.
+    """
+    return {"url": url, "title": text.split(".")[0][:80], "prices": prices,
+            "rrp": [], "ld": ["x" * pad], "text": text}
+
+
+def case_ledger(runner=None):
+    """Offline: rejected candidates keep their real specs in the ledger.
+
+    This is the compact-dryers failure of 7 Dec 2026 replayed without a model:
+    three MediaWorld product pages whose URL slugs say "classe-a" but whose own
+    text says class C/D/E at 66/60/65.1 cm, plus one Amazon partial (price, no
+    depth). The ledger must name the three with their real class, depth and
+    price and must not drop them because a partial record exists.
+    """
+    import llm_router as L
+    import research as R
+
+    messages = [{"role": "user", "content": DRYERS_PROMPT}]
+    messages.append({"role": "assistant", "content": None, "tool_calls": [{
+        "id": "c1", "type": "function",
+        "function": {"name": "mcp-tools-lite_web_search",
+                     "arguments": json.dumps({"query": "asciugatrici 8 kg"})}}]})
+    messages.append({"role": "tool", "tool_call_id": "c1", "content": LEDGER_SERP})
+    fill = " Asciugatura a pompa di calore, doppio filtro, programma Eco, 62 dB."
+    pages = [
+        (RH80, "Asciugatrice LG RH80V9AVHN DUAL Inverter. Classe C, profondità "
+               "66 cm, 8 kg." + fill, ["759,08 €", "759,08€"]),
+        (RNA, "Asciugatrice LG RNA1008NWK. Classe D, profondità 60 cm, 8 kg." + fill,
+              ["475,99 €"]),
+        (BOSCH, "Asciugatrice Bosch WTH83208II. Classe E, profondità 65,1 cm, 8 kg."
+                + fill, ["464,49 €"]),
+    ]
+    for index, (url, text, prices) in enumerate(pages, 2):
+        call_id, eval_id = "n%d" % index, "e%d" % index
+        messages.append({"role": "assistant", "content": None, "tool_calls": [{
+            "id": call_id, "type": "function",
+            "function": {"name": "mcp-tools-lite_run_tool",
+                         "arguments": json.dumps({"name": "browser_navigate",
+                                                  "arguments": {"url": url}})}}]})
+        messages.append({"role": "tool", "tool_call_id": call_id, "content": "### Page"})
+        messages.append({"role": "assistant", "content": None, "tool_calls": [{
+            "id": eval_id, "type": "function",
+            "function": {"name": "mcp-tools-lite_run_tool",
+                         "arguments": json.dumps({"name": "browser_evaluate",
+                                                  "arguments": {"function": "() => 0"}})}}]})
+        messages.append({"role": "tool", "tool_call_id": eval_id,
+                         "content": _result(_browser_payload(url, text, prices))})
+    # The partial that used to hide every rejected record.
+    messages.append({"role": "assistant", "content": None, "tool_calls": [{
+        "id": "a1", "type": "function",
+        "function": {"name": "mcp-tools-lite_run_tool",
+                     "arguments": json.dumps({"name": "browser_navigate",
+                                              "arguments": {"url": AMZ}})}}]})
+    messages.append({"role": "tool", "tool_call_id": "a1", "content": "### Page"})
+    messages.append({"role": "assistant", "content": None, "tool_calls": [{
+        "id": "a2", "type": "function",
+        "function": {"name": "mcp-tools-lite_run_tool",
+                     "arguments": json.dumps({"name": "browser_evaluate",
+                                              "arguments": {"function": "() => 0"}})}}]})
+    messages.append({"role": "tool", "tool_call_id": "a2",
+                     "content": _result({"url": AMZ, "title": "Bosch Serie 4",
+                                         "prices": ["439,00 €"], "ld": [],
+                                         "text": "Bosch Serie 4 asciugatrice 8 kg "
+                                                 "pompa di calore." + fill})})
+
+    L.cap_tool_results(messages, L.RESEARCH_RESULT_CHARS)
+    plan = R.plan_for(messages)
+    data = R._collect(messages)
+    records = R._records(data, plan)
+    selected = R._select(records, plan)
+    ledger = "\n".join(item["text"] for item in
+                       R._ledger(plan, records, selected, data))
+    problems = []
+    expected = {
+        "RH80V9AVHN": ("class C", "depth 66 cm", "EUR 759.08"),
+        "RNA1008NWK": ("class D", "depth 60 cm", "EUR 475.99"),
+        "WTH83208II": ("class E", "depth 65.1 cm", "EUR 464.49"),
+    }
+    for model, fragments in expected.items():
+        line = next((ln for ln in ledger.splitlines() if model in ln), "")
+        if not line:
+            problems.append("ledger lost rejected candidate %s" % model)
+            continue
+        for fragment in fragments:
+            if fragment not in line:
+                problems.append("%s ledger line lacks %r: %r"
+                                % (model, fragment, line[:200]))
+        if model == "RH80V9AVHN" and "class A" in line:
+            problems.append("RH80V9AVHN kept the URL slug's class A")
+    if "depth 55.7" in ledger:
+        problems.append("a comparator's 55.7 cm leaked into the ledger")
+    if "Bosch Serie 4" not in ledger:
+        problems.append("the partial record disappeared")
+    return problems, ledger
+
+
 CASES = {
     "dryers": case_dryers,
+    "ledger": case_ledger,
     "dryers-js": case_dryers_js,
     "dryers-none": case_dryers_none,
     "image": case_image,
