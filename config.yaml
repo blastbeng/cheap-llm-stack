@@ -294,7 +294,14 @@ models:
   # measured. On an Italian invoice it returned the right JSON with the date
   # normalised; it is the one 350M specialist that survived testing (the 350M
   # Math model garbles Italian tokens, so arithmetic stays a tool, not a model).
-  # On demand: 0.21 GB and 4 s to load with the page cache warm.
+  # Resident with the rest of `core` (ttl 0, 0.21 GB): it used to run ttl 600
+  # "on demand", and the journal showed `<extract> Unloading model, TTL of 600s
+  # reached` every ten idle minutes — a group's `persistent: true` stops OTHER
+  # groups from evicting a member, it does not keep a member's own TTL from
+  # firing (llama-swap config-schema). The first extraction after the unload
+  # paid 2.6 s against 1.2 s warm, the warm loop loaded it at boot only to have
+  # it evicted, and the documented 3.8 GB resident set was wrong. 0.21 GB of a
+  # 12 GB board buys a stage that is always warm.
   extract:
     name: "LFM2-350M-Extract · JSON from text · 42 tok/s"
     cmd: >
@@ -306,7 +313,7 @@ models:
       ${gen_args}
       --alias extract
       --load-mode mmap
-    ttl: 600
+    ttl: 0
     checkEndpoint: /health
     capabilities:
       in: [text]

@@ -153,6 +153,23 @@ def cases(models: dict, groups: dict):
             "group %r holds deep+vision but swap: false, so they can be "
             "resident together" % deep)
 
+    def persistent_members_never_ttl_out():
+        # A group's `persistent: true` stops OTHER groups from evicting a
+        # member; it does not stop the member's own `ttl` (llama-swap
+        # config-schema). Measured 7 Dec 2026: `extract` sat in core/persistent
+        # with `ttl: 600` and the journal showed `<extract> Unloading model, TTL
+        # of 600s reached` every ten idle minutes — the warm loop loaded it at
+        # boot only to have it evicted, and the first extraction after that paid
+        # 2.6 s against 1.2 s warm.
+        for gid, cfg in groups.items():
+            if not cfg["persistent"]:
+                continue
+            for model in cfg["members"]:
+                ttl = models.get(model, {}).get("ttl")
+                assert ttl == 0, (
+                    "%s is a member of persistent group %r but has ttl %r: it "
+                    "still unloads on its own" % (model, gid, ttl))
+
     def core_is_persistent_and_not_swapping():
         gid = group_of(groups, "embedding-model")
         assert gid is not None, "embedding-model has no group"
@@ -162,6 +179,7 @@ def cases(models: dict, groups: dict):
     return [
         ("model_in_at_most_one_group", no_duplicate_membership, ""),
         ("resident_models_are_persistent", resident_models_are_persistent, ""),
+        ("persistent_members_never_ttl_out", persistent_members_never_ttl_out, ""),
         ("deep_and_vision_swap_each_other", heavy_tiers_share_a_swapping_group, ""),
         ("embedding_group_is_persistent", core_is_persistent_and_not_swapping, ""),
     ]
