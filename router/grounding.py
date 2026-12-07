@@ -254,7 +254,8 @@ def _cosine(a: list[float], b: list[float]) -> float:
     return dot / (na * nb) if na and nb else 0.0
 
 
-def verify(answer: str, items: list[dict], embed_fn, threshold: float = 0.55) -> dict:
+def verify(answer: str, items: list[dict], embed_fn, threshold: float = 0.55,
+           question: str = "") -> dict:
     """Check every claim against the ledger.
 
     Returns `{"total", "supported", "unsupported": [claim...], "ratio"}`.
@@ -263,6 +264,16 @@ def verify(answer: str, items: list[dict], embed_fn, threshold: float = 0.55) ->
     from its best evidence sentence is unsupported even when the embedding
     similarity is high, because paraphrase similarity does not notice a wrong
     date — which is exactly the failure this stack kept shipping.
+
+    `question` is the user's turn: a number it already carried is the user's own
+    premise, not a figure the model invented, so it is not held against the claim
+    (the same rule `_adds_entity` applies to a name the question already had).
+    Measured on the board, 8 Dec 2026: the correct gs-grounded answer "Nel 1991,
+    La ruota della fortuna era condotta da Mike Bongiorno" was flagged unsupported
+    only because 1991 came from the question and not from the snippet, and the
+    client got a false "2 di 3 frasi non sono confermate" caveat. A wrong date the
+    model writes that is neither in the question nor the evidence (1936 for 1956)
+    is still caught.
     """
     claims_ = claims(answer)
     if not claims_:
@@ -280,6 +291,8 @@ def verify(answer: str, items: list[dict], embed_fn, threshold: float = 0.55) ->
     # it, which is what catches a wrong date even when the paraphrase matches.
     block = " ".join(texts)
     block_vec = embed_fn([block])[0]
+    # Numbers the user already stated are premises, not claims to verify.
+    question_numbers = _numbers(question or "")
     supported, unsupported, relations = 0, [], []
     for claim, vec in zip(claims_, claim_vectors):
         best, score = _best(claim, items, vectors, vec)
@@ -289,7 +302,8 @@ def verify(answer: str, items: list[dict], embed_fn, threshold: float = 0.55) ->
         bare = CITATION_RE.sub(" ", claim)
         if ok:
             haystack = (block + " " + " ".join(i["source"] for i in items)).lower()
-            missing_numbers = {n for n in _numbers(bare) if n and n not in haystack}
+            missing_numbers = {n for n in _numbers(bare)
+                               if n and n not in haystack and n not in question_numbers}
             if missing_numbers:
                 ok = False
             if ok:

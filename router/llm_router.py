@@ -3812,7 +3812,7 @@ class Handler(BaseHTTPRequestHandler):
             return data, {}
         if message.get("tool_calls") or not str(content).strip():
             return data, {"X-Verify": "skipped"}
-        result = G.verify(content, items, embed, VERIFY_MIN)
+        result = G.verify(content, items, embed, VERIFY_MIN, question=question)
         extra = {"X-Verify": "pass" if result["ratio"] >= VERIFY_MIN_RATIO else "fail",
                  "X-Verify-Ratio": "%.2f" % result["ratio"],
                  "X-Verify-Claims": "%d/%d" % (result["supported"], result["total"])}
@@ -3830,7 +3830,8 @@ class Handler(BaseHTTPRequestHandler):
                 rewritten = self._repair_answer(question, content, items,
                                                 result["unsupported"], model, path)
                 if rewritten:
-                    second = G.verify(rewritten, items, embed, VERIFY_MIN)
+                    second = G.verify(rewritten, items, embed, VERIFY_MIN,
+                                      question=question)
                     content, result = rewritten, second
                     extra["X-Verify"] = "repaired"
                     extra["X-Verify-Ratio"] = "%.2f" % second["ratio"]

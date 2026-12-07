@@ -531,6 +531,37 @@ def summarize_long_user_turn_still_reason():
     return why == "summarize-long" and route == "reason"
 
 
+# --- a number the question carried is a premise, not an invented figure ------
+# Measured on the board, 8 Dec 2026: the correct gs-grounded answer ("Nel 1991,
+# La ruota della fortuna era condotta da Mike Bongiorno") was flagged 2/3
+# unsupported and got a false "> verifica" caveat, because 1991 came from the
+# question and not from the snippet. The verifier must not hold the user's own
+# number against the claim, but a date in neither the question nor the evidence
+# is still an invention. The stub embed maps every text to one vector, so the
+# similarity gate always passes and the number rule is what each case measures.
+VERIFY_EVIDENCE = [{"id": "S1", "source": "https://example.test/ruota",
+                    "text": "Mike Bongiorno presentò il programma a partire dal "
+                            "1989 per quattordici edizioni fino al 2003."}]
+VERIFY_QUESTION = ("Rispondi solo in base ai risultati: chi conduceva La ruota "
+                   "della fortuna nel 1991?")
+
+
+def _unity_embed(texts):
+    return [[1.0, 0.0] for _ in texts]
+
+
+def verify_accepts_question_number():
+    r = G.verify("Nel 1991, La ruota della fortuna era condotta da Mike Bongiorno.",
+                 VERIFY_EVIDENCE, _unity_embed, 0.55, question=VERIFY_QUESTION)
+    return r["ratio"] == 1.0
+
+
+def verify_rejects_invented_number():
+    r = G.verify("Nel 1936, La ruota della fortuna era condotta da Mike Bongiorno.",
+                 VERIFY_EVIDENCE, _unity_embed, 0.55, question=VERIFY_QUESTION)
+    return r["ratio"] < 1.0
+
+
 CASES = [
     # --- a refusal is recognised -------------------------------------------
     ("refuse-production",
@@ -846,6 +877,14 @@ CASES = [
     ("ledger-repeated-line",
      repeated_line_dropped,
      True, "the same paragraph twice is never two claims"),
+
+    # --- a number from the question is not an invented figure ----------------
+    ("verify-question-number",
+     verify_accepts_question_number,
+     True, "1991 is in the question: echoing it is not a fabrication"),
+    ("verify-invented-number",
+     verify_rejects_invented_number,
+     True, "1936 is in neither question nor evidence: still unsupported"),
 ]
 
 
