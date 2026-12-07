@@ -53,6 +53,10 @@ except Exception as exc:
     print("  [FAIL] cannot list models:", exc); sys.exit(1)
 ' || fail=1
 
+# The router's list is the product surface, not llama-swap's catalogue: exactly
+# `auto` and `embedding-model`. Measured on the board, 7 Dec 2026: the router
+# forwarded all eight ids, so a client's model picker offered `chat`, `tool`,
+# `rag`, `deep`, `extract`, `vision` — each of them a way to bypass routing.
 echo "models (router, what a client sees)"
 curl -fsS --max-time 8 "${ROUTER}/v1/models" 2>/dev/null | python3 -c '
 import json, sys
@@ -60,10 +64,9 @@ try:
     d = json.load(sys.stdin)["data"]
     ids = [m["id"] for m in d]
     print("  -", ", ".join(sorted(ids)))
-    missing = [m for m in ("auto", "embedding-model", "chat", "tool", "rag", "extract", "deep", "vision")
-               if m not in ids]
-    if missing:
-        print("  [FAIL] router is not advertising:", ", ".join(missing)); sys.exit(1)
+    if sorted(ids) != ["auto", "embedding-model"]:
+        print("  [FAIL] the public surface is auto + embedding-model, got:", ", ".join(ids))
+        sys.exit(1)
     auto = [m for m in d if m["id"] == "auto"]
     cap = (auto[0].get("capabilities") or {}) if auto else {}
     if not cap.get("function_calling") or not cap.get("vision"):
@@ -71,6 +74,20 @@ try:
 except Exception as exc:
     print("  [FAIL] cannot list models through the router:", exc); sys.exit(1)
 ' || fail=1
+
+# A tier id is ops-only but still honoured on the wire: that is how an operator
+# debugs one tier without an alias entry in llama-swap. Hiding it from the list
+# must not break an explicit request.
+echo "ops tier id (model: chat still answers)"
+code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 120 \
+    "${ROUTER}/v1/chat/completions" -H 'Content-Type: application/json' \
+    -d '{"model":"chat","max_tokens":4,"messages":[{"role":"user","content":"ping"}]}' \
+    2>/dev/null)
+if [ "${code}" = "200" ]; then
+    echo "  [ok]   model=chat answered 200"
+else
+    echo "  [FAIL] model=chat -> HTTP ${code}"; fail=1
+fi
 
 # A client whose OpenAI connection carries a prefix sends `cheap/auto`, not
 # `auto` (measured live 4 Dec 2026: the router answered 404). This probe is the

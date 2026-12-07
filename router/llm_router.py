@@ -630,6 +630,45 @@ SCHEMA_FREE_ROUTES = {"fast", "assistant", "reason", "rag", "synth", "deep", "ex
 # `cheap/auto`; the wire then carries the prefix, and llama-swap has no such id.
 MODEL_IDS = set(ROUTE_MODEL.values())
 
+# The ids a client may see in GET /v1/models. Everything else llama-swap serves
+# is an ops id: `auto` is the product, `embedding-model` is the embedding
+# surface, and a tier name (`chat`, `tool`, `rag`, `deep`, `extract`, `vision`)
+# is an implementation detail a client must not be able to pin. A tier id is
+# still honoured when it arrives on the wire -- that is how an operator debugs
+# one tier -- it is simply never advertised.
+PUBLIC_MODEL_IDS = ("auto", "embedding-model")
+
+
+def public_catalogue(data: dict) -> dict:
+    """The body of GET /v1/models: `auto` first, `embedding-model` second.
+
+    llama-swap lists every tier it is configured with; a client reading that
+    list would see six ops ids and could pin one, bypassing every routing
+    decision. Measured on the board, 7 Dec 2026: Open WebUI's model picker
+    showed all eight ids for a product whose surface is two.
+
+    `data` is the upstream body and is never modified. Everything but the
+    embedding model is dropped; `auto` is always synthesised, so the entry keeps
+    the capabilities this orchestrator actually offers and exists even when
+    llama-swap is configured without it.
+    """
+    out = dict(data) if isinstance(data, dict) else {}
+    models = data.get("data") if isinstance(data, dict) else None
+    kept = [m for m in (models if isinstance(models, list) else [])
+            if isinstance(m, dict) and m.get("id") == "embedding-model"]
+    out["data"] = [{
+        "id": "auto",
+        "object": "model",
+        "created": int(time.time()),
+        "owned_by": "cheap-llm-stack",
+        "name": "auto · orchestrator (tools + vision, routes per request)",
+        "context_length": CONTEXT_LENGTH,
+        "capabilities": {"function_calling": True, "vision": True, "embeddings": False},
+        "supported_parameters": ["tools", "tool_choice", "parallel_tool_calls",
+                                 "reasoning_budget_tokens", "max_tokens", "stream"],
+    }] + kept
+    return out
+
 
 def bare_model(name: str) -> str:
     """Strip a proxy prefix from a model id: `cheap/auto` -> `auto`.
@@ -3989,12 +4028,15 @@ class Handler(BaseHTTPRequestHandler):
         return touched
 
     def _models(self):
-        """Advertise llama-swap's models plus the orchestrator itself.
+        """Advertise the two public ids: `auto` and `embedding-model`.
 
-        Clients pick from this list, and a concrete id is forwarded verbatim, so
-        without an `auto` entry every request would bypass routing. The entry
-        declares function calling and vision because the orchestrator may pick a
-        model that has them.
+        Clients pick from this list, and `auto` must be in it or every request
+        would bypass routing. The tiers llama-swap runs (`chat`, `tool`, `rag`,
+        `deep`, `extract`, `vision`) are ops ids: a client that saw them could
+        pin one and skip every decision this router makes, and the product's
+        surface is exactly `auto` plus `embedding-model`. A tier id is still
+        honoured when a client sends it explicitly — that is how an operator
+        debugs one tier — it is simply not advertised.
         """
         try:
             conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=60)
@@ -4005,21 +4047,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             return self._json(502, {"error": {"message": "llama-swap unreachable: %s" % exc,
                                               "type": "upstream_error"}})
-        models = data.get("data")
-        if isinstance(models, list) and not any(
-                isinstance(m, dict) and m.get("id") == "auto" for m in models):
-            models.insert(0, {
-                "id": "auto",
-                "object": "model",
-                "created": int(time.time()),
-                "owned_by": "cheap-llm-stack",
-                "name": "auto · orchestrator (tools + vision, routes per request)",
-                "context_length": CONTEXT_LENGTH,
-                "capabilities": {"function_calling": True, "vision": True, "embeddings": False},
-                "supported_parameters": ["tools", "tool_choice", "parallel_tool_calls",
-                                         "reasoning_budget_tokens", "max_tokens", "stream"],
-            })
-        body = json.dumps(data).encode()
+        body = json.dumps(public_catalogue(data)).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))

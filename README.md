@@ -73,8 +73,15 @@ the 12 GB is page cache and KV.
 | `vision` | LFM3-VL-2B + mmproj | 1.25 GB | — | — | images, OCR, screenshots |
 
 Every model answers to exactly one id: llama-swap carries no `aliases:` entries,
-so `GET /v1/models` lists exactly the seven ids above and nothing else. What a
-client can also send are the router's *route* names — `fast`/`assistant` → `chat`,
+so **llama-swap's** `GET /v1/models` lists exactly the seven ids above and
+nothing else. The router does not forward that list: measured on the board, 7
+Dec 2026, it did, so the list a client read carried six ops ids (`chat`, `deep`,
+`extract`, `rag`, `tool`, `vision`) beside the two public ones — each of them a
+way to pin a tier and bypass every routing decision. Its own `GET /v1/models`
+now advertises exactly `auto` and `embedding-model`; a tier id is still honoured
+when a client sends it explicitly (that is how an operator debugs one tier), it
+is just never listed. A client can also send the router's *route* names —
+`fast`/`assistant` → `chat`,
 `reason`/`synth` → `rag`, `tools` → `tool`, `extract` → `extract`, `vision`/
 `vision-docs` → `vision`, `deep` → `deep`, `embedding` → `embedding-model` — plus
 the magic `auto`; the router resolves a route to its model and that route's
@@ -225,6 +232,25 @@ model is not asked to remember facts; it is asked to read the evidence in front 
    now counts the body with that model's own tokenizer and tightens the target
    by the measured ratio (`tokenizer_cap`; `budget.correct_target`). `chat`,
    `tool` and `rag` keep the estimate: their cap sits far below the window.
+   The same paste now answers **200** with a real extraction, and the wire body
+   is **3 366 tokens** against the 4 096 window (`timings.prompt_n`; 2 897 by
+   the estimator after `15 239` counted on the 12 638-token guess — 1.206x).
+   Latency, four cache-miss runs (fresh nonce each): 39.4, 50.0, 61.1, 62.2 s —
+   median **55.6 s**, worst **62.2 s**. One caveat that is a different limit:
+   the `extract` tier allows 256 output tokens, so a JSON answer that wants
+   more is cut mid-object and does not parse (one of four runs here); the
+   prompt fit is not involved.
+
+   Fitting must never cost the question. A `response_format` request gets the
+   router's JSON instruction appended as a second user message, and the ladder
+   read that as "an earlier turn": it dropped the 44 157-char paste and kept the
+   instruction, so the 350M answered about the note (measured 7 Dec 2026, 108
+   tokens on the wire). Two adjacent user messages are now one turn — the
+   fallback is truncating the paste with a marker, tail kept, instruction
+   intact — and the last-resort step asks the current fit state instead of the
+   flag from before the cuts, so a note only appears when a turn was really
+   dropped.
+
    Older tool results are excerpted to 400 chars, then
    the oldest *exchanges* (one assistant reply plus the tool replies that answer
    it) are replaced by a single system note, then the newest results, then the

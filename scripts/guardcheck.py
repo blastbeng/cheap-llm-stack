@@ -246,6 +246,40 @@ def window_limited_target_is_measured():
     return extract < target and honest is None
 
 
+def advertised_catalogue_is_public():
+    """GET /v1/models advertises `auto` and `embedding-model`, nothing else.
+
+    Measured on the board, 7 Dec 2026: the router forwarded llama-swap's whole
+    catalogue, so Open WebUI's picker offered `chat`, `tool`, `rag`, `deep`,
+    `extract`, `vision` — ids that bypass every routing decision when selected.
+    The two public entries must survive verbatim (the embedding one is the
+    upstream object, not a copy) and the upstream body must not be mutated.
+    """
+    embed = {"id": "embedding-model", "context_length": 4096}
+    upstream = [{"id": "chat"}, embed, {"id": "rag"}, {"id": "vision"}]
+    out = R.public_catalogue({"object": "list", "data": upstream})
+    return ([m["id"] for m in out["data"]] == ["auto", "embedding-model"]
+            and out["data"][1] is embed
+            and out.get("object") == "list"
+            and [m["id"] for m in upstream] == ["chat", "embedding-model", "rag", "vision"])
+
+
+def advertised_catalogue_always_has_auto():
+    """An empty, missing or malformed upstream body still lists the orchestrator.
+
+    `auto` is synthesised, so the one id every client needs is never missing;
+    the entry has to claim the two capabilities the router may route to.
+    """
+    for upstream in ({}, {"data": None}, {"data": [{"id": "chat"}]}, None):
+        out = R.public_catalogue(upstream)
+        ids = [m.get("id") for m in out["data"]]
+        auto = out["data"][0]
+        cap = auto.get("capabilities") or {}
+        if ids != ["auto"] or not cap.get("function_calling") or not cap.get("vision"):
+            return False
+    return True
+
+
 # (name, callable, expected, note)
 # Bodies for the routing cases at the bottom: the measured shape of an Open WebUI
 # multimodal agent turn — schemas attached, a call issued, its result handed back.
@@ -440,6 +474,18 @@ CASES = [
     ("public-payload-non-json",
      lambda: R.Handler._public_payload(b"data: [DONE]", "auto") == b"data: [DONE]",
      True, "a body that is not JSON is never touched"),
+
+    # --- the advertised list is the same surface ----------------------------
+    # Measured on the board, 7 Dec 2026: GET /v1/models forwarded llama-swap's
+    # whole catalogue, so a client's model picker offered `chat`, `tool`, `rag`,
+    # `deep`, `extract`, `vision` — ids that bypass routing when selected. The
+    # surface is `auto` + `embedding-model`; a tier id still works when sent.
+    ("public-list-two-ids",
+     advertised_catalogue_is_public,
+     True, "six ops ids are hidden; auto and embedding-model are the surface"),
+    ("public-list-always-auto",
+     advertised_catalogue_always_has_auto,
+     True, "an unconfigured or empty upstream still advertises the orchestrator"),
 
     # --- the window-limited target comes from the tokenizer, not the guess ---
     ("budget-window-tokenizer",
