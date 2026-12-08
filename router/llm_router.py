@@ -169,6 +169,15 @@ JSON_MIN_MAX_TOKENS = int(os.environ.get("ROUTER_JSON_MIN_MAX_TOKENS", "256"))
 # 2026: max_tokens 200 -> 356 chars of reasoning_content and an EMPTY content;
 # 700 -> the answer after the thought. 1024 is 256 of thought plus room.
 REASON_MIN_MAX_TOKENS = int(os.environ.get("ROUTER_REASON_MIN_MAX_TOKENS", "1024"))
+# The assistant route also thinks (ROUTE_BUDGET["assistant"] = 96) and the thought
+# shares max_tokens with the answer, but it had no floor. Measured on the board,
+# 8 Dec 2026: "In una frase: cosa è il protocollo TCP?" with max_tokens 60 came
+# back finish_reason length with EMPTY content — the whole 60 tokens went into the
+# thought, so a client that caps the answer short gets nothing. Same rule as
+# TOOLS/JSON/REASON: raise the ceiling, never lower a client's value (96 of
+# thought + 256 of answer room). This is not applied to `fast`: chitchat there
+# thinks for 32 tokens and a raised ceiling would let a one-liner ramble.
+ASSISTANT_MIN_MAX_TOKENS = int(os.environ.get("ROUTER_ASSISTANT_MIN_MAX_TOKENS", "352"))
 # A tool turn is two different jobs and they want opposite budgets.
 #   * emitting a call  -> 32 tokens of thinking is measured 7/7 at 17-19 s;
 #   * writing the answer from the tool result -> the thinking has to FIT, or the
@@ -2657,6 +2666,15 @@ def apply_route_knobs(body: dict, route: str) -> dict:
             value = body.get(field)
             if not isinstance(value, int) or value < REASON_MIN_MAX_TOKENS:
                 body[field] = REASON_MIN_MAX_TOKENS
+    if route == "assistant":
+        # The thought (96) and the answer share max_tokens; a client cap below the
+        # thought leaves no answer (see ASSISTANT_MIN_MAX_TOKENS). Raise only the
+        # ceiling, never lower a value the client set higher.
+        fields = [f for f in ("max_tokens", "max_completion_tokens") if f in body] or ["max_tokens"]
+        for field in fields:
+            value = body.get(field)
+            if not isinstance(value, int) or value < ASSISTANT_MIN_MAX_TOKENS:
+                body[field] = ASSISTANT_MIN_MAX_TOKENS
     guarded = False
     if route in ("tools", "deep") and body.get("tools") and TOOL_LOOP_MAX_RESULTS > 0:
         used = tool_result_count(msgs)

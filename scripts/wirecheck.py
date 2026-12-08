@@ -261,6 +261,22 @@ def the_forced_tool_turn_carries_one_leading_nudge():
 
 
 @case
+def a_short_answer_cap_still_fits_the_thought():
+    # Measured on the board, 8 Dec 2026: "In una frase: cosa è il protocollo TCP?"
+    # with max_tokens 60 -> finish_reason length and EMPTY content, because the
+    # assistant route spends 96 tokens thinking and the answer shares max_tokens.
+    out = R.apply_route_knobs(
+        {"messages": [{"role": "user", "content": "x"}], "max_tokens": 60}, "assistant")
+    assert out["max_tokens"] >= R.ASSISTANT_MIN_MAX_TOKENS, out["max_tokens"]
+    # A ceiling the client set higher is never lowered.
+    big = R.apply_route_knobs({"messages": [], "max_tokens": 900}, "assistant")
+    assert big["max_tokens"] == 900, big["max_tokens"]
+    # `fast` is chitchat: its ceiling is left alone so a one-liner stays terse.
+    fast = R.apply_route_knobs({"messages": [], "max_tokens": 20}, "fast")
+    assert fast["max_tokens"] == 20, fast["max_tokens"]
+
+
+@case
 def a_model_is_retrieved_by_its_public_id():
     # OpenAI's models.retrieve (GET /v1/models/{id}) must answer with the same
     # two-object surface the list advertises, and must never confirm an ops id.
