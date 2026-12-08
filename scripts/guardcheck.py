@@ -414,14 +414,16 @@ def advertised_catalogue_is_public():
     Measured on the board, 7 Dec 2026: the router forwarded llama-swap's whole
     catalogue, so Open WebUI's picker offered `chat`, `tool`, `rag`, `deep`,
     `extract`, `vision` — ids that bypass every routing decision when selected.
-    The two public entries must survive verbatim (the embedding one is the
-    upstream object, not a copy) and the upstream body must not be mutated.
+    Both entries are synthesised from the router's own template, so the
+    upstream object never reaches the client verbatim (it named llama-swap and
+    advertised tools on the embedder) and the upstream body is not mutated.
     """
     embed = {"id": "embedding-model", "context_length": 4096}
     upstream = [{"id": "chat"}, embed, {"id": "rag"}, {"id": "vision"}]
     out = R.public_catalogue({"object": "list", "data": upstream})
     return ([m["id"] for m in out["data"]] == ["auto", "embedding-model"]
-            and out["data"][1] is embed
+            and out["data"][1] is not embed
+            and out["data"][1].get("supported_parameters") == ["input", "encoding_format"]
             and out.get("object") == "list"
             and [m["id"] for m in upstream] == ["chat", "embedding-model", "rag", "vision"])
 
@@ -429,15 +431,20 @@ def advertised_catalogue_is_public():
 def advertised_catalogue_always_has_auto():
     """An empty, missing or malformed upstream body still lists the orchestrator.
 
-    `auto` is synthesised, so the one id every client needs is never missing;
-    the entry has to claim the two capabilities the router may route to.
+    `auto` and the always-resident embedder are synthesised, so the two ids a
+    client needs are never missing; the `auto` entry has to claim the two
+    capabilities the router may route to, and the embedder only its own.
     """
     for upstream in ({}, {"data": None}, {"data": [{"id": "chat"}]}, None):
         out = R.public_catalogue(upstream)
         ids = [m.get("id") for m in out["data"]]
         auto = out["data"][0]
         cap = auto.get("capabilities") or {}
-        if ids != ["auto"] or not cap.get("function_calling") or not cap.get("vision"):
+        embed = out["data"][1].get("capabilities") or {}
+        if (ids != ["auto", "embedding-model"]
+                or not cap.get("function_calling") or not cap.get("vision")
+                or cap.get("embeddings")
+                or not embed.get("embeddings") or embed.get("function_calling")):
             return False
     return True
 
