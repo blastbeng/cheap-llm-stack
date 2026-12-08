@@ -489,6 +489,30 @@ def the_stream_carries_every_choice_by_index():
 
 
 
+@case
+def no_text_route_is_born_with_an_unbounded_answer():
+    # Measured on the board, 8 Dec 2026: with no `max_tokens` from the client,
+    # `Quali sono i tre fiumi più lunghi d'Europa?` generated 2359 tokens in
+    # 262 s, still looping, on the only slot of a shared tier. llama.cpp reads
+    # a missing cap as -1, so every text route now carries one.
+    for route in ("assistant", "fast", "extract"):
+        body = R.apply_route_knobs({"messages": [{"role": "user", "content": "x"}]},
+                                   route, "probe")
+        assert isinstance(body.get("max_tokens"), int), (route, body)
+    assert R.apply_route_knobs({"messages": []}, "assistant", "default")["max_tokens"] == 512
+    assert R.apply_route_knobs({"messages": []}, "fast", "trivial")["max_tokens"] == 192
+    assert R.apply_route_knobs({"messages": []}, "extract", "extract-json")["max_tokens"] == 256
+    # The routes whose job needs room keep their own floor, not the answer map.
+    assert R.apply_route_knobs({"messages": []}, "reason", "reasoning")["max_tokens"] == R.REASON_MIN_MAX_TOKENS
+    assert R.apply_route_knobs({"messages": []}, "tools", "tools")["max_tokens"] == R.TOOLS_MIN_MAX_TOKENS
+    assert R.apply_route_knobs({"messages": []}, "synth", "tool-result")["max_tokens"] == R.SYNTH_MIN_TOKENS
+    # The client's cap always wins, in either field, and is never doubled.
+    assert R.apply_route_knobs({"messages": [], "max_tokens": 2000},
+                               "assistant", "default")["max_tokens"] == 2000
+    out = R.apply_route_knobs({"messages": [], "max_completion_tokens": 700}, "fast", "trivial")
+    assert out["max_completion_tokens"] == 700 and "max_tokens" not in out, out
+
+
 def main() -> int:
     failed = 0
     for fn in CASES:

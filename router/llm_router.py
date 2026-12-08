@@ -192,6 +192,23 @@ REASON_MIN_MAX_TOKENS = int(os.environ.get("ROUTER_REASON_MIN_MAX_TOKENS", "1024
 # the client's cap is honoured. The routes whose *job* needs room (tools, json,
 # reason, synth) keep their floor instead -- there the answer itself does not fit.
 ASSISTANT_ANSWER_MIN = int(os.environ.get("ROUTER_ASSISTANT_ANSWER_MIN", "64"))
+# The other half of the same contract: the *answer* needs a ceiling too. A body
+# with no `max_tokens` is not "the client trusts us", it is llama.cpp at -1: the
+# model generates until EOS or until the 16 384-token context is full, which on
+# a tier that shares two cores is most of an hour. Measured on the board, 8 Dec
+# 2026, `Quali sono i tre fiumi più lunghi d'Europa?` with no client cap:
+# 1201 completion tokens in 131 s, still looping, then 2359 tokens in 262 s on
+# the same question a session later. The ceiling is only introduced when the
+# client sent none (a client that names its own cap keeps it, as everywhere
+# else) and it is generous: 512 tokens is ~1 000 words, more than any of the
+# measured good answers (352 tokens for TCP/UDP, 270 for a markdown table).
+# `reason`/`tools`/`synth`/json keep their own floors above; this map only
+# covers the routes that had no ceiling at all.
+ANSWER_MAX_TOKENS = {
+    "fast": int(os.environ.get("ROUTER_FAST_MAX_TOKENS", "192")),
+    "assistant": int(os.environ.get("ROUTER_ANSWER_MAX_TOKENS", "512")),
+    "extract": int(os.environ.get("ROUTER_EXTRACT_MAX_TOKENS", "256")),
+}
 # A route with no entry in ROUTE_BUDGET used to forward *no* budget at all, and
 # llama.cpp reads a missing budget as "unrestricted" (-1): `fast` spent 106-136
 # tokens of thought to answer "Ciao, come stai?" (4.8 s for a 6-token answer),
@@ -3016,6 +3033,21 @@ class TextCallSniffer:
         return calls
 
 
+def answer_ceiling(body: dict, route: str) -> None:
+    """Give a route a ceiling on the answer when the client named none.
+
+    llama.cpp reads a missing `max_tokens` as -1, i.e. generate until the
+    context is full. On a shared two-core board a looping 1.7B then holds the
+    only slot for minutes (measured: 2359 tokens, 262 s, one question). The
+    client's own cap always wins; this only fills a hole.
+    """
+    if any(isinstance(body.get(f), int) for f in ("max_tokens", "max_completion_tokens")):
+        return
+    cap = ANSWER_MAX_TOKENS.get(route)
+    if cap:
+        body["max_tokens"] = cap
+
+
 def apply_route_knobs(body: dict, route: str, why: str = "") -> dict:
     """Per-route sampling knobs: thinking budget, a token floor, a temperature floor."""
     msgs = body.get("messages") or []
@@ -3055,6 +3087,7 @@ def apply_route_knobs(body: dict, route: str, why: str = "") -> dict:
         # its 4 k window thinking instead of copying fields.
         if "reasoning_budget_tokens" not in body and "thinking_budget_tokens" not in body:
             body["reasoning_budget_tokens"] = ROUTE_BUDGET["extract"]
+        answer_ceiling(body, route)
         return body
     if route == "reason":
         # `rag` runs with --reasoning off because the synthesis turn must not
@@ -3137,6 +3170,9 @@ def apply_route_knobs(body: dict, route: str, why: str = "") -> dict:
             value = body.get(field)
             if not isinstance(value, int) or value < TOOLS_MIN_MAX_TOKENS:
                 body[field] = TOOLS_MIN_MAX_TOKENS
+    # The answer ceiling comes before the budget block: the tight-cap rule reads
+    # the caps that are on the body, and this is where the body gets one.
+    answer_ceiling(body, route)
     # One explicit thinking ceiling for every route. A missing entry used to mean
     # "send nothing", which llama.cpp reads as unrestricted (-1): that is how a
     # greeting came to spend 136 tokens of thought and a 30-token client cap came
