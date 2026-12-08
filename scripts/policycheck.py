@@ -156,6 +156,24 @@ def the_language_guess_covers_a_short_time_question():
     assert P.language_guess("Quel jour sommes-nous ?") == ""
 
 
+@case
+def a_continuation_is_elliptical_not_just_short():
+    # `is_continuation` separates "leans on the thread" from "asks its own
+    # question" for the one decision that spends a classifier call on it: a
+    # sticky `fast` tier re-decides unless the turn continues the thread.
+    assert P.is_continuation("E quanto costa?")
+    assert P.is_continuation("Come stai?")
+    assert P.is_continuation("Poi?")
+    assert P.is_continuation("approfondisci il discorso sui modelli MoE con esempi")
+    assert P.is_continuation("spiegami meglio il three-way handshake")
+
+    # A standalone question that happens to be short is not a continuation:
+    # this is the measured 262 s case, and it must be re-decided cold.
+    assert not P.is_continuation("Quali sono i tre fiumi più lunghi d'Europa?")
+    assert not P.is_continuation("Spiega come funziona il protocollo TCP in dettaglio")
+    assert not P.is_continuation("")
+
+
 def main() -> int:
     failed = 0
     for fn in CASES:

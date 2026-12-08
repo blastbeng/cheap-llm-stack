@@ -696,6 +696,33 @@ SAVE_WITH_TOOLS = {"model": "auto", "messages": [
         "parameters": {"type": "object", "properties": {"content": {"type": "string"}}}}}]}
 
 
+# A thread that opened with a greeting and now carries a real question. The
+# greeting is what the old rules read: `_decide_cold` judged chit-chat and
+# trivia on the concatenation of every message, so "ciao" in the history sent
+# the question below to `fast` (16-token thought) even after a sticky route had
+# already been re-decided to `assistant`.
+A_CHATTY_THREAD_THEN_A_QUESTION = {"model": "auto", "messages": [
+    {"role": "user", "content": "ciao!"},
+    {"role": "assistant", "content": "Ciao! Come posso aiutarti oggi?"},
+    {"role": "user", "content": "Quali sono i tre fiumi più lunghi d'Europa?"},
+]}
+A_CHATTY_THREAD_THEN_A_FOLLOWUP = {"model": "auto", "messages": [
+    {"role": "user", "content": "ciao!"},
+    {"role": "assistant", "content": "Ciao! Come posso aiutarti oggi?"},
+    {"role": "user", "content": "E come stai?"},
+]}
+
+
+def decide_after(route: str, body: dict, ip: str):
+    """`decide` for a body whose session already remembers `route`."""
+    key = R.session_key({}, body, ip)
+    R.sticky_put(key, route)
+    try:
+        return R.decide(body, {}, ip)
+    finally:
+        R.sticky_drop(key)
+
+
 def memory_question_routes_to_assistant():
     return R.decide(MEMORY_BODY, {}, "192.0.2.9")[:2] == ("assistant", "memory")
 
@@ -1422,6 +1449,21 @@ CASES = [
     ("note-no-language-no-suffix",
      lambda: R.with_language("Rule.", "Hello there", "") == "Rule.",
      True, "an unidentified language leaves the frame untouched"),
+
+    # --- the tier belongs to the turn, not to the session --------------------
+    ("sticky-fast-releases-a-new-question",
+     lambda: decide_after("fast", A_CHATTY_THREAD_THEN_A_QUESTION,
+                          "192.0.2.61")[0] != "fast",
+     True, "a greeting must not pin the next, unrelated question to the fast tier"),
+    ("sticky-fast-holds-a-followup",
+     lambda: decide_after("fast", A_CHATTY_THREAD_THEN_A_FOLLOWUP,
+                          "192.0.2.62")[:2] == ("fast", "sticky")
+     and True,
+     True, "a short elliptical turn still belongs to the thread's tier"),
+    ("a-thread-greeting-is-not-the-question",
+     lambda: R.decide(A_CHATTY_THREAD_THEN_A_QUESTION, {},
+                      "192.0.2.63")[0] != "fast",
+     True, "rules 5a/5b read the last user turn, not the whole history"),
 ]
 
 

@@ -423,6 +423,34 @@ def is_followup(text: str, prior_turns: int) -> bool:
     return not names_entity(text)
 
 
+# A turn that leans on the thread instead of asking its own question. Short
+# enough to be elliptical ("e quanto costa?", "come stai?", "perché?"), or
+# opening with the conjunction, anaphor or imperative that only makes sense
+# against what came before ("poi?", "approfondisci", "spiegami meglio il
+# three-way handshake"). It is a *cheap* test used where re-deciding a turn
+# costs a classifier call: `is_followup` answers a different question (does the
+# turn have a referent above it?) and a standalone "Quali sono i tre fiumi più
+# lunghi d'Europa?" passes it, because the refusal the frame avoids is not the
+# same thing as the tier the turn deserves.
+CONTINUATION_RE = re.compile(
+    r"^(?:e|ed|and|ma|per[òo]|but|poi|anche|invece|quindi|allora|ok|okay|"
+    r"approfondisci|continua|prosegui|spiegami|dimmi|fammi|mostrami|"
+    r"perch[ée]|come mai|in che senso|tipo|ad esempio|esempio)\b",
+    re.I,
+)
+CONTINUATION_WORDS = 6
+
+
+def is_continuation(text: str) -> bool:
+    """True for a short or elliptical turn that continues the thread."""
+    text = (text or "").strip()
+    if not text:
+        return False
+    if len(text.split()) <= CONTINUATION_WORDS:
+        return True
+    return bool(CONTINUATION_RE.match(text))
+
+
 def listwise(tools: list) -> list[str]:
     names = []
     for entry in tools or []:

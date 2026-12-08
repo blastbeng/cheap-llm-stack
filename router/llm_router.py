@@ -3324,6 +3324,30 @@ def decide(body: dict, headers, client_ip: str) -> tuple[str, str]:
         return "tools", "tools"
 
     if sticky:
+        # A remembered route belongs to the *thread*, not to the session. It is
+        # right for a turn that leans on the thread ("e quanto costa?"), wrong
+        # for a fresh question that merely happens to arrive in the same one.
+        # Measured on the board, 8 Dec 2026: `ciao!` put a session on `fast`
+        # (budget 0), and the next, unrelated question — the three longest
+        # rivers in Europe — ran there with the 16-token thought of a trivial
+        # turn: 2359 tokens of self-correcting monologue in 262 s, on a question
+        # the cold decision answers on `assistant` in 52 s.
+        #
+        # Only `fast` is re-decided. It is the chit-chat/trivia tier and the
+        # cheapest place to be wrong; `assistant` and `reason` are the general
+        # tiers, where a switch throws away the prompt cache of a live thread
+        # for no gain, and a cold `reason` for a short follow-up is worse than
+        # the tier already holding it. The cold path is free when a rule
+        # decides (a greeting, a code block); it costs one classifier call only
+        # when the turn is genuinely ambiguous.
+        if sticky == "fast" and not POLICY.is_continuation(ask):
+            route, reason = _decide_cold(msgs, text, body)
+            if route != sticky:
+                log("re-deciding session %s: sticky %s -> %s (%s)"
+                    % (key[:12], sticky, route, reason))
+                sticky_put(key, route)
+                return route, reason
+            return sticky, "sticky-" + reason
         return sticky, "sticky"
 
     route, reason = _decide_cold(msgs, text, body)
@@ -3394,25 +3418,37 @@ def _decide_cold(msgs: list[dict], text: str, body: dict) -> tuple[str, str]:
     if SUMMARY_RE.search(ask) and (len(ask) > 2500 or len(ask.split()) > 400):
         return "reason", "summarize-long"
 
+    # Rules 5 and 6 are about the *current turn*, so they read `ask` and not the
+    # thread: `text` is the concatenation of every message, and judged on it a
+    # thread that once said "ciao" is chit-chat forever. Measured on the board,
+    # 8 Dec 2026: `ciao!` followed by "Quali sono i tre fiumi più lunghi
+    # d'Europa?" reached step 5a through the greeting in the history and left
+    # the 1.7B with a 16-token thought — 2359 tokens of self-correcting
+    # monologue, 262 s, where the same question alone is `assistant` in 52 s.
+    # Code and reasoning keep reading `text`: a code block anywhere in the turn
+    # is still a code block.
+    ask_low = (ask or "").lower().strip()
+    ask_words = len(ask_low.split())
+
     # 5a. small talk: greetings, thanks, "are you there"
-    if words <= 10 and CHITCHAT_RE.search(low) and not EXPLAIN_RE.search(text):
+    if ask_words <= 10 and CHITCHAT_RE.search(ask_low) and not EXPLAIN_RE.search(ask):
         return "fast", "chitchat"
 
     # 5b. trivial / short factual
     if (
-        words <= 12
-        and len(text) <= 90
-        and SHORT_HINT_RE.search(low)
-        and not EXPLAIN_RE.search(text)
-        and not TECH_RE.search(text)
+        ask_words <= 12
+        and len(ask) <= 90
+        and SHORT_HINT_RE.search(ask_low)
+        and not EXPLAIN_RE.search(ask)
+        and not TECH_RE.search(ask)
         # facts and named entities are not trivia: a 1.7B gets them wrong
-        and not FACTUAL_RE.search(text)
-        and not has_proper_noun(text)
+        and not FACTUAL_RE.search(ask)
+        and not has_proper_noun(ask)
     ):
         return "fast", "trivial"
 
     # 6. translate of short strings -> fast tier is enough
-    if TRANSLATE_RE.search(text) and words <= 40:
+    if TRANSLATE_RE.search(ask) and ask_words <= 40:
         return "fast", "translate-short"
 
     # 7. the model reads the request. Everything above is a case where a rule is
