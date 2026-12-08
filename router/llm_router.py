@@ -5185,10 +5185,6 @@ class Handler(BaseHTTPRequestHandler):
             out.append(usage_event())
         out.append(b"data: [DONE]\n\n")
         return b"".join(out)
-        for start in range(0, len(content), 60):
-            out.append(event({"content": content[start:start + 60]}))
-        out.extend(finish_events(finish))
-        return b"".join(out)
 
     def _repair_json(self, data: bytes, allowed: set) -> bytes:
         """Non-streaming: `content` holding a text tool call becomes `tool_calls`.
