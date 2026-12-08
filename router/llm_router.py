@@ -4206,6 +4206,22 @@ class Handler(BaseHTTPRequestHandler):
                 if clock_text:
                     return self._emit_text("assistant", "clock", clock_text,
                                            client_stream, t0)
+            # A literal operation in the question is arithmetic, not a fact and
+            # not evidence: `quanto fa 12 per 12?` is answered here in 0 ms. The
+            # fast tier read Italian "per" as division and answered 1 (board,
+            # 8 Dec 2026: `27 per 3` -> 9 too), so the model is not asked. A
+            # tool loop in flight, an image, a background job and a JSON request
+            # keep their path: `CALC.plain` rejects anything that is not only
+            # the expression.
+            if CALC.ENABLED and not self._json_wants \
+                    and not POLICY.is_task_prompt(question) \
+                    and not has_tool_history(msgs) and not has_image(msgs):
+                calc_text = CALC.plain(ask_of(question))
+                if calc_text:
+                    log("calc: literal operation answered locally (%r)"
+                        % ask_of(question)[:60])
+                    return self._emit_text("assistant", "calc", calc_text,
+                                           client_stream, t0)
             client_tools = list(body.get("tools") or [])
             forced_name = None
             # Agent plans run before any model: research over shops ("find the

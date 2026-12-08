@@ -152,6 +152,57 @@ def a_computed_number_is_a_citable_record():
     assert "256" in G._numbers(block), "the verifier cannot see the number"
 
 
+@case
+def a_literal_operation_is_answered_here_not_by_the_model():
+    # Measured on the board, 8 Dec 2026: the fast tier read Italian "per" as
+    # division — `quanto fa 12 per 12?` answered `12 diviso 12 = 1`,
+    # `quanto fa 27 per 3?` answered 9. The operation is computed instead.
+    for question, expected in (
+            ("quanto fa 12 per 12?", "12 × 12 = 144"),
+            ("Quanto fa 27 per 3?", "27 × 3 = 81"),
+            ("quanto fa 12 * 12?", "12 × 12 = 144"),
+            ("quanto fa 12 x 12?", "12 × 12 = 144"),
+            ("quanto fa 12 + 12?", "12 + 12 = 24"),
+            ("quanto fa 100 meno 42?", "100 - 42 = 58"),
+            ("quanto fa 12 diviso 4?", "12 ÷ 4 = 3"),
+            ("quanto fa 12 diviso per 4?", "12 ÷ 4 = 3"),
+            ("quanto fa 12,5 per 4?", "12.5 × 4 = 50"),
+            ("quanto fa 2 + 3 * 4?", "2 + 3 × 4 = 14"),
+            ("che ore sono? no: quant'è 12 per 12", None),
+            ("what is 12 x 12?", "12 × 12 = 144"),
+            ("calcola 7 per 6", "7 × 6 = 42"),
+            ("12 per 12", "12 × 12 = 144"),):
+        got = C.plain(question)
+        assert got == expected, "%r -> %r (wanted %r)" % (question, got, expected)
+
+
+@case
+def a_message_that_is_not_only_an_operation_keeps_its_route():
+    for question in (
+            "quanto fa 12 per 12 euro di sconto?",
+            "quanto costa 12 per 12?",
+            "a che ora chiude il negozio?",
+            "12/12",                     # a date or a score, not a division
+            "12",                        # a bare number is not an operation
+            "che giorno è oggi?",
+            "scrivi 12 per 12 in python",
+            "12 diviso 0",               # division by zero is not answered
+            "quanto fa (12+3 per 2",     # an unbalanced parenthesis
+            "spiega perché 12 per 12 fa 144",
+            ""):
+        got = C.plain(question)
+        assert got is None, "%r -> %r" % (question, got)
+
+
+@case
+def a_tool_loop_in_flight_is_not_hijacked_by_arithmetic():
+    # The router only consults `plain` when no tool history and no image are in
+    # the turn (see the call site); here: the recogniser still refuses a turn
+    # whose text is not only the operation, which is what a synthesis prompt
+    # looks like.
+    assert C.plain("Quanto è lungo il corridoio, in metri? Rispondi solo con il numero.") is None
+
+
 def main() -> int:
     failed = 0
     for fn in CASES:

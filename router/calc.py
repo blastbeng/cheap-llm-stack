@@ -56,6 +56,30 @@ RELATIONS = (
 TIMES = re.compile(r"\b(\d{1,3})\s+volte\b", re.I)
 PERCENT = re.compile(r"\b(?:sconto|ribasso|scontato)\D{0,12}(\d{1,3})\s*%", re.I)
 
+# A question that is nothing but a literal operation ("quanto fa 12 per 12?")
+# is not a fact to recall and not evidence to read: it is arithmetic on the
+# question itself. The fast tier read Italian "per" as division -- measured on
+# the board, 8 Dec 2026: `quanto fa 12 per 12?` -> `12 diviso 12 = 1` and
+# `quanto fa 27 per 3?` -> `27 diviso 3 = 9`, both confident. The operation is
+# computed here in 0 ms instead, like the clock: a machine state, not a guess.
+_PLAIN_CUE = re.compile(
+    r"^(?:quanto\s+(?:fa|fanno|vale)|quant'?[eè]|calcola(?:mi|te)?|calcoliamo|"
+    r"what\s+is|what's|how\s+much\s+is|calculate)\s+",
+    re.I,
+)
+_PLAIN_TAIL = re.compile(r"[\s?.!=]+$")
+# The words a question uses instead of symbols. "diviso per" first: "per" alone
+# is a multiplication, and the division is the phrase that contains it.
+_PLAIN_WORDS = (
+    (re.compile(r"\bdiviso\s+(?:per|da)\b", re.I), "/"),
+    (re.compile(r"\bdiviso\b|\bfratto\b", re.I), "/"),
+    (re.compile(r"\bper\b", re.I), "*"),
+    (re.compile(r"\bpiù\b|\bpiu\b|\bplus\b", re.I), "+"),
+    (re.compile(r"\bmeno\b|\bminus\b", re.I), "-"),
+)
+_PLAIN_X = re.compile(r"(?<=\d)\s*[x×·]\s*(?=\d)", re.I)
+_PLAIN_DIV = re.compile(r"(?<=\d)\s*÷\s*(?=\d)")
+
 ARG_SYSTEM = (
     "You are an arithmetic compiler. The question asks for a quantity and the "
     "context states the numbers it comes from. Reply ONLY with a JSON object, "
@@ -255,3 +279,52 @@ def compile_prompt(question: str, evidence: str, limit: int = 2000) -> list[dict
                                     "JSON only." % ((evidence or "").strip()[:limit],
                                                     (question or "").strip())},
     ]
+
+
+def plain(question: str) -> str | None:
+    """The answer to a question that is nothing but a literal operation.
+
+    `quanto fa 12 per 12?` -> `12 × 12 = 144`. None for anything else: a
+    schedule ("a che ora chiude il negozio?"), a rate, a document to read, a
+    bare number with no operator, or a question whose arithmetic the evidence
+    has to prove. Two guards keep it from guessing at an ambiguous message:
+
+      * a cue word ("quanto fa", "calcola", "what is") or a word operator
+        ("per", "diviso", "più", "meno") has to be there, so a bare `12/12`
+        stays a message and not a division;
+      * the whole remaining text has to be the expression, so `quanto fa 12 per
+        12 euro di sconto?` keeps its own route.
+
+    Division by zero and anything the grammar rejects return None: the turn
+    then takes its ordinary path, and no number is invented.
+    """
+    if not ENABLED or not isinstance(question, str):
+        return None
+    text = " ".join(question.strip().split())
+    if not text or len(text) > MAX_EXPR_CHARS:
+        return None
+    cued = bool(_PLAIN_CUE.match(text))
+    text = _PLAIN_CUE.sub("", text)
+    text = _PLAIN_TAIL.sub("", text)
+    spoken = any(pattern.search(text) for pattern, _ in _PLAIN_WORDS)
+    if not cued and not spoken:
+        return None
+    text = _PLAIN_X.sub("*", text)
+    text = _PLAIN_DIV.sub("/", text)
+    for pattern, op in _PLAIN_WORDS:
+        text = pattern.sub(op, text)
+    text = text.replace(",", ".")
+    text = " ".join(text.split())
+    if not _EXPR_OK.match(text) or not _OPERATOR.search(text):
+        return None
+    if len(NUMBER.findall(text)) < 2:
+        return None
+    try:
+        number = value(text)
+    except (SyntaxError, ValueError, TypeError, OverflowError):
+        return None
+    if not math.isfinite(number) or abs(number) > MAX_RESULT:
+        return None
+    pretty = re.sub(r"\s*([-+*/%])\s*", r" \1 ", text)
+    pretty = pretty.replace("*", "×").replace("/", "÷")
+    return "%s = %s" % (pretty.strip(), render(number))

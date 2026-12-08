@@ -217,7 +217,15 @@ model is not asked to remember facts; it is asked to read the evidence in front 
    entity; it is now calendar arithmetic (fixed-date holidays, an explicit date or
    a written year, next occurrence when the year is missing) in 0 ms, while a
    movable feast or an unknown target keeps its route. `ROUTER_CLOCK=0` removes
-   all of it.
+   all of it. A literal operation is the same kind of thing: `quanto fa 12 per
+   12?` reached the fast tier, which read Italian *per* as division and answered
+   `12 diviso 12 = 1` — and `27 per 3` -> 9 (board, 8 Dec 2026). When the message
+   is nothing but the operation (a cue such as `quanto fa`, `calcola`, `what is`,
+   or a word operator `per`, `diviso`, `più`, `meno`, plus digits) the router
+   computes it in 0 ms and answers `12 × 12 = 144`; a bare `12/12`, a rate
+   (`quanto fa 12 per 12 euro di sconto?`), a tool loop in flight or an image
+   keeps its route: the recogniser is `router/calc.py:plain`, and `calccheck.py`
+   pins both halves — what it answers and what it refuses.
 4. **Tool surface** — if the turn really is a tool turn, the router keeps the
    most relevant `ROUTER_TOOLS_MAX` schemas plus any tool already used in the loop.
    31 MCP schemas are 7 640 prompt tokens on this board; dynamic retrieval is reported
@@ -763,7 +771,7 @@ scripts/wirecheck.py                                    # SSE finish/usage contr
 scripts/jsoncheck.py                                    # response_format contract (offline)
 scripts/policycheck.py                                  # tool-surface intent gate (offline)
 scripts/clockcheck.py                                   # calendar answers (offline, frozen clock)
-scripts/calccheck.py                                    # arithmetic over evidence (offline)
+scripts/calccheck.py                                    # arithmetic: evidence + literal (offline)
 benchmark.sh --all
 ```
 
@@ -888,7 +896,7 @@ router/extract.py         price / depth / class extraction, product records
 router/files.py           shared-filesystem contract (client path -> /tmp, staging)
 router/budget.py          deterministic prompt budget (fits the body to the window)
 router/clock.py           board clock as evidence (date answer, relative-time context)
-router/calc.py            arithmetic over evidence (relation -> [S#] record)
+router/calc.py            arithmetic: evidence relations -> [S#] record, literal questions answered
 systemd/                  llama-swap, llm-router, update timer, earlyoom args
 scripts/toolcheck.py      9-case tool-calling battery
 scripts/factcheck.py      memory + grounded factuality battery
