@@ -665,6 +665,14 @@ def language_code(question: str) -> str:
     # absence of the other language counts, nothing is guessed.
     if code and POLICY.italian_score(question) >= 2 and not POLICY.english_score(question):
         return "it"
+    # The same rule one step earlier, for the questions the score cannot see:
+    # "Chi era Nikola Tesla?" and "Chi ha scritto I Promessi Sposi?" carry a
+    # single Italian marker each and a foreign name, so the classifier's `en`
+    # won and the Italian user read an English refusal (measured on the board,
+    # 8 Dec 2026). An interrogative no other language uses outranks the label;
+    # any English marker at all still outranks it in turn.
+    if POLICY.italian_ask(question) and not POLICY.english_score(question):
+        return "it"
     return code or POLICY.language_guess(question)
 
 

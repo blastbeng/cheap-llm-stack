@@ -1464,6 +1464,14 @@ CASES = [
      lambda: R.decide(A_CHATTY_THREAD_THEN_A_QUESTION, {},
                       "192.0.2.63")[0] != "fast",
      True, "rules 5a/5b read the last user turn, not the whole history"),
+
+    # --- the fixed refusal speaks the user's language ------------------------
+    ("refusal-language-survives-a-name",
+     lambda: R.language_code("Chi era Nikola Tesla?") == "it",
+     True, "one Italian interrogative beats the classifier's `en` for a foreign name"),
+    ("refusal-language-keeps-english-english",
+     lambda: R.language_code("Which chi-square test should I use?") != "it",
+     True, "a borrowed token does not make an English question Italian"),
 ]
 
 

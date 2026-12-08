@@ -157,6 +157,22 @@ def the_language_guess_covers_a_short_time_question():
 
 
 @case
+def an_italian_interrogative_survives_a_foreign_name():
+    # Measured on the board, 8 Dec 2026: "Chi era Nikola Tesla?" scored 1 on the
+    # function words ("chi"), the classifier labelled it `en` because the name
+    # dominates, and the fixed refusal went out in English. The interrogative
+    # is the signal, not the count.
+    assert P.italian_ask("Chi era Nikola Tesla?")
+    assert P.italian_ask("Chi ha scritto I Promessi Sposi?")
+    assert P.italian_ask("Quanto costa un biglietto?")
+    assert P.italian_ask("Dove si trova il Kilimanjaro?")
+    # A borrowed token is not a language: hyphenated compounds and English
+    # questions keep their own reading.
+    assert not P.italian_ask("Which chi-square test should I use?")
+    assert not P.italian_ask("What time is it?")
+
+
+@case
 def a_continuation_is_elliptical_not_just_short():
     # `is_continuation` separates "leans on the thread" from "asks its own
     # question" for the one decision that spends a classifier call on it: a

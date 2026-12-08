@@ -311,6 +311,24 @@ def english_score(text: str) -> int:
     return len(ENGLISH_RE.findall(text or ""))
 
 
+# An interrogative only Italian uses. Counted on its own because a question
+# that is mostly a foreign name scores too low on function words: "Chi era
+# Nikola Tesla?" has exactly one Italian marker ("chi"), the classifier labels
+# it `en` because the name dominates, and the fixed refusal went out in English
+# to an Italian user (measured on the board, 8 Dec 2026). A hyphen after the
+# word keeps "chi-square" out of it.
+ITALIAN_ASK_RE = re.compile(
+    r"\b(chi|cosa|quale|quali|quanto|quanta|quanti|quante|dove|perch[ée]|"
+    r"quando)\b(?!\s*-)",
+    re.I,
+)
+
+
+def italian_ask(text: str) -> bool:
+    """True when the question opens with an interrogative only Italian uses."""
+    return bool(ITALIAN_ASK_RE.search(text or ""))
+
+
 def language_guess(text: str) -> str:
     """'it' when the text is unmistakably Italian, '' when it is not.
 
