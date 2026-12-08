@@ -643,7 +643,7 @@ Everything is an environment variable on `llm-router.service` (defaults in
 | `ROUTER_TIGHT_CAP_BUDGET` | `8` | smallest thought when the client's `max_tokens` cannot hold the route budget plus a one-liner |
 | `ROUTER_BUDGET_DEFAULT` | `96` | budget any route without an entry gets, so none is unlimited |
 | `ROUTER_BUDGET_EXTRACT` | `0` | thinking budget for the 350M field copier |
-| `ROUTER_ANSWER_MAX_TOKENS` | `512` | answer ceiling on `assistant` when the client sends none (a missing cap is llama.cpp `-1`, i.e. generate to the context) |
+| `ROUTER_ANSWER_MAX_TOKENS` | `768` | answer ceiling on `assistant` when the client sends none (a missing cap is llama.cpp `-1`, i.e. generate to the context) |
 | `ROUTER_FAST_MAX_TOKENS` | `192` | answer ceiling on `fast` (chitchat, trivia, short translation) |
 | `ROUTER_EXTRACT_MAX_TOKENS` | `256` | answer ceiling on the 350M field copier |
 

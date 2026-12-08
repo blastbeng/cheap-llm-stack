@@ -499,7 +499,7 @@ def no_text_route_is_born_with_an_unbounded_answer():
         body = R.apply_route_knobs({"messages": [{"role": "user", "content": "x"}]},
                                    route, "probe")
         assert isinstance(body.get("max_tokens"), int), (route, body)
-    assert R.apply_route_knobs({"messages": []}, "assistant", "default")["max_tokens"] == 512
+    assert R.apply_route_knobs({"messages": []}, "assistant", "default")["max_tokens"] == 768
     assert R.apply_route_knobs({"messages": []}, "fast", "trivial")["max_tokens"] == 192
     assert R.apply_route_knobs({"messages": []}, "extract", "extract-json")["max_tokens"] == 256
     # The routes whose job needs room keep their own floor, not the answer map.

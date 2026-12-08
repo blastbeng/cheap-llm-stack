@@ -200,13 +200,15 @@ ASSISTANT_ANSWER_MIN = int(os.environ.get("ROUTER_ASSISTANT_ANSWER_MIN", "64"))
 # 1201 completion tokens in 131 s, still looping, then 2359 tokens in 262 s on
 # the same question a session later. The ceiling is only introduced when the
 # client sent none (a client that names its own cap keeps it, as everywhere
-# else) and it is generous: 512 tokens is ~1 000 words, more than any of the
-# measured good answers (352 tokens for TCP/UDP, 270 for a markdown table).
-# `reason`/`tools`/`synth`/json keep their own floors above; this map only
-# covers the routes that had no ceiling at all.
+# else) and it is set from measurement: 512 cut the TCP/UDP explanation at
+# 58.7 s with finish_reason length (the Italian answer is longer than the
+# English one it was measured on before the frames got a language), while 768
+# finished the same answer at 482 tokens in 51.7 s. `reason`/`tools`/`synth`/
+# json keep their own floors above; this map only covers the routes that had
+# no ceiling at all.
 ANSWER_MAX_TOKENS = {
     "fast": int(os.environ.get("ROUTER_FAST_MAX_TOKENS", "192")),
-    "assistant": int(os.environ.get("ROUTER_ANSWER_MAX_TOKENS", "512")),
+    "assistant": int(os.environ.get("ROUTER_ANSWER_MAX_TOKENS", "768")),
     "extract": int(os.environ.get("ROUTER_EXTRACT_MAX_TOKENS", "256")),
 }
 # A route with no entry in ROUTE_BUDGET used to forward *no* budget at all, and
