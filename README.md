@@ -194,7 +194,18 @@ model is not asked to remember facts; it is asked to read the evidence in front 
    Measured on the board, 7 Dec 2026, `Che giorno è oggi?` reached the chat tier
    and answered `2026-02-18`; the deterministic answer is the real date in it/en
    (0 ms), and a relative-time turn (`oggi`, `this week`) gets the date as one
-   system line. `ROUTER_CLOCK=0` removes both.
+   system line. The clock also answers the two questions that are machine state
+   rather than world knowledge. The time of day: `Che ore sono?` reached the chat
+   tier and answered `Ora sono le 14:32` in two runs out of two while the machine
+   read 07:5x (8 Dec 2026), so it is now `Sono le 08:05 (UTC+01:00) di martedì 8
+   dicembre 2026.` in 0 ms — narrow on purpose: a schedule verb (`A che ora
+   chiude?`), a named place or an explicit zone keeps the normal route. And the
+   distance to a date: `Quanti giorni mancano a Natale 2026?` used to be refused
+   after 11.7 s because the strict-facts gate read `Natale` as an unsourced named
+   entity; it is now calendar arithmetic (fixed-date holidays, an explicit date or
+   a written year, next occurrence when the year is missing) in 0 ms, while a
+   movable feast or an unknown target keeps its route. `ROUTER_CLOCK=0` removes
+   all of it.
 4. **Tool surface** — if the turn really is a tool turn, the router keeps the
    most relevant `ROUTER_TOOLS_MAX` schemas plus any tool already used in the loop.
    31 MCP schemas are 7 640 prompt tokens on this board; dynamic retrieval is reported
