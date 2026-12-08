@@ -350,6 +350,65 @@ def embedding_route_input_fits():
             and ids_cut == 9000 - target and len(ids) == target)
 
 
+def embedding_dimensions_are_honoured():
+    """`dimensions` is Matryoshka truncation, not a suggestion to ignore.
+
+    Measured on the board, 8 Dec 2026: `POST /v1/embeddings` with
+    `"dimensions": 8` answered a 1024-float vector — llama.cpp drops the field,
+    and the router forwarded the body untouched. A client that sized an index
+    column or a DB vector on 8 got 128x the width it asked for, silently.
+    Qwen3-Embedding is trained for Matryoshka, so the honest answer is the
+    leading prefix, renormalised: here 0.3/0.4 must become 0.6/0.8.
+    """
+    payload = {"object": "list", "data": [
+        {"object": "embedding", "index": 0,
+         "embedding": [0.6, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+        {"object": "embedding", "index": 1,
+         "embedding": [0.3, 0.4, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]}]}
+    out = json.loads(R.shape_embeddings(json.dumps(payload).encode(), 2))
+    first, second = out["data"][0]["embedding"], out["data"][1]["embedding"]
+    return (len(first) == 2 and len(second) == 2
+            and abs(first[0] - 0.6) < 1e-9 and abs(first[1] - 0.8) < 1e-9
+            and abs(second[0] - 0.6) < 1e-9 and abs(second[1] - 0.8) < 1e-9)
+
+
+def embedding_dimensions_cannot_grow():
+    """A width the model does not produce is a 400, never a padded vector."""
+    payload = {"data": [{"embedding": [0.6, 0.8]}]}
+    try:
+        R.shape_embeddings(json.dumps(payload).encode(), 1024)
+    except ValueError:
+        return True
+    return False
+
+
+def embedding_body_is_untouched_without_dimensions():
+    """No `dimensions` (or the model's own width): byte-identical body."""
+    for raw in (b'{"data": [{"embedding": [0.1, 0.2, 0.3]}]}',
+                b'{"error": {"message": "x"}}'):
+        if R.shape_embeddings(raw) is not raw:
+            return False
+        if R.shape_embeddings(raw, 3) is not raw:
+            return False
+    return True
+
+
+def embedding_base64_keeps_working_with_dimensions():
+    """`encoding_format: base64` and `dimensions` together: a shorter payload."""
+    import base64 as b64
+    import struct
+    vec = [0.6, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    encoded = b64.b64encode(struct.pack("<8f", *vec)).decode()
+    payload = {"data": [{"embedding": encoded}]}
+    out = json.loads(R.shape_embeddings(json.dumps(payload).encode(), 2, "base64"))
+    value = out["data"][0]["embedding"]
+    if not isinstance(value, str):
+        return False
+    floats = struct.unpack("<2f", b64.b64decode(value))
+    return (len(floats) == 2 and abs(floats[0] - 0.6) < 1e-6
+            and abs(floats[1] - 0.8) < 1e-6)
+
+
 def proxy_prefix_is_not_an_id():
     """Measured on the board, 4 Dec 2026: the router returned
 
@@ -523,7 +582,7 @@ def advertised_catalogue_is_public():
     out = R.public_catalogue({"object": "list", "data": upstream})
     return ([m["id"] for m in out["data"]] == ["auto", "embedding-model"]
             and out["data"][1] is not embed
-            and out["data"][1].get("supported_parameters") == ["input", "encoding_format"]
+            and out["data"][1].get("supported_parameters") == ["input", "encoding_format", "dimensions"]
             and out.get("object") == "list"
             and [m["id"] for m in upstream] == ["chat", "embedding-model", "rag", "vision"])
 
@@ -1001,6 +1060,21 @@ CASES = [
      embed_reuses_vectors_for_the_same_text,
      True, "the same text is embedded once; a new one is sent alone"),
 
+    # --- `dimensions` on the embedding route is honoured, not dropped --------
+    # Measured on the board, 8 Dec 2026: `dimensions: 8` -> 1024 floats.
+    ("embed-dimensions",
+     embedding_dimensions_are_honoured,
+     True, "Matryoshka truncation: the prefix, renormalised to unit length"),
+    ("embed-dimensions-grow",
+     embedding_dimensions_cannot_grow,
+     True, "a width the model cannot produce is a 400, not padding"),
+    ("embed-dimensions-noop",
+     embedding_body_is_untouched_without_dimensions,
+     True, "no dimensions, or the model's own width: byte-identical body"),
+    ("embed-dimensions-base64",
+     embedding_base64_keeps_working_with_dimensions,
+     True, "base64 and dimensions together re-encode the short vector"),
+
     # --- a proxy prefix is not part of the model id --------------------------
     # `cheap/auto` is what a client with an OpenAI connection prefix sends; the
     # router used to forward it to llama-swap and answer 404. Measured live.
@@ -1182,6 +1256,22 @@ CASES = [
     ("shape-embeddings-list",
      lambda: R.body_shape_error([], "/v1/embeddings") is not None,
      True, "the third measured crash"),
+    ("shape-embed-input",
+     lambda: R.body_shape_error({"model": "embedding-model"}, "/v1/embeddings") is not None
+     and R.body_shape_error({"input": 7}, "/v1/embeddings") is not None
+     and R.body_shape_error({"input": []}, "/v1/embeddings") is not None,
+     True, "an embedding body needs a string or a non-empty array of them"),
+    ("shape-embed-dimensions",
+     lambda: R.body_shape_error({"input": "x", "dimensions": 0}, "/v1/embeddings") is not None
+     and R.body_shape_error({"input": "x", "dimensions": "8"}, "/v1/embeddings") is not None
+     and R.body_shape_error({"input": "x", "dimensions": True}, "/v1/embeddings") is not None,
+     True, "a dimension the router cannot truncate to is refused before the model"),
+    ("shape-embed-encoding",
+     lambda: R.body_shape_error({"input": "x", "encoding_format": "int8"},
+                                "/v1/embeddings") is not None
+     and R.body_shape_error({"input": "x", "encoding_format": "base64",
+                             "dimensions": 256}, "/v1/embeddings") is None,
+     True, "only the two formats the route serves; the valid pair passes"),
     ("shape-no-messages",
      lambda: R.body_shape_error({"model": "auto"}, "/v1/chat/completions") is not None,
      True, "a chat body without messages is not a chat"),

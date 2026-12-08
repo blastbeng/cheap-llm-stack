@@ -70,6 +70,7 @@ a tier never requires an alias entry in llama-swap.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import http.client
 import json
@@ -77,6 +78,7 @@ import math
 import os
 import re
 import socketserver
+import struct
 import sys
 import threading
 import time
@@ -765,7 +767,7 @@ def public_catalogue(data: dict) -> dict:
             "context_length": BUDGET.CTX.get("embedding-model", 4096),
             "capabilities": {"embeddings": True, "function_calling": False,
                              "vision": False},
-            "supported_parameters": ["input", "encoding_format"],
+            "supported_parameters": ["input", "encoding_format", "dimensions"],
         },
     ]
     return out
@@ -1158,6 +1160,72 @@ def fit_embedding_input(value):
     return value, 0
 
 
+def shape_embeddings(data: bytes, dimensions=None, encoding_format="float") -> bytes:
+    """Honour `dimensions` on the public embedding route (Matryoshka truncation).
+
+    Qwen3-Embedding-0.6B is trained for Matryoshka representation learning: a
+    prefix of its 1024-dim vector, renormalised, *is* the model's own smaller
+    embedding (the card documents every size from 32 up). llama.cpp ignores the
+    OpenAI `dimensions` field, so before this the route answered 1024 floats to
+    a client that asked for 256 — a silent shape mismatch in every index column
+    or DB vector width that sized itself on the request (measured on the board,
+    8 Dec 2026: `dimensions: 8` -> 1024). A request that asks for more than the
+    model produces is a client error, not a padded vector: it raises, and the
+    caller answers 400 before a byte goes out.
+
+    The body is only rewritten when something has to change: a request without
+    `dimensions` (or one that names the model's own size) is returned as the
+    exact bytes the upstream wrote. Base64 input is decoded, truncated and
+    re-encoded, so `encoding_format: base64` keeps working with `dimensions`.
+    """
+    try:
+        payload = json.loads(data or b"{}")
+    except Exception:
+        return data
+    rows = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(rows, list) or not rows:
+        return data
+    want = None
+    if isinstance(dimensions, int) and not isinstance(dimensions, bool) and dimensions > 0:
+        want = dimensions
+    fmt = "base64" if str(encoding_format or "").strip().lower() == "base64" else "float"
+    changed = False
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        vec = row.get("embedding")
+        encoded = isinstance(vec, str)
+        if encoded:
+            try:
+                raw = base64.b64decode(vec)
+                vec = list(struct.unpack("<%df" % (len(raw) // 4), raw))
+            except Exception:
+                continue
+        if not isinstance(vec, list) or not vec:
+            continue
+        shrunk = False
+        if want is not None:
+            if want > len(vec):
+                raise ValueError(
+                    "dimensions %d is larger than the %d dimensions this embedding "
+                    "model produces" % (want, len(vec)))
+            if want < len(vec):
+                # Matryoshka: keep the leading prefix and restore unit length.
+                vec = vec[:want]
+                norm = math.sqrt(sum(x * x for x in vec)) or 1.0
+                vec = [x / norm for x in vec]
+                shrunk = True
+        if fmt == "base64":
+            if shrunk or not encoded:
+                row["embedding"] = base64.b64encode(
+                    struct.pack("<%df" % len(vec), *vec)).decode()
+                changed = True
+        elif encoded or shrunk:
+            row["embedding"] = vec
+            changed = True
+    return json.dumps(payload).encode() if changed else data
+
+
 def cosine(a: list[float], b: list[float]) -> float:
     dot = sum(x * y for x, y in zip(a, b))
     na = math.sqrt(sum(x * x for x in a))
@@ -1490,6 +1558,26 @@ def body_shape_error(body, path: str) -> str | None:
     tools = body.get("tools")
     if tools is not None and not isinstance(tools, list):
         return "'tools' must be an array"
+    if route.startswith("/v1/embeddings"):
+        # The embedding route has its own small schema. `dimensions` is the one
+        # field the upstream ignores, so the router honours it (shape_embeddings);
+        # a value it cannot honour is refused here rather than answered as a
+        # different vector than the client sized its index for.
+        value = body.get("input")
+        if value is None:
+            return "'input' is required"
+        if not isinstance(value, (str, list)):
+            return "'input' must be a string or an array"
+        if isinstance(value, list) and not value:
+            return "'input' must not be an empty array"
+        fmt = body.get("encoding_format")
+        if fmt is not None and (not isinstance(fmt, str)
+                                or fmt.strip().lower() not in ("float", "base64")):
+            return "'encoding_format' must be 'float' or 'base64'"
+        dims = body.get("dimensions")
+        if dims is not None and (isinstance(dims, bool) or not isinstance(dims, int)
+                                 or dims < 1):
+            return "'dimensions' must be a positive integer"
     return None
 
 
@@ -3415,7 +3503,10 @@ class Handler(BaseHTTPRequestHandler):
                 body["input"] = fitted
                 log("embed input fitted: %d char(s)/token(s) over the %d-token window"
                     % (cut, BUDGET.CTX.get("embedding-model", BUDGET.CONTEXT_DEFAULT)))
-            return self._forward(json.dumps(body).encode(), path, "embedding", "embedding", "forced", 0.0)
+            return self._forward(
+                json.dumps(body).encode(), path, "embedding", "embedding", "forced", 0.0,
+                post=lambda data: shape_embeddings(data, body.get("dimensions"),
+                                                   body.get("encoding_format") or "float"))
 
         if path.startswith(("/v1/chat/completions", "/v1/completions", "/api/chat")):
             try:
@@ -3966,7 +4057,7 @@ class Handler(BaseHTTPRequestHandler):
     def _forward(self, raw: bytes, path: str, model: str, route: str, why: str, ms: float,
                  budget=None, allowed: set | None = None, verify_items=None,
                  question: str = "", client_stream: bool = False, schemas=None,
-                 forced: str | None = None, ledger: str = ""):
+                 forced: str | None = None, ledger: str = "", post=None):
         # The last gate before the wire: whatever the client accumulated (a tool
         # loop, a pasted document, a long transcript) is fitted to the window of
         # the model that was actually chosen. It is the only place where the
@@ -4014,6 +4105,15 @@ class Handler(BaseHTTPRequestHandler):
 
         data = resp.read()
         conn.close()
+        if post is not None and resp.status < 400:
+            # A route-level reshape of the finished body (embeddings: honour
+            # `dimensions`). Nothing has been written to the client yet, so a
+            # request the route cannot honour becomes a 400 here.
+            try:
+                data = post(data)
+            except ValueError as exc:
+                return self._json(400, {"error": {"message": str(exc),
+                                                  "type": "invalid_request_error"}})
         if resp.status >= 400:
             # An upstream refusal (a parameter llama-server does not accept, a
             # body it cannot fit) is a JSON error object, whatever the client

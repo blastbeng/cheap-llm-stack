@@ -385,7 +385,7 @@ def the_catalogue_never_names_the_runtime():
     embed = out["data"][1]
     assert embed["capabilities"] == {"embeddings": True, "function_calling": False,
                                      "vision": False}, embed
-    assert embed["supported_parameters"] == ["input", "encoding_format"], embed
+    assert embed["supported_parameters"] == ["input", "encoding_format", "dimensions"], embed
     auto = out["data"][0]
     assert auto["capabilities"]["function_calling"] is True, auto
     assert "tools" in auto["supported_parameters"], auto

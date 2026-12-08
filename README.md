@@ -405,6 +405,20 @@ model is not asked to remember facts; it is asked to read the evidence in front 
    costs 249 s on this board (median of three), so clients still chunk (Open WebUI
    already does).
 
+   `dimensions` is **honoured, not dropped**: measured on the board, 8 Dec 2026,
+   `{"input": "ciao", "dimensions": 8}` came back with a 1024-float vector because
+   llama.cpp ignores the field and the router forwarded the body untouched — a
+   client that sized an index column or a DB vector on 8 got 128× the width it
+   asked for, silently. Qwen3-Embedding-0.6B is trained for Matryoshka
+   representation learning, so `shape_embeddings()` answers the leading prefix,
+   renormalised to unit length (a prefix that is already unit length is returned
+   unchanged), and re-encodes it when `encoding_format: base64` was asked for.
+   No `dimensions`, or the model's own 1024, returns the upstream bytes verbatim.
+   A width larger than the model produces is a 400 (`invalid_request_error`)
+   before a byte goes out — never a padded or silently resized vector. The
+   model's `supported_parameters` now lists `input`, `encoding_format`,
+   `dimensions`.
+
    A body the router **cannot read** is a 400, not a dead socket. On 8 Dec 2026
    `"messages": "ciao"`, `"tools": "x"` and `POST /v1/embeddings []` each raised
    where the routing code called `.get` on a string and the client got a closed
