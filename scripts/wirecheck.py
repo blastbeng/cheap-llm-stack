@@ -315,6 +315,18 @@ def a_pasted_document_is_not_refused_as_a_named_entity():
 
 
 @case
+def an_upstream_error_is_not_an_empty_stream():
+    # Measured on the board, 8 Dec 2026: `n: 2` with `stream: true` got HTTP
+    # 400 and a body of `data: [DONE]`, because the JSON error was re-emitted
+    # as SSE. `_forward` now returns an upstream error body untouched (status
+    # and JSON), and this is the last-resort shape if one ever reaches
+    # `_sse_bytes`: a readable event, never a silent empty stream.
+    events = _events(R.Handler._sse_bytes(b'{"error": {"message": "nope"}}', "auto"))
+    assert events[0] != "DONE", "an error body became an empty stream"
+    assert any(isinstance(e, dict) and e.get("error") for e in events), events
+
+
+@case
 def a_model_is_retrieved_by_its_public_id():
     # OpenAI's models.retrieve (GET /v1/models/{id}) must answer with the same
     # two-object surface the list advertises, and must never confirm an ops id.

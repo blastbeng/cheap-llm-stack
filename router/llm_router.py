@@ -3774,6 +3774,23 @@ class Handler(BaseHTTPRequestHandler):
 
         data = resp.read()
         conn.close()
+        if resp.status >= 400:
+            # An upstream refusal (a parameter llama-server does not accept, a
+            # body it cannot fit) is a JSON error object, whatever the client
+            # asked for: OpenAI answers 400 with `{"error": ...}` even on
+            # `stream: true`. A streamed request used to hand that body to
+            # `_sse_bytes`, which could not find a `choices` array and emitted
+            # `data: [DONE]` alone — the client read HTTP 400 and no message
+            # (measured on the board, 8 Dec 2026: `n: 2` -> 400 + `data:
+            # [DONE]`).
+            data = self._public_payload(data, self._public_model(path))
+            self.send_response(resp.status)
+            self.send_header("Content-Type", "application/json")
+            self._route_headers(route, model, why, ms, budget, None)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if self._json_stream:
             # Early routes (a concrete model id, a route name) call _forward
             # before the chat branch reads `stream`: the client still wants SSE.
@@ -4244,7 +4261,11 @@ class Handler(BaseHTTPRequestHandler):
             ident = payload.get("id") or "chatcmpl-router"
             created = payload.get("created") or int(time.time())
         except Exception:
-            return b"data: [DONE]\n\n"
+            # Not a completion. An empty stream would hide why: the one event
+            # below tells the client something went wrong, and the caller stops
+            # before this point for a real upstream error (see `_forward`).
+            return (b'data: {"error": {"message": "upstream returned no '
+                    b'completion", "type": "upstream_error"}}\n\ndata: [DONE]\n\n')
         chunk_id = ident
 
         def event(delta, finish=None):
