@@ -695,6 +695,24 @@ has a record for — 15 s and a repair turn before, 3.5 s and no repair after.
 
 Cold load with the page cache warm: 4–10 s per model. From a cold microSD: 20–90 s.
 
+The warm loop is what keeps the resident set resident: `ttl: 0` only promises a
+model is not *evicted*, not that it is loaded after a `systemctl restart
+llama-swap` (which evicts all of them). It probes each core tier in order —
+the embedder first — and the probe has to reach the wire: the warm text is
+memoised in the router's embedding cache, and the cached path once answered the
+warm-up with the server still unloaded (`warm embedding-model in 0.0s`, the
+first real embedding paying 4.95 s). Measured on the board, 8 Dec 2026, after a
+restart: `warm embedding-model in 2.3s`, `/running` listing all five core tiers
+before the first user request, first embedding 0.099 s.
+
+A dependency that fails is a measurement that failed, not a request that failed:
+a timed-out embedder ranks the tool surface lexically (`select_tools`), and the
+verifier reports `X-Verify: unavailable` instead of scoring an answer it could
+not read. A request that still fails inside the router answers 504 (a
+dependency timed out) or 500 with the traceback in the journal — never a socket
+closed in silence, which is what `http.server` does with an exception on its
+own.
+
 ---
 
 ## Test batteries
