@@ -105,8 +105,42 @@ LOOKUP_RE = re.compile(
 # from memory, the second refused.
 FACT_RE = re.compile(
     r"^\s*(chi|cosa|che cosa|cos['’]?[eè]|che cos['’]?[eè]|quando|dove|quanto|"
-    r"quanti|quante|quale|quali|come si chiama|"
+    r"quanti|quante|qual|quale|quali|come si chiama|"
     r"who|what|when|where|how much|how many|which)\b",
+    re.I,
+)
+
+# A role, an office or a live datum: the answer changes with time and with the
+# news, so it is a fact to verify, not general knowledge. "Chi è il ministro
+# dell'economia italiano?" carries no capital letter to mark an entity, so it
+# fell through every entity rule, reached the `trivial` shortcut and was answered
+# by the chat model as **Giovanni Trebbiano** — a person who does not exist
+# (measured on the board, 8 Dec 2026). The refusal gate now asks this too.
+MUTABLE_RE = re.compile(
+    r"\b(ministero|ministro|premier|presidente|capo dello stato|sindaco|"
+    r"governatore|papa|pontefice|segretario|amministratore delegato|"
+    r"ceo|cto|cfo|allenatore|commissario tecnico|nazionale|campione|vincitore|"
+    r"classifica|prezzo|prezzi|costo|quotazione|versione attuale|"
+    r"ultima versione|president|prime minister|mayor|governor|winner|"
+    r"champion|coach|price|prices|current version|latest version)\b",
+    re.I,
+)
+
+# A request for advice, a recommendation or an opinion. It is not verifiable and
+# must not be refused: "Quanto dovrei spendere per un regalo?", "Dove mi conviene
+# andare in vacanza con 500 euro?" and "Cosa le compro?" were answered with the
+# anti-hallucination refusal — the exact sentence a missing source produces
+# (measured on the board, 8 Dec 2026) — because each opens with a question word.
+ADVICE_RE = re.compile(
+    r"^\s*meglio\b"
+    r"|\b(mi\s+consigli|consigliami|consiglieresti|che\s+consiglio|un\s+consiglio|"
+    r"consigli\s+(?:su|per)|dovrei|devo\s+(?:fare|comprare|scegliere|prendere)|"
+    r"mi\s+conviene|conviene|secondo\s+(?:te|voi)|vale\s+la\s+pena|"
+    r"come\s+posso|come\s+faccio|idee\s+per|suggeriscimi|suggerimenti|"
+    r"cosa\s+(?:le|gli|mi|ti)\s+(?:compro|regalo)|che\s+regalo|"
+    r"should\s+i|should\s+we|what\s+do\s+you\s+(?:think|recommend|suggest)|"
+    r"recommend|advice|worth\s+it|better\s+to|how\s+can\s+i|how\s+do\s+i|"
+    r"suggest|any\s+ideas|your\s+opinion)\b",
     re.I,
 )
 
@@ -137,6 +171,44 @@ QUOTED_RE = re.compile(r"[«»“”\"]|(?<![\w'’])['’][^'’]{2,}['’](?!\
 
 # Where a sentence starts, a capital is grammar and says nothing about a name.
 _SENTENCE_START = ".!?…\n"
+_CAPITAL_RE = re.compile(r"(?<![\w'’])[A-ZÀ-Þ][A-Za-zÀ-ÿ'’\-]+")
+_YEAR_RE = re.compile(r"\b(?:1[5-9]|20)\d{2}\b")
+
+
+def proper_names(text: str) -> list[str]:
+    """Capitalised words that name something, not grammar.
+
+    A capital at the start of a sentence is spelling; an all-caps token of 2-8
+    letters is an acronym (DNS, HTTP, LLM). Everything else is a name — a
+    person, a place, a work, a brand.
+    """
+    text = text or ""
+    names = []
+    for found in _CAPITAL_RE.finditer(text):
+        word = found.group(0)
+        if word.isupper() and 2 <= len(word) <= 8:
+            continue
+        before = text[:found.start()].rstrip()
+        if not before or before[-1] in _SENTENCE_START:
+            continue
+        names.append(word)
+    return names
+
+
+def names_entity(text: str) -> bool:
+    """True when the answer is a fact about a named or mutable entity.
+
+    This is the *only* thing the refusal gate may refuse: a person, a place, a
+    work, a role that changes with the news, a year. General knowledge with no
+    entity in it ("quanti giorni ha una settimana?", "che cosa è il DNS?") has
+    nothing to fabricate, so it is answered by the model it is routed to.
+    """
+    text = text or ""
+    if proper_names(text):
+        return True
+    if MUTABLE_RE.search(text):
+        return True
+    return bool(_YEAR_RE.search(text))
 
 
 def is_concept(text: str) -> bool:
@@ -153,15 +225,7 @@ def is_concept(text: str) -> bool:
         return False
     if QUOTED_RE.search(text):
         return False
-    for found in re.finditer(r"(?<![\w'’])[A-ZÀ-Þ][A-Za-zÀ-ÿ'’\-]+", text):
-        word = found.group(0)
-        if word.isupper() and 2 <= len(word) <= 8:
-            continue                    # acronym: DNS, HTTP, LLM
-        before = text[:found.start()].rstrip()
-        if not before or before[-1] in _SENTENCE_START:
-            continue                    # a capital at the start of a sentence
-        return False                    # a proper name: a fact about that entity
-    return True
+    return not proper_names(text)
 
 
 # A request to *do* something is never refused for lack of evidence.
@@ -330,8 +394,33 @@ def is_action(text: str) -> bool:
     return bool(ACTION_RE.search(text or ""))
 
 
+def is_advice(text: str) -> bool:
+    """True for a request for advice, a recommendation or an opinion."""
+    return bool(ADVICE_RE.search(text or ""))
+
+
 def is_fact(text: str) -> bool:
     return bool(FACT_RE.search(text or ""))
+
+
+def is_followup(text: str, prior_turns: int) -> bool:
+    """True for a short question in a conversation whose referent is above it.
+
+    `prior_turns` is the number of earlier user turns. The turn must be short
+    and carry no entity of its own ("a che piano lavora?", "e quanto costa?"):
+    the answer lives in the thread, so the closed-book refusal would be wrong —
+    the router refuses a fact it has no source for, but here the source is the
+    conversation. A longer turn, or one that names something new, is a fresh
+    question and keeps the normal rules.
+    """
+    text = (text or "").strip()
+    if prior_turns < 1 or not text:
+        return False
+    if len(text.split()) > 12 or len(text) > 100:
+        return False
+    if "?" not in text:
+        return False
+    return not names_entity(text)
 
 
 def listwise(tools: list) -> list[str]:
@@ -416,6 +505,10 @@ def refusal_allowed(question: str) -> bool:
         return False
     if is_action(text):
         return False
+    if is_advice(text):
+        return False
     if is_concept(text):
         return False
-    return is_fact(text)
+    if not is_fact(text):
+        return False
+    return names_entity(text)

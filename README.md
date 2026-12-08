@@ -245,7 +245,26 @@ model is not asked to remember facts; it is asked to read the evidence in front 
    answered, and *"Chi è Gerry Scotti?"* got an English refusal; after, DNS, hash
    table, LLM router, embedding and photosynthesis are answered accurately with
    no *"no documents"* hedge, and every named entity is still refused, in
-   Italian. A role the
+   Italian. **The gate belongs to the question, not to the route.** Measured on
+   the same board and day: *"Chi è il ministro dell'economia italiano?"* is six
+   words with no capital letter in it, matched the `trivial` shortcut, landed on
+   `fast` — where neither the note nor the refusal ran — and the chat model
+   answered **«Giovanni Trebbiano»**, a person who does not exist. The gate now
+   runs on every turn with no tools and no evidence, whatever tier it lands on,
+   and only a *named or mutable entity* is refused: `policy.names_entity` wants
+   a proper name, a role that changes with the news (*ministro, presidente, CEO,
+   sindaco, prezzo, versione attuale*) or a year — so *"quanti giorni ha una
+   settimana?"* is answered (7) while *"chi ha scritto la Divina Commedia?"* is
+   not. Two further classes are **answered instead of refused**: a request for
+   **advice** (`policy.is_advice` — *"quanto dovrei spendere per un regalo?"*,
+   *"dove mi conviene andare in vacanza?"*, *"meglio fisso o variabile?"*, *"cosa
+   le compro?"*), which has no source to cite and got the anti-hallucination
+   sentence three times out of six; and a **short follow-up in a thread**
+   (`policy.is_followup` — at most 12 words, no entity of its own, at least one
+   earlier user turn, *"a che piano lavora?"*), whose referent is in the
+   conversation: before, both turns after *"sto cercando un regalo per mia
+   figlia"* were refused. Each intent gets exactly one frame, chosen by
+   `closed_book_note`, a pure function the offline battery pins. A role the
    question asks for and no evidence states gets one deterministic closing line
    (*"Nei risultati non è indicato: corriere."*) — the verifier just proved the
    absence, so nothing is invented.
@@ -644,12 +663,19 @@ not to offer a tool surface to a prompt the text already answers.
 - **No NPU.** The A733 has a 3 TOPS NPU, but there is no driver in this kernel
   (`dmesg` is silent) and the mainline work covers the GPU, not the NPU.
 - **No vLLM/SGLang.** They need AVX/GPU; llama.cpp is the right runtime here.
-- **Closed-book facts are refused on purpose; closed-book concepts are not.** If the
-  client sends no tools and asks about a named entity (a person, a place, a work, a
-  date), the answer is "I cannot verify this" — by design. A definition or an
-  explanation is answered from general knowledge instead, because that is what a
-  1.7B does reliably: it explains DNS, hash tables, embeddings and photosynthesis,
-  while it gets two of six named facts wrong and confident.
+- **A closed-book named fact is refused on purpose; almost everything else is
+  answered.** With no tools and no evidence, the answer is "I cannot verify this"
+  only when the question is about a *named or mutable entity* — a person, a place,
+  a work, a role that changes with the news, a price, a current version, a year —
+  because that is the class the model gets wrong and confident (measured: two of
+  six named facts wrong, and *"chi è il ministro dell'economia?"* answered with a
+  name that does not exist). A definition, a request for advice and a short
+  follow-up whose referent is in the thread are answered from general knowledge
+  or from the conversation, and general knowledge with nothing to name (*"quanti giorni ha una
+  settimana?"*) is answered too. The line is drawn by `policy.names_entity` /
+  `is_concept` / `is_advice` / `is_followup`, all deterministic and pinned by the
+  offline guard battery, so the stack never drifts into refusing a whole
+  conversation because one turn asked about a person.
 - **Research is deterministic, not open-ended.** The agent plan understands a
   shopping/comparison instruction (a product category, numeric constraints, shops,
   brands, "top N"), and it can only report the fields it could extract: price,

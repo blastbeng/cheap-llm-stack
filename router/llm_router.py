@@ -1633,6 +1633,60 @@ def ask_of(question: str) -> str:
     return paragraphs[-1] if paragraphs else tail
 
 
+# The four closed-book frames. A 1.7B reads the first system turn and ignores a
+# note appended after the user one, so these go in front (measured on this
+# template). One frame per intent, and the choice is a pure function so the
+# offline battery can pin it: see `closed_book_note`.
+CONCEPT_NOTE = (
+    "This is a request to explain a concept, not to verify a fact about a named "
+    "entity. Answer from general knowledge, concisely and directly, with no "
+    "mention of missing documents or sources. Do not invent dates, names or "
+    "figures you are not sure of, and never cite a URL you cannot verify.")
+MEMORY_NOTE = (
+    "Answer from the conversation above: say what the user told you, in the "
+    "language of the question. Do not describe yourself, your training or your "
+    "capabilities, and do not add anything the conversation does not contain.")
+FOLLOWUP_NOTE = (
+    "This turn is part of an ongoing conversation. If it refers to something "
+    "said earlier (a person, a place, a thing, a pronoun), resolve it from the "
+    "messages above and answer directly; if it is a new question, answer it "
+    "normally. Never describe yourself, your model, your training or your "
+    "capabilities, and do not add facts the conversation does not contain.")
+ADVICE_NOTE = (
+    "This is a request for advice or a recommendation, not a fact to verify. "
+    "Answer helpfully and briefly from general knowledge: a recommendation and "
+    "one or two reasons. Do not invent specific dates, names, prices or "
+    "statistics, and do not mention missing documents, sources or search "
+    "results.")
+CLOSED_BOOK_NOTE = (
+    "You have no documents and no search results for this question. If the "
+    "answer needs a verifiable fact, state that you cannot verify it and suggest "
+    "searching for it; never invent dates, names, numbers or sources.")
+
+
+def closed_book_note(ask: str, prior_turns: int, route: str) -> str | None:
+    """The frame for a turn with no tools and no evidence (None = no note).
+
+    The order matters. A question about the thread is answered from the thread;
+    a short follow-up resolves its referent there too; a definition is explained;
+    an advice request is advised. Only a plain closed-book question keeps the
+    "no documents" note, and only the routes that carry the default frame get it
+    (`fast` is chit-chat, code and translation: a note there would be noise).
+    A named fact never reaches this function — the gate refuses it first.
+    """
+    if POLICY.is_about_memory(ask):
+        return MEMORY_NOTE
+    if POLICY.is_followup(ask, prior_turns):
+        return FOLLOWUP_NOTE
+    if POLICY.is_concept(ask):
+        return CONCEPT_NOTE
+    if POLICY.is_advice(ask):
+        return ADVICE_NOTE
+    if route in ("assistant", "reason"):
+        return CLOSED_BOOK_NOTE
+    return None
+
+
 def has_image(messages: list[dict]) -> bool:
     for m in messages:
         c = m.get("content")
@@ -3589,8 +3643,20 @@ class Handler(BaseHTTPRequestHandler):
                 items = G.evidence_items(msgs, skip_ids=meta_ids)[:GROUNDING_MAX_ITEMS]
                 if route == "synth" and items and CALC.ENABLED:
                     items = self._computed_items(question, items)
-            if route in ("assistant", "reason") and GROUNDING and why != "task" \
-                    and not items and not has_tools(body):
+            # The closed-book gate belongs to the *question*, not to the route.
+            # "Chi è il ministro dell'economia italiano?" is six words with no
+            # capital letter in it: it matched the `trivial` shortcut, landed on
+            # `fast`, where neither this note nor the refusal ran, and the chat
+            # model answered **Giovanni Trebbiano** — a person who does not exist
+            # (measured on the board, 8 Dec 2026). A fact with no source is now
+            # refused wherever it lands; a definition, a request for advice and a
+            # follow-up whose referent is in the thread are answered instead.
+            closed_book = (GROUNDING and why != "task" and not items
+                           and not has_tools(body) and not has_image(msgs))
+            if closed_book and route in ("assistant", "reason", "fast"):
+                ask_q = ask_of(question)
+                prior_turns = sum(1 for m in msgs if m.get("role") == "user") - 1
+                followup = POLICY.is_followup(ask_q, prior_turns)
                 # No tool surface and no evidence: this is the closed-book case that
                 # produced the Gerry Scotti answers. A prompt note alone was not
                 # enough (measured: the 1.7B invented "politico del PD, nato nel
@@ -3598,7 +3664,7 @@ class Handler(BaseHTTPRequestHandler):
                 # ignores a system turn after the user one). So the note goes FIRST,
                 # and a question about a named entity with no tool surface is
                 # answered with a deterministic refusal instead of a model call.
-                if STRICT_FACTS and POLICY.refusal_allowed(ask_of(question)):
+                if STRICT_FACTS and POLICY.refusal_allowed(ask_q) and not followup:
                     return self._refuse(path, model, route, why, elapsed=0.0,
                                         stream=bool(body.get("stream")),
                                         question=question, t0=t0)
@@ -3607,28 +3673,7 @@ class Handler(BaseHTTPRequestHandler):
                 # documents or search results", which reads as a broken model
                 # (measured on the board, 8 Dec 2026). The anti-invention floor
                 # stays in both notes; only the frame changes.
-                note = None
-                if POLICY.is_concept(ask_of(question)):
-                    note = ("This is a request to explain a concept, not to verify a "
-                            "fact about a named entity. Answer from general knowledge, "
-                            "concisely and directly, with no mention of missing "
-                            "documents or sources. Do not invent dates, names or "
-                            "figures you are not sure of, and never cite a URL you "
-                            "cannot verify.")
-                elif POLICY.is_about_memory(ask_of(question)):
-                    note = ("Answer from the conversation above: say what the user "
-                            "told you, in the language of the question. Do not "
-                            "describe yourself, your training or your capabilities, "
-                            "and do not add anything the conversation does not "
-                            "contain.")
-                else:
-                    note = ("You have no documents and no search results for this "
-                            "question. If the answer needs a verifiable fact, state "
-                            "that you cannot verify it and suggest searching for it; "
-                            "never invent dates, names, numbers or sources.")
-                # A question about the thread is answered from the thread: a
-                # "no documents" note in front of it made a summary of the
-                # conversation read like a refusal (measured 8 Dec 2026).
+                note = closed_book_note(ask_q, prior_turns, route)
                 if note:
                     body["messages"] = [{"role": "system", "content": note}] + list(
                         body.get("messages") or [])

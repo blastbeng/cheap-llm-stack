@@ -1067,6 +1067,96 @@ CASES = [
     ("shape-completions-prompt",
      lambda: R.body_shape_error({"prompt": "x"}, "/v1/completions") is None,
      True, "the legacy prompt shape is not a chat transcript"),
+
+    # --- a fact is refused, an opinion is answered ----------------------------
+    # Measured on the board, 8 Dec 2026, six words with no capital letter in it:
+    # "Chi è il ministro dell'economia italiano?" matched the `trivial` shortcut,
+    # landed on `fast`, where the closed-book gate did not run, and the chat
+    # model answered "Giovanni Trebbiano" — a person who does not exist. The
+    # gate now asks the question, not the route; and a role is an entity.
+    ("fact-mutable-role-refused",
+     lambda: R.POLICY.refusal_allowed("Chi è il ministro dell'economia italiano?"),
+     True, "a role changes with the news: no capital needed to be a fact"),
+    ("fact-mutable-role-english",
+     lambda: R.POLICY.refusal_allowed("Who is the prime minister of Italy?"),
+     True, "the English spelling of the same office"),
+    ("fact-work-still-refused",
+     lambda: R.POLICY.refusal_allowed("Chi ha scritto la Divina Commedia?"),
+     True, "a named work keeps the refusal"),
+    ("fact-capital-with-qual",
+     lambda: R.POLICY.refusal_allowed("Qual è la capitale della Francia?"),
+     True, "'qual è' is a fact question too, with a proper name in it"),
+    ("fact-general-knowledge-answered",
+     lambda: R.POLICY.refusal_allowed("Quanti giorni ha una settimana?"),
+     False, "nothing to name, so nothing to fabricate: answered"),
+    # The over-refusal measured on the board: "Quanto dovrei spendere per un
+    # regalo?", "Dove mi conviene andare in vacanza?", "Cosa le compro?" each
+    # opened with a question word and got the anti-hallucination sentence.
+    ("advice-spending-answered",
+     lambda: R.POLICY.refusal_allowed(
+         "Quanto dovrei spendere per un regalo di compleanno a un bambino di 8 anni?"),
+     False, "advice is not a verifiable fact"),
+    ("advice-destination-answered",
+     lambda: R.POLICY.refusal_allowed(
+         "Dove mi conviene andare in vacanza a marzo con 500 euro?"),
+     False, "a recommendation is not a named-entity fact"),
+    ("advice-book-answered",
+     lambda: R.POLICY.refusal_allowed("Mi consigli un libro da leggere in treno?"),
+     False, "'consigliami' is a request for an opinion"),
+    ("advice-meglio-answered",
+     lambda: R.POLICY.refusal_allowed("Meglio un mutuo a tasso fisso o variabile oggi?"),
+     False, "'meglio X o Y?' is advice, not a lookup"),
+    ("advice-gift-is-advice",
+     lambda: R.POLICY.is_advice("Cosa le compro?"),
+     True, "the follow-up the thread probe answered with a refusal"),
+    ("advice-does-not-steal-a-concept",
+     lambda: R.POLICY.is_advice("Che cos'è il Consiglio d'Europa?"),
+     False, "'consiglio' inside a name is not a request for advice"),
+
+    # --- the thread is the source for a short follow-up ----------------------
+    # "A che piano lavora?" after "il mio collega lavora al secondo piano": the
+    # answer is in the conversation, so the closed-book refusal would be wrong.
+    ("followup-in-thread",
+     lambda: R.POLICY.is_followup("A che piano lavora?", 1),
+     True, "short, no entity of its own, the referent is above"),
+    ("followup-first-turn-is-not",
+     lambda: R.POLICY.is_followup("A che piano lavora?", 0),
+     False, "with no earlier turn there is nothing to resolve"),
+    ("followup-long-is-new-question",
+     lambda: R.POLICY.is_followup(
+         "Chi è il ministro dell'economia italiano e cosa ha detto ieri sui dazi?", 1),
+     False, "a long turn with an entity is a fresh question"),
+    ("followup-with-entity-is-new",
+     lambda: R.POLICY.is_followup("E Gerry Scotti?", 1),
+     False, "a name in the follow-up keeps the normal rules"),
+
+    # --- one frame per intent, chosen by a pure function ---------------------
+    ("note-followup-thread",
+     lambda: R.closed_book_note("A che piano lavora?", 1, "fast").startswith(
+         "This turn is part of an ongoing conversation"),
+     True, "a follow-up on the sticky fast route still gets the frame"),
+    ("note-advice",
+     lambda: R.closed_book_note("Quanto dovrei spendere per un regalo?", 0,
+                                "assistant").startswith(
+         "This is a request for advice"),
+     True, "advice is framed as advice, not as a missing document"),
+    ("note-concept",
+     lambda: R.closed_book_note("Che cos'è il DNS?", 0, "assistant").startswith(
+         "This is a request to explain a concept"),
+     True, "a definition keeps the concept frame"),
+    ("note-memory",
+     lambda: R.closed_book_note("Riassumi la conversazione in tre righe.", 3,
+                                "assistant").startswith(
+         "Answer from the conversation above"),
+     True, "a thread summary is answered from the thread"),
+    ("note-fast-chitchat-none",
+     lambda: R.closed_book_note("Ciao!", 0, "fast") is None,
+     True, "a greeting gets no closed-book note"),
+    ("note-closed-book-assistant",
+     lambda: R.closed_book_note("Qual è la ricetta della carbonara?", 0,
+                                "assistant").startswith(
+         "You have no documents"),
+     True, "the plain closed-book frame survives on the default route"),
 ]
 
 
