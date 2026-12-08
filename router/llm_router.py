@@ -4610,9 +4610,15 @@ class Handler(BaseHTTPRequestHandler):
                          daemon=True).start()
         try:
             data = resp.read()
-        except OSError:
-            if not gone.is_set():
+        except (OSError, http.client.HTTPException):
+            # `http.client` reports the aborted body as IncompleteRead (an
+            # HTTPException, not an OSError) when the hang-up lands after the
+            # headers: that is the expected end of a turn we just cancelled. The
+            # client is checked again here because the read can fail before the
+            # watcher's first poll.
+            if not gone.is_set() and not self._client_gone():
                 raise
+            gone.set()
             data = b""
         finally:
             done.set()

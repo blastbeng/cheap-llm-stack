@@ -771,6 +771,39 @@ def a_hung_up_client_stops_the_generation():
 
 
 @case
+def an_aborted_body_is_not_an_error():
+    # `http.client` raises IncompleteRead (an HTTPException, not an OSError) when
+    # the socket is shut down after the headers: measured on the board, 8 Dec
+    # 2026, the cancelled turn escaped as a 500 instead of a clean stop.
+    import http.client
+    import socket
+
+    h = _bare_handler()
+    c_router, c_peer = socket.socketpair()
+    h.connection = c_router
+    c_peer.close()
+
+    class _Conn:
+        sock = None
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    class _Resp:
+        def read(self):
+            raise http.client.IncompleteRead(b"", 9)
+
+    conn = _Conn()
+    try:
+        out = h._read_buffered(_Resp(), conn)
+    finally:
+        c_router.close()
+    assert out is None, "an aborted body was treated as an answer"
+    assert conn.closed, "the upstream was left open"
+
+
+@case
 def a_waiting_client_still_gets_the_whole_body():
     import socket
 
