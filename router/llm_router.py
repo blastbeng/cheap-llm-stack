@@ -4308,10 +4308,23 @@ class Handler(BaseHTTPRequestHandler):
                 if rewritten:
                     second = G.verify(rewritten, items, embed, VERIFY_MIN,
                                       question=question)
-                    content, result = rewritten, second
-                    extra["X-Verify"] = "repaired"
-                    extra["X-Verify-Ratio"] = "%.2f" % second["ratio"]
-                    extra["X-Verify-Claims"] = "%d/%d" % (second["supported"], second["total"])
+                    # One rewrite is allowed, not one downgrade: measured on the
+                    # board, 8 Dec 2026, a synthweb turn went 3/5 -> 4/5 (kept)
+                    # but another went 3/5 -> 3/5 with a *different* wrong
+                    # sentence after 32 s. The rewrite earns its place only when
+                    # the verifier supports at least as much of it as of the
+                    # answer it replaces; otherwise the first answer stands and
+                    # the caveat below tells the user what is unsupported.
+                    if second["ratio"] >= result["ratio"]:
+                        content, result = rewritten, second
+                        extra["X-Verify"] = "repaired"
+                        extra["X-Verify-Ratio"] = "%.2f" % second["ratio"]
+                        extra["X-Verify-Claims"] = "%d/%d" % (second["supported"],
+                                                              second["total"])
+                    else:
+                        extra["X-Verify"] = "repair-rejected"
+                        log("repair rejected: ratio %.2f -> %.2f, keeping the first answer"
+                            % (result["ratio"], second["ratio"]))
             missing = result["total"] - result["supported"]
             if (missing >= 2 or result.get("relations")) and result["ratio"] < VERIFY_MIN_RATIO:
                 content = (str(content).rstrip() + "\n\n"
@@ -4363,7 +4376,11 @@ class Handler(BaseHTTPRequestHandler):
                 {"role": "user", "content": G.repair_note(unsupported, items)},
             ],
             "temperature": SYNTH_TEMPERATURE,
-            "max_tokens": SYNTH_MIN_TOKENS,
+            # The rewrite is a shorter, denser answer than the original, not a
+            # new essay: the ledger cap (measured: the useful list fits in ~250
+            # tokens) is what the repair needs, and at 7 tok/s the difference
+            # between 400 and 280 is ~17 s of wall clock on every bad turn.
+            "max_tokens": min(SYNTH_MIN_TOKENS, LEDGER_MAX_TOKENS),
             "stream": False,
         }
         conn, headers = self._upstream("POST", path)

@@ -232,10 +232,15 @@ model is not asked to remember facts; it is asked to read the evidence in front 
    (or to the whole ledger), every number present, most proper nouns present, and —
    on role claims (*"X è il corriere"*) — the role **and** the value in the same
    evidence line. A relation error alone triggers the rewrite; two or more failures
-   leave an explicit *"⚠️ Verifica automatica"* caveat and `X-Verify: caveat`. An
-   answer with claims and no `[S#]` gets a deterministic source footer instead of a
-   second 100-second regeneration (measured: a grounded 6/6 answer shipped with zero
-   citations).
+   leave an explicit *"⚠️ Verifica automatica"* caveat and `X-Verify: caveat`. The
+   rewrite has to earn its place: it is kept only when the verifier supports at
+   least as much of it as of the answer it replaces (`X-Verify: repaired`),
+   otherwise the first answer stands and the caveat names what is unsupported
+   (`repair-rejected`, measured on the board, 8 Dec 2026: one rewrite went
+   3/5 → 4/5 and was kept, another went 4/6 → 3/6 after 32 s and was dropped).
+   An answer with claims and no `[S#]` gets a deterministic source footer instead
+   of a second 100-second regeneration (measured: a grounded 6/6 answer shipped
+   with zero citations).
 11. **Refusal** — a **factual** question about a named entity, with no tool surface
    and no evidence, is **refused** rather than answered from a model's memory. The
    wording is one RAG call (`ROUTER_REFUSAL_MODEL=1`, 7.3 s median measured 7 Dec

@@ -103,6 +103,39 @@ DRYER_FAITHFUL = (
 )
 
 
+def repair_cannot_make_the_answer_worse():
+    """The bounded rewrite is kept only when the verifier supports it better.
+
+    Measured on the board, 8 Dec 2026: a synthweb repair turn cost 32 s and
+    returned a *differently* wrong answer (3/5 -> 3/5). The first answer stands
+    in that case, and the caveat still names what is unsupported.
+    """
+    handler = R.Handler.__new__(R.Handler)
+    first = "Il prezzo è 649 euro. [S1]"
+    rewrite = "Il prezzo è 399 euro. [S1]"
+
+    def fake_verify(text, items, embed, minimum, question=""):
+        if text == first:
+            return {"ratio": 0.60, "supported": 3, "total": 5,
+                    "unsupported": ["a", "b"], "relations": []}
+        return {"ratio": 0.40, "supported": 2, "total": 5,
+                "unsupported": ["a", "b", "c"], "relations": []}
+
+    saved, handler._repair_answer = R.G.verify, (lambda *a, **k: rewrite)
+    try:
+        R.G.verify = fake_verify
+        body = {"choices": [{"message": {"role": "assistant", "content": first}}]}
+        out, extra = handler._verify_payload(
+            json.dumps(body).encode(), [{"text": "il prezzo"}], "Qual è il prezzo?",
+            "rag", "/v1/chat/completions")
+    finally:
+        R.G.verify = saved
+    kept = json.loads(out)["choices"][0]["message"]["content"]
+    # The first answer stands (the caveat may be appended after it) and the
+    # reported ratio is the first one, not the rewrite's.
+    return kept.startswith(first) and extra.get("X-Verify-Ratio") == "0.60"
+
+
 def ledger_guard_catches_slug():
     """The slug's 648 and a class A for a class-D Bosch are inventions."""
     bad = set(R._invented(DRYER_BAD, DRYER_LEDGER))
@@ -1051,6 +1084,10 @@ CASES = [
     # line was fabricated from the URL ("648 cm", class A) and the shop example
     # ("€649"). The guard must catch it per record and then hand over the real
     # records instead of the invented ones.
+    # --- a repair turn may not degrade the answer it replaces ----------------
+    ("verify-repair-not-a-downgrade",
+     repair_cannot_make_the_answer_worse,
+     True, "3/5 first answer stands when the 32 s rewrite scores 2/5"),
     ("ledger-slug-not-a-fact",
      ledger_guard_catches_slug,
      True, "648 cm / €649 / class A from the slug are inventions"),
