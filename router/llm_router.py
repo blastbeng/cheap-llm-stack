@@ -82,6 +82,7 @@ import struct
 import sys
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -3692,6 +3693,73 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # quieter than the default access log
         sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
 
+    def send_response(self, code, message=None):
+        # Remember that the status line is on the wire: from then on an error
+        # can no longer be reported as an HTTP status (see `_fail`).
+        self._head_sent = True
+        return BaseHTTPRequestHandler.send_response(self, code, message)
+
+    def send_header(self, key, value):
+        if str(key).lower() == "content-type" and "text/event-stream" in str(value):
+            self._sse_head = True
+        return BaseHTTPRequestHandler.send_header(self, key, value)
+
+    def _guarded(self, work) -> None:
+        """Run one endpoint; a request never ends as a socket closed in silence.
+
+        `http.server` treats a TimeoutError raised inside a handler as a dead
+        client: `handle_one_request` catches it, logs `Request timed out` and
+        returns before any status line is written. Every other exception prints
+        a traceback and closes the connection the same way, because the dispatch
+        had no guard at all. Measured on the board, 8 Dec 2026: a `synth` turn
+        died that way after 120 s and the client read `Remote end closed
+        connection without response` — no status, no error object, and nothing
+        in the journal beyond the timeout, indistinguishable from a crash of the
+        router. A request that fails inside the router answers 504 (a dependency
+        timed out) or 500, on the OpenAI shape every other error uses.
+        """
+        # Both flags describe THIS request, not the connection: a keep-alive
+        # client sends the next one through the same handler instance.
+        self._head_sent = False
+        self._sse_head = False
+        try:
+            return work()
+        except (BrokenPipeError, ConnectionResetError):
+            # The client is gone; there is nobody to answer. The endpoint has
+            # already closed its upstream connection.
+            log("%s: client went away" % self.path)
+            self.close_connection = True
+        except Exception as exc:
+            self._fail(exc)
+
+    def _fail(self, exc: Exception) -> None:
+        """The last-resort answer for an exception no endpoint expected."""
+        timed_out = isinstance(exc, TimeoutError)
+        log("%s: %s: %s\n%s" % (self.path, type(exc).__name__, exc,
+                                traceback.format_exc().rstrip()))
+        self.close_connection = True
+        if not self._head_sent:
+            # Nothing has gone out yet: the error is a whole, honest response.
+            try:
+                self._json(504 if timed_out else 500, {"error": {
+                    "message": ("the model did not answer in time" if timed_out
+                                else "the router could not answer this request"),
+                    "type": "timeout_error" if timed_out else "server_error"}})
+            except Exception:
+                pass
+            return
+        if self._sse_head:
+            # A stream is already open: the client's read loop needs a terminal
+            # event, the same shape `_sse_bytes` emits for an empty upstream.
+            # A buffered JSON body cannot be retaken, so it is only closed.
+            try:
+                self.wfile.write(b'data: {"error": {"message": "the router '
+                                 b'stopped this turn", "type": "server_error"}}'
+                                 b"\n\ndata: [DONE]\n\n")
+                self.wfile.flush()
+            except Exception:
+                pass
+
     # -- helpers ---------------------------------------------------------------
     def _invalid(self, message: str, param: str = "") -> None:
         """The OpenAI-shaped 400 for a body that cannot be understood."""
@@ -3722,6 +3790,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- endpoints -------------------------------------------------------------
     def do_GET(self):
+        self._guarded(self._get)
+
+    def _get(self):
         if self.path.split("?")[0] in ("/v1/models", "/models"):
             return self._models()
         if self.path.startswith(("/props", "/slots", "/metrics")):
@@ -3798,6 +3869,9 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_POST(self):
+        self._guarded(self._post)
+
+    def _post(self):
         raw = self._read_body()
         path = self.path
         # OpenAI only sends a usage chunk when the client asked for it. The
@@ -4801,7 +4875,32 @@ class Handler(BaseHTTPRequestHandler):
             return data, {}
         if message.get("tool_calls") or not str(content).strip():
             return data, {"X-Verify": "skipped"}
-        result = G.verify(content, items, embed, VERIFY_MIN, question=question)
+
+        def measure(text: str):
+            """`G.verify`, or None when the verifier cannot run at all.
+
+            The verifier embeds the ledger and the claims against the resident
+            embedder, and that call can time out: the board is saturated by the
+            generation that just happened, and the embedder holds two threads
+            against it. Measured on the board, 8 Dec 2026, minutes apart in the
+            same battery: `tool surface: embedding failed (TimeoutError)` at
+            14:00:09, then a `synth` turn that hung 120 s and closed its socket
+            with no status at all. A measurement that cannot run must cost the
+            measurement, never the answer — the same rule `grounding.select_tools`
+            follows for the tool surface.
+            """
+            try:
+                return G.verify(text, items, embed, VERIFY_MIN, question=question)
+            except Exception as exc:
+                log("verify unavailable: %s: %s" % (type(exc).__name__, exc))
+                return None
+
+        result = measure(content)
+        if result is None:
+            # The turn goes out as the model wrote it, marked for what it is:
+            # no `pass` claim (nothing was checked) and no caveat (which would
+            # have to name sentences the verifier never scored).
+            return data, {"X-Verify": "unavailable"}
         extra = {"X-Verify": "pass" if result["ratio"] >= VERIFY_MIN_RATIO else "fail",
                  "X-Verify-Ratio": "%.2f" % result["ratio"],
                  "X-Verify-Claims": "%d/%d" % (result["supported"], result["total"])}
@@ -4818,9 +4917,8 @@ class Handler(BaseHTTPRequestHandler):
             if VERIFY_REPAIR:
                 rewritten = self._repair_answer(question, content, items,
                                                 result["unsupported"], model, path)
-                if rewritten:
-                    second = G.verify(rewritten, items, embed, VERIFY_MIN,
-                                      question=question)
+                second = measure(rewritten) if rewritten else None
+                if second is not None:
                     # One rewrite is allowed, not one downgrade: measured on the
                     # board, 8 Dec 2026, a synthweb turn went 3/5 -> 4/5 (kept)
                     # but another went 3/5 -> 3/5 with a *different* wrong

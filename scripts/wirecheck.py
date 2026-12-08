@@ -593,6 +593,112 @@ def a_low_reading_does_not_pay_for_a_full_thought():
     assert greet["reasoning_budget_tokens"] == 0, greet
 
 
+class _log_capture:
+    """Collect `log()` lines instead of writing them to the test output."""
+
+    def __enter__(self):
+        self._real = R.log
+        self.lines = []
+        R.log = self.lines.append
+        return self
+
+    def __exit__(self, *exc):
+        R.log = self._real
+        return False
+
+
+def _bare_handler():
+    """A Handler that never served a socket: the minimum the emitters touch."""
+    import io
+    h = object.__new__(R.Handler)
+    h.wfile = io.BytesIO()
+    h._headers_buffer = []
+    h.requestline = "POST /v1/chat/completions HTTP/1.1"
+    h.request_version = "HTTP/1.1"
+    h.client_address = ("127.0.0.1", 0)
+    h.path = "/v1/chat/completions"
+    h.close_connection = False
+    h.log_request = lambda *a, **k: None
+    return h
+
+
+@case
+def a_verifier_that_cannot_run_does_not_cost_the_answer():
+    # The verifier embeds the ledger and the claims against the resident
+    # embedder, and under load that call times out (board, 8 Dec 2026: `tool
+    # surface: embedding failed (TimeoutError)` at 14:00:09, then a `synth`
+    # turn that hung 120 s and closed its socket with no status at all). A
+    # measurement that cannot run must cost the measurement, never the answer.
+    h = _bare_handler()
+    items = [{"id": "S1", "text": "Il corridoio è lungo 256 metri.", "source": "x"}]
+    data = json.dumps(_completion("Il corridoio è lungo 256 metri [S1].")).encode()
+    real = R.G.verify
+
+    def boom(*a, **kw):
+        raise TimeoutError("timed out")
+
+    try:
+        R.G.verify = boom
+        with _log_capture() as logs:
+            out, extra = h._verify_payload(data, items, "quanto è lungo?", "rag",
+                                          "/v1/chat/completions")
+    finally:
+        R.G.verify = real
+    assert out == data, "the answer stopped being forwarded byte for byte"
+    assert extra == {"X-Verify": "unavailable"}, extra
+    assert any("verify unavailable" in line for line in logs.lines), logs.lines
+    # A verifier that works still reports what it measured: no weakening.
+    try:
+        R.G.verify = lambda *a, **kw: {"total": 1, "supported": 1, "unsupported": [],
+                                       "ratio": 1.0, "relations": []}
+        out, extra = h._verify_payload(data, items, "q", "rag", "/v1/chat/completions")
+    finally:
+        R.G.verify = real
+    assert extra.get("X-Verify", "").startswith("pass"), extra
+
+
+@case
+def a_handler_that_raises_answers_with_a_status():
+    # http.server turns a TimeoutError raised inside a handler into a silent
+    # close: `handle_one_request` logs "Request timed out" and returns before
+    # any status line is written. Any other exception closes the connection the
+    # same way, so the client reads "Remote end closed connection without
+    # response" and cannot tell it from a crash of the router (measured on the
+    # board, 8 Dec 2026, on a `synth` turn of an MCP battery).
+    h = _bare_handler()
+    with _log_capture() as logs:
+        h._guarded(lambda: (_ for _ in ()).throw(TimeoutError("timed out")))
+    out = h.wfile.getvalue()
+    assert out.startswith(b"HTTP/1.1 504"), out[:40]
+    body = json.loads(out.split(b"\r\n\r\n", 1)[1])
+    assert body["error"]["type"] == "timeout_error", body
+    assert h.close_connection is True
+    assert any("Traceback" in line for line in logs.lines), "no traceback recorded"
+    # A stream already on the wire cannot become an error status: it ends with
+    # the terminal event the client's read loop waits for.
+    h = _bare_handler()
+
+    def broken():
+        h.send_response(200)
+        h.send_header("Content-Type", "text/event-stream")
+        h.end_headers()
+        raise RuntimeError("boom")
+
+    with _log_capture():
+        h._guarded(broken)
+    out = h.wfile.getvalue()
+    assert b"HTTP/1.1 500" not in out, out[:60]
+    assert out.endswith(b"data: [DONE]\n\n"), out[-60:]
+    # A turn that works is untouched, and the flags are per request: the next
+    # request on the same keep-alive handler is not "headers already sent".
+    h = _bare_handler()
+    h._guarded(lambda: h._json(200, {"ok": True}))
+    assert h.wfile.getvalue().startswith(b"HTTP/1.1 200"), h.wfile.getvalue()[:40]
+    with _log_capture():
+        h._guarded(lambda: (_ for _ in ()).throw(RuntimeError("later")))
+    assert b"HTTP/1.1 500" in h.wfile.getvalue(), h.wfile.getvalue()[-80:]
+
+
 def main() -> int:
     failed = 0
     for fn in CASES:
