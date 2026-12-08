@@ -171,7 +171,9 @@ def a_literal_operation_is_answered_here_not_by_the_model():
             ("che ore sono? no: quant'è 12 per 12", None),
             ("what is 12 x 12?", "12 × 12 = 144"),
             ("calcola 7 per 6", "7 × 6 = 42"),
-            ("12 per 12", "12 × 12 = 144"),):
+            ("12 per 12", "12 × 12 = 144"),
+            ("ciao, quanto fa 12 per 12?", "12 × 12 = 144"),
+            ("ok. calcola 7 per 6", "7 × 6 = 42"),):
         got = C.plain(question)
         assert got == expected, "%r -> %r (wanted %r)" % (question, got, expected)
 
@@ -189,6 +191,9 @@ def a_message_that_is_not_only_an_operation_keeps_its_route():
             "12 diviso 0",               # division by zero is not answered
             "quanto fa (12+3 per 2",     # an unbalanced parenthesis
             "spiega perché 12 per 12 fa 144",
+            "mi sai dire quanto fa 12 per 12?",          # a cue inside a sentence
+            "prima dimmi che giorno è, poi calcola 12 per 12",
+            "grazie! 12 per 12",                         # no cue, only a greeting
             ""):
         got = C.plain(question)
         assert got is None, "%r -> %r" % (question, got)

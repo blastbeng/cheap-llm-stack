@@ -63,11 +63,19 @@ PERCENT = re.compile(r"\b(?:sconto|ribasso|scontato)\D{0,12}(\d{1,3})\s*%", re.I
 # `quanto fa 27 per 3?` -> `27 diviso 3 = 9`, both confident. The operation is
 # computed here in 0 ms instead, like the clock: a machine state, not a guess.
 _PLAIN_CUE = re.compile(
-    r"^(?:quanto\s+(?:fa|fanno|vale)|quant'?[eè]|calcola(?:mi|te)?|calcoliamo|"
+    r"(?:quanto\s+(?:fa|fanno|vale)|quant'?[eè]|calcola(?:mi|te)?|calcoliamo|"
     r"what\s+is|what's|how\s+much\s+is|calculate)\s+",
     re.I,
 )
 _PLAIN_TAIL = re.compile(r"[\s?.!=]+$")
+# What may sit before the cue without changing the question: punctuation and a
+# greeting. Anything else is another sentence (see `plain`).
+_PLAIN_LEAD = re.compile(
+    r"^[\s,:.!?\-]*(?:ciao|hey|hi|hello|buongiorno|buonasera|buon pomeriggio|"
+    r"salve|ehi|ok|allora|senti|per\s+favore|please|grazie|thanks|"
+    r"scusa|scusi)\s*[\s,:.!?\-]*$",
+    re.I,
+)
 # The words a question uses instead of symbols. "diviso per" first: "per" alone
 # is a multiplication, and the division is the phrase that contains it.
 _PLAIN_WORDS = (
@@ -303,7 +311,20 @@ def plain(question: str) -> str | None:
     text = " ".join(question.strip().split())
     if not text or len(text) > MAX_EXPR_CHARS:
         return None
-    cued = bool(_PLAIN_CUE.match(text))
+    # The cue may follow a greeting ("ciao, quanto fa 12 per 12?"), because a
+    # greeting does not change what is asked. A cue inside a longer sentence
+    # does ("prima dimmi che giorno è, poi calcola 12 per 12" asks two things),
+    # so only an empty or greeting-only prefix is allowed.
+    match = _PLAIN_CUE.search(text)
+    if match is None:
+        cued = False
+    elif match.start() == 0:
+        cued = True
+    elif _PLAIN_LEAD.match(text[:match.start()]):
+        text = text[match.start():]
+        cued = True
+    else:
+        return None
     text = _PLAIN_CUE.sub("", text)
     text = _PLAIN_TAIL.sub("", text)
     spoken = any(pattern.search(text) for pattern, _ in _PLAIN_WORDS)
