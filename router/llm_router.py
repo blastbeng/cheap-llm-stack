@@ -663,6 +663,29 @@ SCHEMA_FREE_ROUTES = {"fast", "assistant", "reason", "rag", "synth", "deep", "ex
 # `cheap/auto`; the wire then carries the prefix, and llama-swap has no such id.
 MODEL_IDS = set(ROUTE_MODEL.values())
 
+# Every id this router will route or forward: the llama-swap models above, the
+# route names, and the two synthetic product ids. Anything else is a typo, and a
+# typo is answered *here* rather than forwarded: llama-swap's own 404 carries
+# `"src":"llama-swap"` and "no router for requested model", i.e. the same ops
+# implementation detail that GET /v1/models is not allowed to show (invariant 2).
+_KNOWN_IDS_LOWER = {m.lower() for m in MODEL_IDS} | {"auto", "router", "orchestrator"}
+
+
+def is_known_model(name: str) -> bool:
+    """True when `name` is a route, a llama-swap id, or a synthetic product id."""
+    low = str(name or "").strip().lower()
+    return low in ROUTE_MODEL or low in _KNOWN_IDS_LOWER
+
+
+def is_chat_model(name: str) -> bool:
+    """False for the one id that has no chat template (the embedding model).
+
+    `/v1/embeddings` already forces this model; a *chat* request that names it is
+    a category error, and llama.cpp answers it with 200 and degenerate text
+    instead of a 4xx. One predicate, so the rule is testable without a server.
+    """
+    return str(name or "").strip().lower() != "embedding-model"
+
 # The ids a client may see in GET /v1/models. Everything else llama-swap serves
 # is an ops id: `auto` is the product, `embedding-model` is the embedding
 # surface, and a tier name (`chat`, `tool`, `rag`, `deep`, `extract`, `vision`)
@@ -2204,6 +2227,32 @@ def tool_names_used(messages: list[dict]) -> set:
     return names
 
 
+# The one sentence the tool turn gets when the router has already decided a tool
+# is needed. The 1.2B obeys `tool_choice=function` for most phrasings but refuses
+# some (measured 8 Dec 2026: "Qual è il prezzo attuale del Bitcoin in euro?" ->
+# 192 tokens of "I don't have access to real-time data" and no call, while the
+# same model calls web_search for "Cerca il prezzo…" or the English form). The
+# chat template accepts exactly one system turn (two -> HTTP 400), so the line is
+# MERGED into the leading system message, never appended as a second turn and
+# never added after the user turn (both derail this template, 0/5 measured).
+FORCE_NUDGE = ("Use the provided tool to answer this request; do not answer from "
+               "memory. Emit the tool call now.")
+
+
+def force_nudge(messages: list) -> list:
+    """Lead the conversation with FORCE_NUDGE, keeping a single system turn."""
+    out = list(messages or [])
+    if out and isinstance(out[0], dict) and out[0].get("role") == "system":
+        first = dict(out[0])
+        content = first.get("content")
+        text = content if isinstance(content, str) else ""
+        if FORCE_NUDGE not in text:
+            first["content"] = (FORCE_NUDGE + " " + text).strip()
+            out[0] = first
+        return out
+    return [{"role": "system", "content": FORCE_NUDGE}] + out
+
+
 # Intents where exactly one tool is right. The policy layer picks the tool, the
 # 1.2B model only fills the arguments — measured on our 9-case battery, a 1.2B
 # tool model asked for the weather calls `telegram_send_message` when both
@@ -3009,6 +3058,12 @@ class Handler(BaseHTTPRequestHandler):
             with _stats_lock:
                 return self._json(200, {"routes": dict(_stats), "sticky_sessions": len(_sticky),
                                         "prototypes_ready": PROTO.ready.is_set()})
+        if self.path.split("?")[0].startswith("/v1/models/"):
+            # OpenAI's `models.retrieve`: a client (and every SDK's type check)
+            # calls GET /v1/models/{id} after reading the list. Only the two
+            # public ids exist on this surface, and the answer is the same object
+            # the list carries, never a tier id.
+            return self._model_retrieve(self.path.split("?")[0].rsplit("/", 1)[-1])
         return self._json(404, {"error": {"message": "not found", "type": "not_found"}})
 
     # llama.cpp's tokenizer, exposed for the proxy above (LiteLLM's clamp).
@@ -3162,6 +3217,19 @@ class Handler(BaseHTTPRequestHandler):
                 body["model"] = requested
                 edited = json.dumps(body).encode()
             asked = requested.lower()
+            if not is_chat_model(asked):
+                # The embedding model has no chat template: llama.cpp answers a
+                # chat turn on it with 200 and degenerate text (measured on the
+                # board, 8 Dec 2026: "user interface interface UIUIUI..."). A real
+                # model answers a wrong endpoint with a clean 4xx, so this is a
+                # 400 owned by the router, before any model is touched.
+                log("chat/completions on embedding-model -> 400 (model_not_chat)")
+                return self._json(400, {"error": {
+                    "message": "`embedding-model` is an embedding model and does not "
+                               "serve chat completions. Use POST /v1/embeddings, or "
+                               "model `auto` for chat.",
+                    "type": "invalid_request_error", "param": "model",
+                    "code": "model_not_chat"}})
             if requested and asked not in ("auto", "router", "orchestrator"):
                 if (asked in TINY_MODELS or ROUTE_MODEL.get(asked) == "chat") and (
                     has_tools(body) or has_tool_history(body.get("messages") or [])
@@ -3217,6 +3285,19 @@ class Handler(BaseHTTPRequestHandler):
                     log("stripped tool schemas for %s (no tools capability)" % requested)
                     return self._forward(json.dumps(body).encode(), path, requested,
                                          "client", "client", 0.0, None, allowed)
+                # An id this stack does not serve is a typo, not a request to a
+                # model: answer it here. Forwarding it made llama-swap return its
+                # own body — `"src":"llama-swap"`, "no router for requested model"
+                # — which names the backend on the public wire (invariant 2). The
+                # id is bounded so a kilobyte of junk cannot become the message.
+                if not is_known_model(asked):
+                    shown = " ".join(str(requested).split())[:64]
+                    log("unknown model id %r -> 404 (router-owned)" % shown)
+                    return self._json(404, {"error": {
+                        "message": "The model `%s` does not exist. This endpoint "
+                                   "serves `auto` and `embedding-model`." % shown,
+                        "type": "invalid_request_error", "param": "model",
+                        "code": "model_not_found"}})
                 # `route` is a routing decision: a pinned id is not one, so the
                 # header says `client` (the model id stays in the journal).
                 return self._forward(edited, path, requested, "client", "client", 0.0, None,
@@ -3462,6 +3543,7 @@ class Handler(BaseHTTPRequestHandler):
                     body["temperature"] = 0
                     body["max_tokens"] = 192
                     body["max_completion_tokens"] = 192
+                    body["messages"] = force_nudge(body.get("messages") or [])
                     forced_name = forced
                     log("forced tool_choice=%s, %d-schema surface, temp 0"
                         % (forced, len(kept)))
@@ -4476,6 +4558,33 @@ class Handler(BaseHTTPRequestHandler):
                 choice["delta"] = body
                 touched = True
         return touched
+
+    def _model_retrieve(self, model_id: str):
+        """GET /v1/models/{id}: the same object the list carries, or a clean 404.
+
+        Only `auto` and `embedding-model` are public. A tier id (`chat`, `rag`,
+        `vision`, ...) is an ops id even though it can be pinned on the wire, so
+        retrieving it must not confirm it exists; an unknown id gets the router's
+        own `model_not_found`, never llama-swap's body.
+        """
+        wanted = bare_model(model_id)
+        try:
+            conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=60)
+            conn.request("GET", "/v1/models")
+            resp = conn.getresponse()
+            data = json.loads(resp.read().decode() or "{}")
+            conn.close()
+        except Exception as exc:
+            return self._json(502, {"error": {"message": "llama-swap unreachable: %s" % exc,
+                                              "type": "upstream_error"}})
+        for model in public_catalogue(data).get("data") or []:
+            if isinstance(model, dict) and model.get("id") == wanted:
+                return self._json(200, model)
+        return self._json(404, {"error": {
+            "message": "The model `%s` does not exist. This endpoint serves `auto` "
+                       "and `embedding-model`." % (" ".join(str(model_id).split())[:64]),
+            "type": "invalid_request_error", "param": "model",
+            "code": "model_not_found"}})
 
     def _models(self):
         """Advertise the two public ids: `auto` and `embedding-model`.

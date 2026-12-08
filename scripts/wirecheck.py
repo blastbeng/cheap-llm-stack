@@ -207,6 +207,70 @@ def a_citation_marker_never_reaches_the_client():
     assert R.strip_ids("l'intervallo è [1] secondo") == "l'intervallo è [1] secondo"
 
 
+@case
+def an_unknown_model_is_the_router_404():
+    # Measured on the board, 8 Dec 2026: `model: does-not-exist` reached
+    # llama-swap and its body came back verbatim —
+    # {"src":"llama-swap","error":{"message":"no router for requested model"}}.
+    # That names the backend and its routing table on the public wire, the same
+    # leak GET /v1/models is not allowed to make. The router now owns the id:
+    # a route, a llama-swap model or a synthetic product id is known, and a typo
+    # is a 404 built here.
+    for good in ("auto", "router", "orchestrator", "chat", "tool", "rag", "deep",
+                 "extract", "vision", "embedding-model", "synth", "reason",
+                 "assistant", "fast", "tools"):
+        assert R.is_known_model(good), good
+    for bad in ("does-not-exist", "gpt-4o", "cheap/bogus", ""):
+        assert not R.is_known_model(bad), bad
+    # A proxy prefix is stripped to a known id, and an unknown tail stays whole
+    # so it lands in the 404 rather than becoming a different model.
+    assert R.bare_model("cheap/auto") == "auto"
+    assert R.bare_model("cheap/bogus") == "cheap/bogus"
+
+
+@case
+def the_embedding_model_is_not_a_chat_model():
+    # A chat addressed to `embedding-model` answered 200 with the embedding
+    # model's degenerate text ("user interface interface UIUIUI...", measured
+    # 8 Dec 2026) instead of a 4xx. Only this one id has no chat template.
+    assert not R.is_chat_model("embedding-model")
+    assert not R.is_chat_model("Embedding-Model")
+    for good in ("auto", "chat", "rag", "vision", "does-not-exist"):
+        assert R.is_chat_model(good), good
+
+
+@case
+def the_forced_tool_turn_carries_one_leading_nudge():
+    # The 1.2B refuses some phrasings even under tool_choice=function (measured
+    # 8 Dec 2026: a Bitcoin price question -> 192 tokens of prose, no call). One
+    # sentence merged into the single system turn fixes it, but the template
+    # takes only one system message and derails if the sentence is appended after
+    # the user turn. So: merge, never add a second system turn, idempotent.
+    nudge = R.FORCE_NUDGE
+    only_user = [{"role": "user", "content": "q"}]
+    out = R.force_nudge(only_user)
+    assert [m["role"] for m in out] == ["system", "user"], out
+    assert out[0]["content"] == nudge
+    with_sys = [{"role": "system", "content": "Be concise."},
+                {"role": "user", "content": "q"}]
+    out = R.force_nudge(with_sys)
+    assert sum(1 for m in out if m["role"] == "system") == 1, out
+    assert out[0]["content"].startswith(nudge) and "Be concise." in out[0]["content"], out
+    # Running it twice must not duplicate the sentence.
+    assert R.force_nudge(out) == out
+
+
+@case
+def a_model_is_retrieved_by_its_public_id():
+    # OpenAI's models.retrieve (GET /v1/models/{id}) must answer with the same
+    # two-object surface the list advertises, and must never confirm an ops id.
+    data = {"data": [{"id": "embedding-model", "object": "model"},
+                     {"id": "chat", "object": "model"},
+                     {"id": "rag", "object": "model"}]}
+    ids = [m["id"] for m in R.public_catalogue(data)["data"]]
+    assert ids == ["auto", "embedding-model"], ids
+
+
 def main() -> int:
     failed = 0
     for fn in CASES:
