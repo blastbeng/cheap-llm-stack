@@ -103,6 +103,48 @@ DRYER_FAITHFUL = (
 )
 
 
+def compact_tool_result_keeps_its_numbers():
+    """A structured tool result must reach the ledger with its numbers.
+
+    Measured on the board, 8 Dec 2026: `get_weather` returned
+    `{"city":"Milano","tomorrow":{"min_c":4,"max_c":13,...}}`, the flattener
+    kept only string leaves, every line was under MIN_EVIDENCE_CHARS, the ledger
+    came out empty and a *correct* answer was stamped `ratio=0.00 claims=0/2`
+    with a user-visible caveat. The web_search shape must still split into lines.
+    """
+    raw = json.dumps({"city": "Milano",
+                      "tomorrow": {"min_c": 4, "max_c": 13,
+                                   "conditions": "nuvoloso con schiarite",
+                                   "precipitation_mm": 0.2}})
+    items = R.G.evidence_items([{"role": "tool", "content": raw}])
+    text = " ".join(i.get("text") or "" for i in items)
+    if len(items) != 1 or "max_c: 13" not in text or "min_c: 4" not in text:
+        return False
+    web = json.dumps({"query": "Gerry Scotti", "results": [
+        {"title": "Gerry Scotti - Wikipedia",
+         "url": "https://it.wikipedia.org/wiki/Gerry_Scotti",
+         "snippet": "Gerry Scotti, pseudonimo di Virginio Scotti (Camporinaldo, "
+                    "7 agosto 1956), è un conduttore televisivo italiano."}]})
+    many = R.G.evidence_items([{"role": "tool", "content": web}])
+    return len(many) >= 2 and any(i["text"].startswith("snippet:") for i in many)
+
+
+def decimal_claims_compare_numbers_not_substrings():
+    """0.2 in the answer matches 0.2 in the evidence, 0.4 does not.
+
+    Measured on the board, 8 Dec 2026: `_numbers` folds a decimal to "02" but the
+    haystack was the raw text, so every decimal claim was unsupported (cosine
+    0.68, `ratio=0.00`). The vector is constant here: the number gate decides.
+    """
+    vec = [1.0, 0.0]
+    items = [{"id": "S1", "text": "precipitation_mm: 0.2", "source": ""}]
+    good = R.G.verify("La precipitazione sarà di 0.2 mm.", items,
+                      lambda ts: [vec for _ in ts], 0.55)
+    bad = R.G.verify("La precipitazione sarà di 0.4 mm.", items,
+                     lambda ts: [vec for _ in ts], 0.55)
+    return good["supported"] == 1 and bad["supported"] == 0
+
+
 def repair_cannot_make_the_answer_worse():
     """The bounded rewrite is kept only when the verifier supports it better.
 
@@ -1084,6 +1126,13 @@ CASES = [
     # line was fabricated from the URL ("648 cm", class A) and the shop example
     # ("€649"). The guard must catch it per record and then hand over the real
     # records instead of the invented ones.
+    # --- a structured tool result keeps its numbers in the ledger ------------
+    ("ledger-decimal-number-match",
+     decimal_claims_compare_numbers_not_substrings,
+     True, "0.2 vs 0.2 is supported, 0.4 vs 0.2 is not"),
+    ("ledger-compact-record-keeps-numbers",
+     compact_tool_result_keeps_its_numbers,
+     True, "min_c: 4 / max_c: 13 reach the ledger; web_search still splits"),
     # --- a repair turn may not degrade the answer it replaces ----------------
     ("verify-repair-not-a-downgrade",
      repair_cannot_make_the_answer_worse,

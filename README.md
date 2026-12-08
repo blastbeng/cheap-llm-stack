@@ -218,7 +218,12 @@ model is not asked to remember facts; it is asked to read the evidence in front 
 8. **Evidence ledger** — every `role: tool` message becomes numbered `[S1]…[Sn]` lines
    (URLs kept for the verifier, hidden from the model: it copied the footer into
    answers). The synthesis turn is rebuilt as *context + question* — the shape a RAG
-   model was trained on — instead of forwarding the raw tool JSON.
+   model was trained on — instead of forwarding the raw tool JSON. A structured
+   result is flattened as `key: value`, numbers included, and a compact record
+   whose lines are all shorter than the item floor becomes one item instead of
+   none: measured on the board, 8 Dec 2026, `get_weather` returned
+   `{"min_c": 4, "max_c": 13, …}`, the ledger came out empty and a correct answer
+   was stamped `ratio=0.00 claims=0/2` with a user-visible caveat.
 9. **Synthesis** — `rag` with thinking disabled, temperature 0.2, min 400 tokens,
    one citation per factual sentence. When the ledger holds a `calculation result`
    line, the prompt says that line *is* the requested quantity. That line is

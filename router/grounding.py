@@ -94,18 +94,32 @@ def _text_of(content) -> str:
     return "" if content is None else str(content)
 
 
-def _walk_strings(value, depth: int = 0):
-    """Yield every string leaf of a tool result, whatever JSON shape it has."""
+def _walk_leaves(value, key: str = "", depth: int = 0):
+    """Yield every leaf of a tool result as `key: value`, whatever its shape.
+
+    Numbers used to vanish here — `isinstance(value, str)` only, so a weather
+    payload `{"min_c": 4, "max_c": 13}` flattened to `Milano\\nnuvoloso con
+    schiarite` and the ledger had no 4 and no 13. The answer then quoted the
+    real temperatures and the verifier, which requires every number of a claim
+    to be in the evidence, called a correct sentence unsupported (measured on
+    the board, 8 Dec 2026: `verify=caveat ratio=0.00 claims=0/2` on a right
+    weather answer). The key is kept too: it is what the docstring already
+    promised, and "max_c: 13" is what makes the number readable.
+    """
     if depth > 6:
         return
-    if isinstance(value, str):
-        yield value
-    elif isinstance(value, dict):
-        for item in value.values():
-            yield from _walk_strings(item, depth + 1)
+    if isinstance(value, dict):
+        for item_key, item in value.items():
+            yield from _walk_leaves(item, str(item_key), depth + 1)
     elif isinstance(value, list):
         for item in value:
-            yield from _walk_strings(item, depth + 1)
+            yield from _walk_leaves(item, key, depth + 1)
+    elif isinstance(value, bool):
+        yield "%s: %s" % (key, "true" if value else "false") if key else str(value)
+    elif isinstance(value, (int, float)):
+        yield "%s: %s" % (key, value) if key else str(value)
+    elif isinstance(value, str):
+        yield "%s: %s" % (key, value) if key else value
 
 
 def tool_text(message: dict) -> str:
@@ -123,7 +137,7 @@ def tool_text(message: dict) -> str:
         except Exception:
             return raw
         lines = []
-        for leaf in _walk_strings(parsed):
+        for leaf in _walk_leaves(parsed):
             leaf = " ".join(leaf.split())
             if leaf:
                 lines.append(leaf)
@@ -159,6 +173,7 @@ def evidence_items(messages: list[dict], skip_ids: set | None = None) -> list[di
             if len(items) >= MAX_EVIDENCE_ITEMS:
                 return items
             continue
+        before = len(items)
         for line in text.splitlines():
             line = " ".join(line.split())
             if len(line) < MIN_EVIDENCE_CHARS:
@@ -171,6 +186,16 @@ def evidence_items(messages: list[dict], skip_ids: set | None = None) -> list[di
             if len(line) > 1200:
                 line = line[:1200]
             items.append({"id": "S%d" % (len(items) + 1), "text": line, "source": source})
+            if len(items) >= MAX_EVIDENCE_ITEMS:
+                return items
+        # A compact structured result has no line of its own: `city: Milano`,
+        # `max_c: 13` are all under MIN_EVIDENCE_CHARS, so the ledger came out
+        # empty and every sentence about a *correct* answer scored unsupported.
+        # One item for the whole record keeps the numbers and the labels; a
+        # result that did yield lines is untouched.
+        if len(items) == before and short and not RESULT_RE.match(short):
+            items.append({"id": "S%d" % (len(items) + 1),
+                          "text": short[:1200], "source": source})
             if len(items) >= MAX_EVIDENCE_ITEMS:
                 return items
     # Budget is counted on the rendered block, not on item count: 24 snippets of
@@ -291,6 +316,13 @@ def verify(answer: str, items: list[dict], embed_fn, threshold: float = 0.55,
     # it, which is what catches a wrong date even when the paraphrase matches.
     block = " ".join(texts)
     block_vec = embed_fn([block])[0]
+    # The number check has to compare numbers, not substrings: `_numbers` folds
+    # "0.2" and "0,2" to "02" and "1.250" to "1250", but the haystack was the raw
+    # text, so every decimal claim was unsupported at any similarity (measured on
+    # the board, 8 Dec 2026: "la precipitazione sarà di 0.2 mm" against
+    # "precipitation_mm: 0.2" — cosine 0.68, flagged unsupported). Same fold on
+    # both sides.
+    haystack_numbers = _numbers(block + " " + " ".join(i["source"] for i in items))
     # Numbers the user already stated are premises, not claims to verify.
     question_numbers = _numbers(question or "")
     supported, unsupported, relations = 0, [], []
@@ -303,7 +335,8 @@ def verify(answer: str, items: list[dict], embed_fn, threshold: float = 0.55,
         if ok:
             haystack = (block + " " + " ".join(i["source"] for i in items)).lower()
             missing_numbers = {n for n in _numbers(bare)
-                               if n and n not in haystack and n not in question_numbers}
+                               if n and n not in haystack_numbers
+                               and n not in question_numbers}
             if missing_numbers:
                 ok = False
             if ok:
