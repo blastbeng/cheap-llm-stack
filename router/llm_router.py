@@ -1555,6 +1555,31 @@ def last_user_text(messages: list[dict]) -> str:
     return ""
 
 
+ASK_CHARS = int(os.environ.get("ROUTER_ASK_CHARS", "600"))
+
+
+def ask_of(question: str) -> str:
+    """The user's ask: a pasted document is context, not the request.
+
+    `last_user_text` is the whole last turn, which is right for the routing
+    decisions but not for the policy gates: they ask "is the user asking about
+    this assistant / about today / about a named entity", and a 45 kB document
+    that happens to contain "what can you do" or "today" is not doing any of
+    that. Measured 8 Dec 2026 on the board: a 45 000-char paste ending in
+    "di che progetto parla il documento?" was answered with the self-description
+    and zero model calls, because META_RE matched a sentence inside the paste.
+
+    The instruction to a pasted document lives in its last paragraph, so that is
+    what the gates read; a short turn is returned untouched, byte for byte.
+    """
+    text = (question or "").strip()
+    if len(text) <= ASK_CHARS:
+        return text
+    tail = text[-ASK_CHARS:]
+    paragraphs = [part.strip() for part in tail.split("\n\n") if part.strip()]
+    return paragraphs[-1] if paragraphs else tail
+
+
 def has_image(messages: list[dict]) -> bool:
     for m in messages:
         c = m.get("content")
@@ -3344,7 +3369,7 @@ class Handler(BaseHTTPRequestHandler):
             if CLOCK.ENABLED and not self._json_wants \
                     and not POLICY.is_task_prompt(question) \
                     and not has_tool_history(msgs) and not has_image(msgs):
-                clock_text = CLOCK.answer(question)
+                clock_text = CLOCK.answer(ask_of(question))
                 if clock_text:
                     return self._emit_text("assistant", "clock", clock_text,
                                            client_stream, t0)
@@ -3447,7 +3472,7 @@ class Handler(BaseHTTPRequestHandler):
             # A turn whose answer depends on "today" gets the board date as a
             # system line; the calendar answer itself was handled above.
             if CLOCK.ENABLED and why != "task":
-                body = with_clock_context(body, question)
+                body = with_clock_context(body, ask_of(question))
 
             # "What can you do?" is a question about this surface, not about the
             # world: answer it from the tools the client actually connected. Two
@@ -3455,8 +3480,8 @@ class Handler(BaseHTTPRequestHandler):
             # ledger: identity ("who are you", answered by the product itself)
             # and a capability question with no tools recognised (nothing to
             # describe, so the model answers like any other turn).
-            if AGENT and POLICY.is_meta(question):
-                identity = POLICY.is_identity(question)
+            if AGENT and POLICY.is_meta(ask_of(question)):
+                identity = POLICY.is_identity(ask_of(question))
                 surface = [] if identity else POLICY.capability_items(client_tools)
                 if not surface:
                     text = SELF_DESCRIPTION[POLICY.language(question)]
@@ -3487,7 +3512,7 @@ class Handler(BaseHTTPRequestHandler):
                 # ignores a system turn after the user one). So the note goes FIRST,
                 # and a question about a named entity with no tool surface is
                 # answered with a deterministic refusal instead of a model call.
-                if STRICT_FACTS and POLICY.refusal_allowed(question):
+                if STRICT_FACTS and POLICY.refusal_allowed(ask_of(question)):
                     return self._refuse(path, model, route, why, elapsed=0.0,
                                         stream=bool(body.get("stream")),
                                         question=question, t0=t0)
@@ -4421,7 +4446,7 @@ class Handler(BaseHTTPRequestHandler):
         if any(str(i.get("text", "")).startswith("calculation result") for i in items):
             return items
         evidence = G.evidence_block(items)
-        if not MT.evidence_query(question, evidence):
+        if not MT.evidence_query(ask_of(question), evidence):
             return items
         expr = CALC.relation_expr(evidence)
         if not expr:

@@ -277,6 +277,41 @@ def a_short_answer_cap_still_fits_the_thought():
 
 
 @case
+def a_pasted_document_is_not_a_capability_question():
+    # Measured on the board, 8 Dec 2026: a 45 kB paste that happens to contain
+    # "what can you do" was answered with the canned self-description and zero
+    # model calls, because the meta gate reads the whole last turn.
+    doc = "what can you do with a tool. " * 80
+    assert R.POLICY.is_meta(doc)
+    ask = R.ask_of(doc + "\n\nIn una frase: di che progetto parla il documento?")
+    assert not R.POLICY.is_meta(ask), ask[-120:]
+    assert "parla il documento" in ask
+    # A short turn is returned byte for byte, and the empty turn stays empty.
+    assert R.ask_of("cosa sai fare?") == "cosa sai fare?"
+    assert R.ask_of("") == ""
+
+
+@case
+def a_pasted_document_does_not_get_the_clock():
+    doc = "documento di riferimento senza date. " * 100
+    # The document's own calendar words are not a calendar question...
+    assert R.CLOCK.answer(R.ask_of(doc)) is None
+    # ...and a real calendar question after a paste is still answered.
+    ask = R.ask_of(doc + "\n\nChe giorno è oggi?")
+    assert R.CLOCK.answer(ask) == R.CLOCK.answer("Che giorno è oggi?")
+
+
+@case
+def a_pasted_document_is_not_refused_as_a_named_entity():
+    # FACT_RE is anchored: a document that opens with "Chi è X?" used to trip the
+    # closed-book refusal even when the turn ends in a summary request.
+    doc = "Chi è Gerry Scotti? È nato a Milano nel 1956. " * 60
+    assert R.POLICY.refusal_allowed(doc)
+    tail = R.ask_of(doc + "\n\nRiassumi il documento in tre righe, indicando i nomi citati.")
+    assert not R.POLICY.refusal_allowed(tail), tail[-120:]
+
+
+@case
 def a_model_is_retrieved_by_its_public_id():
     # OpenAI's models.retrieve (GET /v1/models/{id}) must answer with the same
     # two-object surface the list advertises, and must never confirm an ops id.
