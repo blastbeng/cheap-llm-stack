@@ -4595,19 +4595,44 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             gone.set()
             # shutdown() wakes a recv blocked in another thread; close() alone
-            # does not interrupt it on Linux.
+            # does not interrupt it on Linux. The socket is opened lazily by
+            # `http.client`, so the watcher can fire while it is still None:
+            # wait for it instead of returning with the read uninterruptible.
+            while not done.wait(0.05):
+                sock = getattr(conn, "sock", None)
+                if sock is not None:
+                    break
             try:
-                if getattr(conn, "sock", None) is not None:
-                    conn.sock.shutdown(socket.SHUT_RDWR)
+                sock = getattr(conn, "sock", None)
+                if sock is not None:
+                    sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
             return
 
-    def _read_buffered(self, resp, conn):
-        """The whole upstream body, or None when the client hangs up first."""
-        done, gone = threading.Event(), threading.Event()
-        threading.Thread(target=self._watch_client, args=(conn, done, gone),
-                         daemon=True).start()
+    def _client_left(self, path: str):
+        """The turn ended with nobody to answer: no status, no body.
+
+        The upstream connection has already been closed by the caller, which
+        frees the slot; the client socket is already gone.
+        """
+        log("%s: client went away while the model was generating; "
+            "upstream closed" % self._public_model(path))
+        self.close_connection = True
+        return None
+
+    def _read_buffered(self, resp, conn, gone: threading.Event | None = None):
+        """The whole upstream body, or None when the client hangs up first.
+
+        `gone` is the watcher's event when the caller already started it (the
+        exchange from the request to the headers is watched too); without one a
+        watcher is started and stopped around this read alone.
+        """
+        done = None
+        if gone is None:
+            done, gone = threading.Event(), threading.Event()
+            threading.Thread(target=self._watch_client, args=(conn, done, gone),
+                             daemon=True).start()
         try:
             data = resp.read()
         except (OSError, http.client.HTTPException):
@@ -4621,7 +4646,8 @@ class Handler(BaseHTTPRequestHandler):
             gone.set()
             data = b""
         finally:
-            done.set()
+            if done is not None:
+                done.set()
         if gone.is_set():
             conn.close()
             return None
@@ -4651,48 +4677,63 @@ class Handler(BaseHTTPRequestHandler):
                 log("budget: the schemas alone exceed %d tokens for %s"
                     % (trimmed.target, model))
         conn, headers = self._upstream("POST", path)
+        # The watcher starts before the request leaves, because the longest wait
+        # is not the body: llama-server flushes the response headers only once a
+        # non-streaming answer is complete (measured on the board, 8 Dec 2026:
+        # 300 tokens, no headers after 60 s). Watching from here covers the wait
+        # for the headers, the read of the body and the streaming relay with one
+        # thread, and a client that leaves is noticed in the wait it is in.
+        done, gone = threading.Event(), threading.Event()
+        threading.Thread(target=self._watch_client, args=(conn, done, gone),
+                         daemon=True).start()
         try:
-            conn.request("POST", path, body=raw, headers=headers)
-            resp = conn.getresponse()
-        except Exception as exc:
-            conn.close()
-            return self._json(502, {"error": {"message": "llama-swap unreachable: %s" % exc,
-                                              "type": "upstream_error"}})
-
-        ctype = resp.getheader("Content-Type", "application/json")
-        streaming = "text/event-stream" in ctype or resp.getheader("Transfer-Encoding") == "chunked"
-        if streaming and not verify_items:
-            # Relay event by event: the body is forwarded as upstream wrote it
-            # except for the model id, which llama-swap fills with the tier it
-            # actually ran (`chat`, `tool`, `rag`). Those ids are ops-only; the
-            # client asked for `auto` and that is what it must read back.
-            self.send_response(resp.status)
-            self.send_header("Content-Type", ctype)
-            # One header emitter for both the relay and the buffered path: the
-            # sanitizer and the route vocabulary live there, not here.
-            self._route_headers(route, model, why, ms, budget, None)
-            # connection-close framing: simplest reliable way to relay SSE verbatim
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "close")
-            self.close_connection = True
-            self.end_headers()
             try:
-                self._relay_repair(resp, allowed, self._public_model(path))
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-            finally:
+                conn.request("POST", path, body=raw, headers=headers)
+                resp = conn.getresponse()
+            except Exception as exc:
                 conn.close()
-            return
+                if gone.is_set() or self._client_gone():
+                    return self._client_left(path)
+                return self._json(502, {"error": {"message": "llama-swap unreachable: %s" % exc,
+                                                  "type": "upstream_error"}})
 
-        data = self._read_buffered(resp, conn)
-        conn.close()
-        if data is None:
-            # The client is gone: the answer has nowhere to go, and the slot is
-            # free again. No status, no body — the socket is already closed.
-            log("%s: client went away while the model was generating; "
-                "upstream closed" % self._public_model(path))
-            self.close_connection = True
-            return
+            ctype = resp.getheader("Content-Type", "application/json")
+            streaming = ("text/event-stream" in ctype
+                         or resp.getheader("Transfer-Encoding") == "chunked")
+            if streaming and not verify_items:
+                # Relay event by event: the body is forwarded as upstream wrote it
+                # except for the model id, which llama-swap fills with the tier it
+                # actually ran (`chat`, `tool`, `rag`). Those ids are ops-only; the
+                # client asked for `auto` and that is what it must read back.
+                if gone.is_set():
+                    conn.close()
+                    return self._client_left(path)
+                self.send_response(resp.status)
+                self.send_header("Content-Type", ctype)
+                # One header emitter for both the relay and the buffered path: the
+                # sanitizer and the route vocabulary live there, not here.
+                self._route_headers(route, model, why, ms, budget, None)
+                # connection-close framing: simplest reliable way to relay SSE verbatim
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.close_connection = True
+                self.end_headers()
+                try:
+                    self._relay_repair(resp, allowed, self._public_model(path))
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                finally:
+                    conn.close()
+                return
+
+            data = self._read_buffered(resp, conn, gone)
+            conn.close()
+            if data is None:
+                # The client is gone: the answer has nowhere to go, and the slot
+                # is free again. No status, no body — the socket is already closed.
+                return self._client_left(path)
+        finally:
+            done.set()
         if post is not None and resp.status < 400:
             # A route-level reshape of the finished body (embeddings: honour
             # `dimensions`). Nothing has been written to the client yet, so a

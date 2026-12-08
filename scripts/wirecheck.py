@@ -771,6 +771,72 @@ def a_hung_up_client_stops_the_generation():
 
 
 @case
+def a_watcher_runs_before_the_headers_arrive():
+    # llama-server flushes the response headers only once a non-streaming answer
+    # is complete (measured on the board, 8 Dec 2026: 300 tokens and no headers
+    # after 60 s), so the wait worth watching is `getresponse()`, not the body
+    # read. The watchdog used to start inside `_read_buffered`, after the
+    # headers: an abandoned turn then sat in `getresponse()` for minutes with
+    # the client long gone (three CLOSE-WAIT sockets on the board, all in
+    # `ppoll`, none of them with a watcher thread).
+    import socket
+    import threading
+
+    h = _bare_handler()
+    c_router, c_peer = socket.socketpair()
+    h.connection = c_router
+    c_peer.close()                      # the client hung up
+
+    u_router, u_peer = socket.socketpair()
+
+    class _Conn:
+        """An upstream that opens its socket in `request()` and holds the
+        headers back until the answer exists: what llama-server does."""
+
+        sock = None
+        closed = False
+
+        def request(self, method, path, body=None, headers=None):
+            self.sock = u_router
+
+        def getresponse(self):
+            try:
+                data = self.sock.recv(1)
+            except OSError as exc:
+                raise ConnectionError(str(exc))
+            if not data:
+                raise ConnectionError("upstream closed")
+            raise AssertionError("the stub upstream had nothing to say")
+
+        def close(self):
+            self.closed = True
+            try:
+                u_router.close()
+            except OSError:
+                pass
+
+    conn = _Conn()
+    real = R.Handler._upstream
+    R.Handler._upstream = lambda self, method, path: (conn, {"Content-Type": "application/json"})
+    body = b'{"model":"auto","messages":[{"role":"user","content":"hi"}]}'
+    try:
+        with _log_capture() as logs:
+            t = threading.Thread(target=lambda: h._forward(
+                body, "/v1/chat/completions", "rag", "reason", "reasoning", 1.0),
+                daemon=True)
+            t.start()
+            t.join(6)
+            assert not t.is_alive(), "the router sat in getresponse() with the client gone"
+    finally:
+        R.Handler._upstream = real
+        u_peer.close()
+        c_router.close()
+    assert conn.closed, "the upstream socket was left open"
+    assert h.close_connection is True, "the connection was kept alive for nobody"
+    assert any("client went away" in line for line in logs.lines), logs.lines
+
+
+@case
 def an_aborted_body_is_not_an_error():
     # `http.client` raises IncompleteRead (an HTTPException, not an OSError) when
     # the socket is shut down after the headers: measured on the board, 8 Dec
