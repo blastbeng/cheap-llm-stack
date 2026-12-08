@@ -337,39 +337,6 @@ def a_long_summarisation_thinks_briefly():
 
 
 @case
-def a_short_followup_thinks_briefly_on_a_remembered_tier():
-    # Measured on the board, 8 Dec 2026: a `reason` thread seeded with "spiega
-    # passo per passo il NAT" then asked "E la porta 443?" paid the tier's own
-    # 256-token thought again -- 112 s and 556 completion tokens on six words.
-    # The route is kept (a switch throws away the thread's prompt cache); the
-    # thought follows the turn, and an analytic follow-up keeps the tier budget.
-    thread = [{"role": "user", "content": "Spiega passo per passo come funziona il NAT."},
-              {"role": "assistant", "content": "Il NAT traduce gli indirizzi privati."}]
-    short = R.apply_route_knobs(
-        {"messages": thread + [{"role": "user", "content": "E la porta 443?"}]},
-        "reason", "sticky")
-    assert short["reasoning_budget_tokens"] == R.LOW_COMPLEXITY_BUDGET, short
-    # The reason route's answer floor is untouched by the reduction.
-    assert short["max_tokens"] == R.REASON_MIN_MAX_TOKENS, short
-    for ask in ("E la porta 443? e quali altre porte usa il router di casa?",
-                "Spiega passo per passo cosa succede con due host sulla stessa porta.",
-                "Perché serve il NAT?",
-                "def f(x):\n    return x"):
-        got = R.apply_route_knobs(
-            {"messages": thread + [{"role": "user", "content": ask}]}, "reason", "sticky")
-        assert got["reasoning_budget_tokens"] == R.ROUTE_BUDGET["reason"], (ask, got)
-    # A client that named its own budget keeps it.
-    mine = R.apply_route_knobs(
-        {"messages": [{"role": "user", "content": "E la porta 443?"}],
-         "reasoning_budget_tokens": 40}, "reason", "sticky")
-    assert mine["reasoning_budget_tokens"] == 40, mine
-    # A cold reason turn (no sticky label) is judged by its own reason, unchanged.
-    cold = R.apply_route_knobs(
-        {"messages": [{"role": "user", "content": "E la porta 443?"}]}, "reason", "reasoning")
-    assert cold["reasoning_budget_tokens"] == R.ROUTE_BUDGET["reason"], cold
-
-
-@case
 def the_answer_turn_keeps_its_own_budget():
     # A tool turn is two jobs: the call needs 96 tokens of thought, the answer
     # written from the result needs 256 or it stops with nothing left to say

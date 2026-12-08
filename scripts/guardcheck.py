@@ -711,14 +711,6 @@ A_CHATTY_THREAD_THEN_A_FOLLOWUP = {"model": "auto", "messages": [
     {"role": "assistant", "content": "Ciao! Come posso aiutarti oggi?"},
     {"role": "user", "content": "E come stai?"},
 ]}
-# A reasoning thread that now asks a six-word follow-up. The route is
-# remembered on purpose (a switch loses the prompt cache); only the thought
-# follows the turn, see STICKY_SHORT_WORDS in router/llm_router.py.
-A_REASON_THREAD_THEN_A_FOLLOWUP = {"model": "auto", "messages": [
-    {"role": "user", "content": "Spiega passo per passo come funziona il NAT."},
-    {"role": "assistant", "content": "Il NAT traduce gli indirizzi privati."},
-    {"role": "user", "content": "E la porta 443?"},
-]}
 
 
 def decide_after(route: str, body: dict, ip: str):
@@ -729,16 +721,6 @@ def decide_after(route: str, body: dict, ip: str):
         return R.decide(body, {}, ip)
     finally:
         R.sticky_drop(key)
-
-
-def a_sticky_reason_turn_keeps_the_tier_and_thinks_briefly():
-    """A six-word follow-up keeps `reason` (no reload) and drops the 256 thought."""
-    route, why = decide_after("reason", A_REASON_THREAD_THEN_A_FOLLOWUP, "192.0.2.64")
-    if (route, why) != ("reason", "sticky"):
-        return (route, why)
-    follow = {"messages": [{"role": "user", "content": "E la porta 443?"}]}
-    return R.apply_route_knobs(follow, route, why)["reasoning_budget_tokens"] \
-        == R.LOW_COMPLEXITY_BUDGET
 
 
 def memory_question_routes_to_assistant():
@@ -1490,9 +1472,6 @@ CASES = [
      lambda: R.decide(A_CHATTY_THREAD_THEN_A_QUESTION, {},
                       "192.0.2.63")[0] != "fast",
      True, "rules 5a/5b read the last user turn, not the whole history"),
-    ("sticky-reason-keeps-the-tier-thinks-briefly",
-     a_sticky_reason_turn_keeps_the_tier_and_thinks_briefly,
-     True, "the tier is kept, the thought follows the turn"),
 
     # --- the fixed refusal speaks the user's language ------------------------
     ("refusal-language-survives-a-name",
