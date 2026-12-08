@@ -408,6 +408,31 @@ def window_limited_target_is_measured():
     return extract < target and honest is None
 
 
+def tool_choice_required_is_actionable():
+    """`tool_choice: required` means a call, and the router has to name it.
+
+    Measured on the board, 8 Dec 2026: `"required"` with two schemas on a prose
+    question came back as a prose answer with no `tool_calls` — llama-server
+    parses the field and does nothing with it. The vocabulary has to be read in
+    every shape an SDK sends (`"required"`, `"any"`, `{"type": "required"}`),
+    and when no intent rule matches, the first schema is what this template
+    calls anyway for an ambiguous choice.
+    """
+    on = [{"tool_choice": "required"}, {"tool_choice": " any "},
+          {"tool_choice": {"type": "required"}}]
+    off = [{"tool_choice": "auto"}, {"tool_choice": "none"},
+           {"tool_choice": {"type": "function", "function": {"name": "x"}}}, {}]
+    if not all(R.tool_choice_required(b) for b in on):
+        return False
+    if any(R.tool_choice_required(b) for b in off):
+        return False
+    tools = [{"type": "function", "function": {"name": "mcp-tools-lite_web_search"}},
+             {"type": "function", "function": {"name": "get_weather"}}]
+    return (R.first_tool_name(tools) == "mcp-tools-lite_web_search"
+            and R.first_tool_name([{"function": {"name": "bare"}}]) == "bare"
+            and R.first_tool_name([]) is None)
+
+
 def advertised_catalogue_is_public():
     """GET /v1/models advertises `auto` and `embedding-model`, nothing else.
 
@@ -485,6 +510,15 @@ TEXT_LOOP_AWAITING = {
 # A long reasoning turn with no tools and no image: the body that used to reach
 # `deep` when ROUTER_DEEP_TIER=1. Distinct client IP so no sticky entry from the
 # other routing cases can short-circuit the decision.
+# A prose question with the MCP surface attached and `tool_choice: "required"`: the
+# client demands a call, so intent-based routing must not win. Same body with
+# `"auto"` exercises the other side of the rule.
+TOOL_CHOICE_REQUIRED_BODY = {
+    "model": "auto", "tools": TOOLS, "tool_choice": "required",
+    "messages": [{"role": "user", "content": "Spiega cosa sono i gatti."}],
+}
+TOOL_CHOICE_AUTO_BODY = dict(TOOL_CHOICE_REQUIRED_BODY, tool_choice="auto")
+
 DEEP_REASONING_BODY = {
     "model": "auto",
     "messages": [{"role": "user", "content": (
@@ -939,6 +973,26 @@ CASES = [
     ("memory-recall-still-works",
      lambda: R.POLICY.is_about_memory("Cosa ricordi della nostra conversazione?"),
      True, "a real recall question keeps the thread route"),
+
+    # --- tool_choice vocabulary: none disables, required demands -------------
+    # Measured live, 8 Dec 2026: `"none"` still produced a call (fixed in
+    # add2566), `"required"` produced prose (fixed here). Both are the client's
+    # decision and both are honoured by the router, not the runtime.
+    ("tool-choice-none-off",
+     lambda: R.tools_disabled({"tool_choice": "none"}),
+     True, "`none` drops the schemas: the turn is answered as text"),
+    ("tool-choice-none-off-dict",
+     lambda: R.tools_disabled({"tool_choice": {"type": "none"}}),
+     True, "the object spelling of `none` means the same thing"),
+    ("tool-choice-required-on",
+     tool_choice_required_is_actionable,
+     True, "required/any forces a call; auto/function/none do not; first schema wins"),
+    ("tool-choice-required-routes-tools",
+     lambda: R.decide(TOOL_CHOICE_REQUIRED_BODY, {}, "192.0.2.44")[0] == "tools",
+     True, "required on a prose question still reaches the tool tier"),
+    ("tool-choice-auto-keeps-intent",
+     lambda: R.decide(TOOL_CHOICE_AUTO_BODY, {}, "192.0.2.45")[0] == "assistant",
+     True, "`auto` leaves the explanation on the text route, as measured before"),
 
     # --- summarize-long is the user's turn, not the client's wrapper ---------
     ("summarize-short-wrapper",

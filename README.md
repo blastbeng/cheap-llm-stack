@@ -189,7 +189,15 @@ model is not asked to remember facts; it is asked to read the evidence in front 
    `content`, because it parses the field and ignores it); after, the same request
    is `assistant` + `finish_reason: stop` + prose in 8.7 s, `auto` still forces
    `get_weather` in 2.7 s, and an explicit `telegram_send_message` is the call
-   emitted.
+   emitted. `"required"` (also `"any"`, `{"type": "required"}`) is the opposite
+   promise — the turn **is** a call — and llama-server ignores it too: measured on
+   the board, 8 Dec 2026, a prose question with two schemas came back as prose in
+   25 s and the client had nothing to run. The router now routes such a turn to
+   `tools` whatever the intent, picks the tool itself (`force_tool`, else the
+   first schema), and if the 1.2 B still answers in prose it retries once with the
+   forced schema alone, a function-calling instruction and one user turn — the
+   measured fix, 3/3 after 0/3 with a system nudge. Result on the same question:
+   `tool_calls` + `get_weather({"city":"Paris"})`, 16.6 s.
 6. **MCP meta-tools** — a client can expose ten flat tools plus `find_tool`/
    `run_tool` over a catalogue of 116. The 1.2 B cannot drive that indirection
    (measured 0/3 on each hop: it answers in prose with `tool_choice` forced), so the

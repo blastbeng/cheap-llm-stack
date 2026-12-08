@@ -1745,6 +1745,39 @@ def chosen_tool(body: dict) -> str | None:
     return None
 
 
+def tool_choice_required(body: dict) -> bool:
+    """True when the client demanded a call without naming the tool.
+
+    OpenAI's `tool_choice: "required"` (some SDKs send `"any"`, and the
+    equivalent object form is `{"type": "required"}`) means the turn MUST be a
+    tool call. llama-server parses the field and then ignores it: measured on
+    the board, 8 Dec 2026, `tool_choice: "required"` with two schemas on a
+    prose question came back as a prose answer with no `tool_calls` — the
+    client's contract was silently broken. The router therefore reads it as an
+    instruction: the tool is chosen deterministically (`force_tool`, else the
+    first schema, the one this template emits for an ambiguous choice) and the
+    turn runs through the same forced path a named `tool_choice` uses, which
+    buffers the call and validates its name and arguments.
+    """
+    choice = body.get("tool_choice")
+    if isinstance(choice, str):
+        return choice.strip().lower() in ("required", "any")
+    if isinstance(choice, dict):
+        return str(choice.get("type") or "").strip().lower() in ("required", "any")
+    return False
+
+
+def first_tool_name(tools: list) -> str | None:
+    """The first schema's name: this template calls it when the choice is open."""
+    for entry in tools or []:
+        if not isinstance(entry, dict):
+            continue
+        name = (entry.get("function") or entry).get("name")
+        if isinstance(name, str) and name:
+            return name
+    return None
+
+
 def has_tools(body: dict) -> bool:
     """The client offered tools on this turn."""
     tools = body.get("tools")
@@ -3056,6 +3089,15 @@ def decide(body: dict, headers, client_ip: str) -> tuple[str, str]:
         # nothing can be called any more, so answer with what is already known.
         if not has_tools(body):
             return "assistant", "no-tools-offered"
+        # An explicit `tool_choice` outranks intent: "none" already removed the
+        # schemas upstream of this call, while "required" or a named function
+        # means the turn IS a call whether or not the words look like one.
+        # Measured on the board, 8 Dec 2026: `tool_choice: "required"` on
+        # "spiega cosa sono i gatti" was routed `assistant/llm:explain`, the
+        # schemas were popped and the client got prose — its contract broken.
+        if has_tools(body) and (tool_choice_required(body) or chosen_tool(body)):
+            sticky_put(key, "tools")
+            return "tools", "tool-choice"
         # Intent first, surface second. A schema in the request does not mean
         # this turn needs a tool: Open WebUI attaches its MCP surface to every
         # message, and the 1.2B asked "cosa sai fare?" answered with a web
@@ -3796,6 +3838,15 @@ class Handler(BaseHTTPRequestHandler):
                         for t in (body.get("tools") or []) if isinstance(t, dict)}:
                     log("tool_choice names %r, which is not in the surface" % forced)
                     forced = None
+                if forced is None and tool_choice_required(body):
+                    # The client demanded a call but named no tool: a 1.2B left
+                    # to itself answers in prose and silently breaks the
+                    # contract, so the name is decided here. `force_tool` knows
+                    # the single-intent intents; the first schema is what this
+                    # template calls anyway when the choice is ambiguous.
+                    forced = (force_tool(body.get("tools") or [], question)
+                              or first_tool_name(body.get("tools") or []))
+                    log("tool_choice=required: calling %s" % (forced or "-"))
                 if forced is None and TOOL_FORCE and not has_tool_history(msgs):
                     forced = force_tool(body.get("tools") or [], question)
                 if forced:
@@ -3988,6 +4039,8 @@ class Handler(BaseHTTPRequestHandler):
             data = self._repair_json(data, allowed)
         if schemas:
             data = self._coerce_json(data, schemas, forced)
+        if schemas and forced:
+            data = self._ensure_call(data, raw, path, forced, schemas)
 
         extra = {}
         if ledger:
@@ -4543,6 +4596,68 @@ class Handler(BaseHTTPRequestHandler):
         if not message.get("tool_calls") and choice.get("finish_reason") == "tool_calls":
             choice["finish_reason"] = "stop"
         return json.dumps(payload, ensure_ascii=False).encode()
+
+    def _ensure_call(self, data: bytes, raw: bytes, path: str, forced: str,
+                     schemas: dict) -> bytes:
+        """One retry when a forced turn answered in prose instead of calling.
+
+        `tool_choice` is a contract: a named function or `"required"` means the
+        client will run a call, and a prose answer leaves it with nothing to run.
+        Measured on the board, 8 Dec 2026: `tool_choice: "required"` on an
+        explanation question ("spiega cosa sono i gatti") made the 1.2B refuse in
+        prose — a *system* nudge did not help (0/3), while one extra *user* turn
+        ("Call <tool> now...") produced the call (3/3). The retry is bounded to
+        one turn, keeps the forced schema alone, and only runs when the first
+        attempt produced no call at all, so a working turn pays nothing.
+        """
+        try:
+            payload = json.loads(data or b"{}")
+            message = payload["choices"][0]["message"]
+        except Exception:
+            return data
+        if message.get("tool_calls"):
+            return data
+        try:
+            body = json.loads(raw or b"{}")
+        except Exception:
+            return data
+        tools = [t for t in (body.get("tools") or [])
+                 if ((t.get("function") or t).get("name")) == forced]
+        # The first attempt carries FORCE_NUDGE ("do not answer from memory"),
+        # which is what pushes a 1.2B into prose when the question has nothing
+        # to do with the tool (measured: 0/3 with it, 3/3 without). The retry
+        # swaps it for a function-calling instruction and adds one user turn.
+        msgs = [m for m in (body.get("messages") or [])
+                if not (isinstance(m, dict) and m.get("role") == "system"
+                        and FORCE_NUDGE in str(m.get("content") or ""))]
+        msgs = [{"role": "system",
+                 "content": "You are a function-calling engine. Emit exactly one "
+                            "tool call."}] + msgs + [{
+            "role": "user",
+            "content": ("Call %s now, choosing sensible arguments for it. "
+                        "Do not answer in prose." % forced)}]
+        retry = {"model": body.get("model") or "tool", "messages": msgs,
+                 "tools": tools, "stream": False, "temperature": 0,
+                 "max_tokens": 192, "reasoning_budget_tokens": 0}
+        if tools:
+            retry["tool_choice"] = {"type": "function", "function": {"name": forced}}
+        conn, headers = self._upstream("POST", path)
+        try:
+            conn.request("POST", path, body=json.dumps(retry).encode(), headers=headers)
+            resp = conn.getresponse()
+            candidate = resp.read()
+            fixed = self._coerce_json(candidate, schemas, forced)
+            parsed = json.loads(fixed or b"{}")
+            if parsed["choices"][0]["message"].get("tool_calls"):
+                log("tool_choice=%s: prose on the first turn, one retry produced the call"
+                    % forced)
+                return fixed
+            log("tool_choice=%s: still no call after the retry" % forced)
+        except Exception as exc:
+            log("tool_choice retry failed: %s" % exc)
+        finally:
+            conn.close()
+        return data
 
     # -- MCP meta-tools: the two calls the router emits itself ------------------
     def _meta_arguments(self, meta: dict, question: str):
