@@ -110,6 +110,17 @@ the context (LFM3 is a tri-hybrid backbone), so the number that matters for a
 budget is the one measured at length: 7 Dec 2026, cold — `chat` 36.9 tok/s at
 4 724 tokens, `tool` 19.8 tok/s at 10 096, `rag` 10.6 tok/s at 4 096.
 
+Thinking never reaches `content`. Every tier starts with `--reasoning-format
+deepseek`, so a thought goes to `message.reasoning_content` and the answer is the
+only thing in `message.content` — in a buffered body and in every streamed delta.
+Measured on the board, 8 Dec 2026, with the default (`auto`): a chat turn whose
+96-token budget ran out wrote its whole monologue into `content` and then a bare
+closing think tag followed by the answer — `…Quindi hai detto che lavori a
+Trento.<closing tag>A Trento.` The same turn with `deepseek` streamed the answer
+in `content` and the trace in `reasoning_content`, answered `Hai detto tu stesso:
+**Luca, lavoro a Trento**.`, and no template token was left on the wire. The
+verifier reads `content` only, so monologue can no longer be counted as a claim.
+
 A proxy prefix is not a second id. When an OpenAI connection is configured with a
 prefix (`cheap`), the client sends `cheap/auto`; the router strips the prefix and
 resolves the suffix against the tables above, so `cheap/auto` is `auto`,
