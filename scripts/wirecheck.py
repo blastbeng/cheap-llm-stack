@@ -337,6 +337,35 @@ def a_model_is_retrieved_by_its_public_id():
     assert ids == ["auto", "embedding-model"], ids
 
 
+@case
+def the_catalogue_never_names_the_runtime():
+    # Measured on the board, 8 Dec 2026: the embedding entry was the upstream
+    # object verbatim — `owned_by: llama-swap`, `meta.llamaswap`, an
+    # `architecture` block, and `capabilities.function_calling: true` with
+    # `supported_parameters: ["tools", "tool_choice"]`. That advertises the
+    # serving stack on the public surface and offers a tool surface to a model
+    # that cannot call a tool. Both entries are synthesised now.
+    data = {"data": [{"id": "embedding-model", "object": "model",
+                      "owned_by": "llama-swap",
+                      "capabilities": {"embeddings": True, "function_calling": True},
+                      "supported_parameters": ["tools", "tool_choice"],
+                      "meta": {"llamaswap": {"type": "model"}}}]}
+    out = R.public_catalogue(data)
+    text = json.dumps(out)
+    assert "llamaswap" not in text and "llama-server" not in text, text
+    for entry in out["data"]:
+        assert entry["owned_by"] == "cheap-llm-stack", entry
+        assert entry["context_length"] > 0, entry
+        assert "meta" not in entry and "architecture" not in entry, entry
+    embed = out["data"][1]
+    assert embed["capabilities"] == {"embeddings": True, "function_calling": False,
+                                     "vision": False}, embed
+    assert embed["supported_parameters"] == ["input", "encoding_format"], embed
+    auto = out["data"][0]
+    assert auto["capabilities"]["function_calling"] is True, auto
+    assert "tools" in auto["supported_parameters"], auto
+
+
 def main() -> int:
     failed = 0
     for fn in CASES:

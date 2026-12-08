@@ -81,7 +81,15 @@ nothing else. The router does not forward that list: measured on the board, 7
 Dec 2026, it did, so the list a client read carried six ops ids (`chat`, `deep`,
 `extract`, `rag`, `tool`, `vision`) beside the two public ones — each of them a
 way to pin a tier and bypass every routing decision. Its own `GET /v1/models`
-now advertises exactly `auto` and `embedding-model`; a tier id is still honoured
+now advertises exactly `auto` and `embedding-model`, and both entries are built
+from one template of its own (`public_catalogue`): the embedding entry used to be
+llama-swap's object verbatim — `owned_by: llama-swap`, a `meta.llamaswap` block,
+an `architecture` block and, worst, `capabilities.function_calling: true` with
+`supported_parameters: ["tools", "tool_choice"]` (measured on the board, 8 Dec
+2026), i.e. the runtime named on the public wire and a tool surface advertised by
+a model that cannot call a tool. Now every entry says `owned_by:
+cheap-llm-stack`, the embedder declares only `embeddings`, and no entry carries
+upstream bookkeeping. A tier id is still honoured
 when a client sends it explicitly (that is how an operator debugs one tier), it
 is just never listed. A client can also send the router's *route* names —
 `fast`/`assistant` → `chat`,

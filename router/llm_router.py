@@ -733,26 +733,41 @@ def public_catalogue(data: dict) -> dict:
     decision. Measured on the board, 7 Dec 2026: Open WebUI's model picker
     showed all eight ids for a product whose surface is two.
 
-    `data` is the upstream body and is never modified. Everything but the
-    embedding model is dropped; `auto` is always synthesised, so the entry keeps
-    the capabilities this orchestrator actually offers and exists even when
-    llama-swap is configured without it.
+    `data` is the upstream body and is never modified: both entries are
+    synthesised from one template. `auto` keeps the capabilities this
+    orchestrator actually offers and exists even when llama-swap is configured
+    without it; `embedding-model` keeps only the capability it has. The upstream
+    object for the embedder carried `owned_by: llama-swap`, a `meta.llamaswap`
+    block, an `architecture` block and `capabilities.function_calling: true` with
+    `supported_parameters: ["tools", "tool_choice"]` (measured on the board,
+    8 Dec 2026) — the runtime named on the public wire, and a tool surface
+    offered by a model that cannot call a tool.
     """
     out = dict(data) if isinstance(data, dict) else {}
-    models = data.get("data") if isinstance(data, dict) else None
-    kept = [m for m in (models if isinstance(models, list) else [])
-            if isinstance(m, dict) and m.get("id") == "embedding-model"]
-    out["data"] = [{
-        "id": "auto",
-        "object": "model",
-        "created": int(time.time()),
-        "owned_by": "cheap-llm-stack",
-        "name": "auto · orchestrator (tools + vision, routes per request)",
-        "context_length": CONTEXT_LENGTH,
-        "capabilities": {"function_calling": True, "vision": True, "embeddings": False},
-        "supported_parameters": ["tools", "tool_choice", "parallel_tool_calls",
-                                 "reasoning_budget_tokens", "max_tokens", "stream"],
-    }] + kept
+    out["data"] = [
+        {
+            "id": "auto",
+            "object": "model",
+            "created": int(time.time()),
+            "owned_by": "cheap-llm-stack",
+            "name": "auto · orchestrator (tools + vision, routes per request)",
+            "context_length": CONTEXT_LENGTH,
+            "capabilities": {"function_calling": True, "vision": True, "embeddings": False},
+            "supported_parameters": ["tools", "tool_choice", "parallel_tool_calls",
+                                     "reasoning_budget_tokens", "max_tokens", "stream"],
+        },
+        {
+            "id": "embedding-model",
+            "object": "model",
+            "created": int(time.time()),
+            "owned_by": "cheap-llm-stack",
+            "name": "embedding-model · always online · 4096 tokens",
+            "context_length": BUDGET.CTX.get("embedding-model", 4096),
+            "capabilities": {"embeddings": True, "function_calling": False,
+                             "vision": False},
+            "supported_parameters": ["input", "encoding_format"],
+        },
+    ]
     return out
 
 
