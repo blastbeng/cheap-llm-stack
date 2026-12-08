@@ -756,7 +756,8 @@ def public_catalogue(data: dict) -> dict:
             "context_length": CONTEXT_LENGTH,
             "capabilities": {"function_calling": True, "vision": True, "embeddings": False},
             "supported_parameters": ["tools", "tool_choice", "parallel_tool_calls",
-                                     "reasoning_budget_tokens", "max_tokens", "stream"],
+                                     "reasoning_budget_tokens", "max_tokens", "stream",
+                                     "n"],
         },
         {
             "id": "embedding-model",
@@ -1558,6 +1559,10 @@ def body_shape_error(body, path: str) -> str | None:
     tools = body.get("tools")
     if tools is not None and not isinstance(tools, list):
         return "'tools' must be an array"
+    if route in CHAT_PATHS:
+        n = body.get("n")
+        if n is not None and (isinstance(n, bool) or not isinstance(n, int) or n < 1):
+            return "'n' must be a positive integer"
     if route.startswith("/v1/embeddings"):
         # The embedding route has its own small schema. `dimensions` is the one
         # field the upstream ignores, so the router honours it (shape_embeddings);
@@ -3354,6 +3359,111 @@ def _decide_cold(msgs: list[dict], text: str, body: dict) -> tuple[str, str]:
     return DEFAULT_ROUTE, "default"
 
 
+# -------------------------------------------------------------------- choices ---
+# OpenAI's `n` asks for n sampled completions in one response. This deployment
+# runs one llama-server slot per tier (`--parallel 1`), so llama.cpp validates
+# `n` against 1 and a real client asking for best-of-2 got
+#
+#     HTTP 400 Field 'n': Value must be between 1 <= value <= 1, but got 2
+#
+# (measured on the board, 8 Dec 2026). A choice is a full generation on a 2-core
+# CPU, so the router draws them one after the other through the same pipeline
+# (routing, budget, verification) and merges the bodies. The cap is a latency
+# bound, not a capacity one: four 1.7B answers are already ~40 s of decode.
+MAX_CHOICES = int(os.environ.get("ROUTER_MAX_CHOICES", "4"))
+
+
+def included_samples(raw: bytes) -> int:
+    """How many completions the body asks for, bounded (`n` > 1 only)."""
+    try:
+        body = json.loads(raw or b"{}")
+    except Exception:
+        return 1
+    value = body.get("n") if isinstance(body, dict) else None
+    if isinstance(value, int) and not isinstance(value, bool) and value > 1:
+        return min(value, MAX_CHOICES)
+    return 1
+
+
+def merge_choice_payloads(payloads: list[dict]) -> dict:
+    """One completion body out of n, choices re-indexed and usage summed.
+
+    The first body supplies the envelope (id, object, created, model — the
+    router rewrites the model id anyway), every `choices` entry is appended
+    with its index set to its position, and the token counts add up because
+    the client pays for all of them.
+    """
+    if not payloads:
+        return {}
+    merged = dict(payloads[0])
+    choices = []
+    for payload in payloads:
+        for choice in (payload.get("choices") or []):
+            if not isinstance(choice, dict):
+                continue
+            choice = dict(choice)
+            choice["index"] = len(choices)
+            choices.append(choice)
+    merged["choices"] = choices
+    usage = {}
+    for payload in payloads:
+        for key, value in (payload.get("usage") or {}).items():
+            if isinstance(value, int) and not isinstance(value, bool):
+                usage[key] = usage.get(key, 0) + value
+    if usage:
+        merged["usage"] = usage
+    return merged
+
+
+class CapturedReply:
+    """The reply half of the handler, captured instead of written.
+
+    `n > 1` runs the whole pipeline once per choice; a choice's reply has to be
+    read before it can be merged, so `send_response`, `send_header`,
+    `end_headers` and `wfile` are shadowed for the duration of one sample and
+    restored afterwards, including on an exception.
+    """
+
+    def __init__(self, handler):
+        self.handler = handler
+        self.status = 0
+        self.headers = []
+        self.chunks = []
+        self._saved = {}
+
+    def __enter__(self):
+        handler = self.handler
+        for name in ("send_response", "send_header", "end_headers", "wfile"):
+            if name in handler.__dict__:
+                self._saved[name] = handler.__dict__[name]
+        handler.send_response = self._status
+        handler.send_header = self._header
+        handler.end_headers = lambda: None
+        handler.wfile = self
+        return self
+
+    def __exit__(self, *_exc):
+        handler = self.handler
+        for name in ("send_response", "send_header", "end_headers", "wfile"):
+            handler.__dict__.pop(name, None)
+        handler.__dict__.update(self._saved)
+        return False
+
+    def _status(self, code, message=None):
+        self.status = code
+
+    def _header(self, key, value):
+        self.headers.append((str(key), str(value)))
+
+    def write(self, data):
+        if data:
+            self.chunks.append(data)
+
+    @property
+    def body(self) -> bytes:
+        return b"".join(self.chunks)
+
+
 # -------------------------------------------------------------------- server ---
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -4058,6 +4168,14 @@ class Handler(BaseHTTPRequestHandler):
                  budget=None, allowed: set | None = None, verify_items=None,
                  question: str = "", client_stream: bool = False, schemas=None,
                  forced: str | None = None, ledger: str = "", post=None):
+        # `n` is the client asking for several completions in one reply. The
+        # deployment has one slot per tier, so the samples are drawn here, one
+        # full pipeline run each, and merged (see included_samples).
+        samples = included_samples(raw)
+        if samples > 1 and not getattr(self, "_collecting", False):
+            return self._emit_samples(raw, path, model, route, why, ms, budget,
+                                      allowed, verify_items, question, client_stream,
+                                      schemas, forced, ledger, samples)
         # The last gate before the wire: whatever the client accumulated (a tool
         # loop, a pasted document, a long transcript) is fitted to the window of
         # the model that was actually chosen. It is the only place where the
@@ -4187,6 +4305,81 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def _emit_samples(self, raw, path, model, route, why, ms, budget, allowed,
+                      verify_items, question, client_stream, schemas, forced,
+                      ledger, samples):
+        """Answer `n` > 1 with n real completions: one pipeline run each.
+
+        Every run is exactly what a single request would have been — same route,
+        same budget, same verification — so a choice is never a copy of another
+        and the router never pretends its slot is parallel. The bodies are
+        merged (choices re-indexed, usage summed) and emitted once: JSON, or one
+        SSE stream built from the merged body when the client asked for one. On a
+        CPU board this is sequential by necessity; the cap lives in MAX_CHOICES.
+        """
+        try:
+            body = json.loads(raw or b"{}")
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            return self._json(400, {"error": {"message": "invalid json"}})
+        body["n"] = 1
+        stream_wanted = bool(body.get("stream")) or self._json_stream
+        body.pop("stream", None)
+        body.pop("stream_options", None)
+        once = json.dumps(body).encode()
+        replies = []
+        # A `response_format` turn asked for a stream is buffered and re-emitted
+        # by `_forward`; keep that flag off while sampling so each run hands back
+        # the JSON body the merge needs, and re-emit one stream at the end.
+        json_stream = self._json_stream
+        self._json_stream = False
+        self._collecting = True
+        try:
+            for _ in range(samples):
+                with CapturedReply(self) as captured:
+                    self._forward(once, path, model, route, why, ms, budget, allowed,
+                                  verify_items, question, False, schemas, forced, ledger)
+                replies.append(captured)
+        finally:
+            self._collecting = False
+            self._json_stream = json_stream
+        log("n=%d: %d choice(s) drawn sequentially" % (samples, len(replies)))
+        for reply in replies:
+            if reply.status >= 400:
+                # The first failing run is the honest answer to the whole
+                # request: never merge a partial set of choices.
+                return self._json(reply.status, json.loads(reply.body or b"{}"))
+        payloads = []
+        for reply in replies:
+            try:
+                payloads.append(json.loads(reply.body or b"{}"))
+            except Exception:
+                return self._json(502, {"error": {
+                    "message": "a sampled completion could not be read",
+                    "type": "upstream_error"}})
+        merged = self._public_payload(
+            json.dumps(merge_choice_payloads(payloads)).encode(),
+            self._public_model(path))
+        if stream_wanted:
+            out = self._sse_bytes(merged, self._public_model(path),
+                                  include_usage=getattr(self, "_include_usage", False))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self._route_headers(route, model, why, ms, budget, None)
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.close_connection = True
+            self.end_headers()
+            self.wfile.write(out)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self._route_headers(route, model, why, ms, budget, None)
+        self.send_header("Content-Length", str(len(merged)))
+        self.end_headers()
+        self.wfile.write(merged)
 
     @staticmethod
     def _strip_answer_ids(data: bytes) -> bytes:
@@ -4612,10 +4805,9 @@ class Handler(BaseHTTPRequestHandler):
         """
         try:
             payload = json.loads(data or b"{}")
-            message = payload["choices"][0]["message"]
-            content = message.get("content") or ""
-            calls = message.get("tool_calls") or []
-            finish = payload["choices"][0].get("finish_reason") or "stop"
+            choices = [c for c in (payload.get("choices") or []) if isinstance(c, dict)]
+            if not choices:
+                raise ValueError("no choices")
             usage = payload.get("usage") if include_usage else None
             ident = payload.get("id") or "chatcmpl-router"
             created = payload.get("created") or int(time.time())
@@ -4627,11 +4819,11 @@ class Handler(BaseHTTPRequestHandler):
                     b'completion", "type": "upstream_error"}}\n\ndata: [DONE]\n\n')
         chunk_id = ident
 
-        def event(delta, finish=None):
+        def event(index, delta, finish=None):
             return b"data: " + json.dumps(
                 {"id": chunk_id, "object": "chat.completion.chunk", "created": created,
                  "model": model,
-                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]},
+                 "choices": [{"index": index, "delta": delta, "finish_reason": finish}]},
                 ensure_ascii=False).encode() + b"\n\n"
 
         def usage_event():
@@ -4642,29 +4834,39 @@ class Handler(BaseHTTPRequestHandler):
                  "model": model, "choices": [], "usage": usage},
                 ensure_ascii=False).encode() + b"\n\n"
 
-        def finish_events(stop_reason):
-            tail = [event({}, stop_reason)]
-            if usage:
-                tail.append(usage_event())
-            tail.append(b"data: [DONE]\n\n")
-            return tail
-
-        out = [event({"role": "assistant", "content": ""})]
-        if calls:
-            # A buffered tool call has to be re-emitted as SSE tool_calls: the
-            # client (Open WebUI) executes what it reads in the stream, and a
-            # `content` field would just be printed as text.
-            emitted = []
-            for i, call in enumerate(calls):
-                if not isinstance(call, dict):
-                    continue
-                fn = dict(call.get("function") or {})
-                emitted.append({"index": i, "id": call.get("id") or "call_%d" % i,
-                                "type": call.get("type") or "function", "function": fn})
-            if emitted:
-                out.append(event({"tool_calls": emitted}))
-            out.extend(finish_events("tool_calls"))
-            return b"".join(out)
+        out = []
+        # Every choice is emitted with its own index: `n > 1` merges several
+        # completions into one body (see `_emit_samples`), and a client reading
+        # the stream keys on `choices[].index`. A single-choice body produces
+        # exactly the events it always did.
+        for index, choice in enumerate(choices):
+            message = choice.get("message") or {}
+            content = message.get("content") or ""
+            calls = message.get("tool_calls") or []
+            finish = choice.get("finish_reason") or "stop"
+            out.append(event(index, {"role": "assistant", "content": ""}))
+            if calls:
+                # A buffered tool call has to be re-emitted as SSE tool_calls: the
+                # client (Open WebUI) executes what it reads in the stream, and a
+                # `content` field would just be printed as text.
+                emitted = []
+                for i, call in enumerate(calls):
+                    if not isinstance(call, dict):
+                        continue
+                    fn = dict(call.get("function") or {})
+                    emitted.append({"index": i, "id": call.get("id") or "call_%d" % i,
+                                    "type": call.get("type") or "function", "function": fn})
+                if emitted:
+                    out.append(event(index, {"tool_calls": emitted}))
+                out.append(event(index, {}, "tool_calls"))
+                continue
+            for start in range(0, len(content), 60):
+                out.append(event(index, {"content": content[start:start + 60]}))
+            out.append(event(index, {}, finish))
+        if usage:
+            out.append(usage_event())
+        out.append(b"data: [DONE]\n\n")
+        return b"".join(out)
         for start in range(0, len(content), 60):
             out.append(event({"content": content[start:start + 60]}))
         out.extend(finish_events(finish))

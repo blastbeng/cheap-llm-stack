@@ -1256,6 +1256,14 @@ CASES = [
     ("shape-embeddings-list",
      lambda: R.body_shape_error([], "/v1/embeddings") is not None,
      True, "the third measured crash"),
+    ("shape-n",
+     lambda: R.body_shape_error({"messages": [{"role": "user", "content": "x"}],
+                                 "n": 0}, "/v1/chat/completions") is not None
+     and R.body_shape_error({"messages": [{"role": "user", "content": "x"}],
+                             "n": "2"}, "/v1/chat/completions") is not None
+     and R.body_shape_error({"messages": [{"role": "user", "content": "x"}],
+                             "n": 2}, "/v1/chat/completions") is None,
+     True, "`n` is a positive integer the router can draw, not a llama-server field"),
     ("shape-embed-input",
      lambda: R.body_shape_error({"model": "embedding-model"}, "/v1/embeddings") is not None
      and R.body_shape_error({"input": 7}, "/v1/embeddings") is not None

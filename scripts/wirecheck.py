@@ -391,6 +391,52 @@ def the_catalogue_never_names_the_runtime():
     assert "tools" in auto["supported_parameters"], auto
 
 
+@case
+def n_is_bounded_and_only_counts_integers():
+    # Measured on the board, 8 Dec 2026: `n: 2` -> 400 "Field 'n': Value must be
+    # between 1 <= value <= 1". The router draws the samples itself now; the
+    # field has to mean a whole number, and the cap bounds decode time.
+    assert R.included_samples(b'{"n": 2}') == 2
+    assert R.included_samples(b'{"n": 1}') == 1
+    assert R.included_samples(b'{"n": "2"}') == 1
+    assert R.included_samples(b'{"n": true}') == 1
+    assert R.included_samples(b'{"n": 0}') == 1
+    assert R.included_samples(b'{}') == 1
+    assert R.included_samples(b'not json') == 1
+    assert R.included_samples(json.dumps({"n": 99}).encode()) == R.MAX_CHOICES
+
+
+@case
+def choices_are_merged_not_copied():
+    first = _completion("alpha", usage={"prompt_tokens": 10, "completion_tokens": 2,
+                                        "total_tokens": 12})
+    second = _completion("beta", usage={"prompt_tokens": 10, "completion_tokens": 3,
+                                        "total_tokens": 13})
+    merged = R.merge_choice_payloads([first, second])
+    assert [c["index"] for c in merged["choices"]] == [0, 1], merged
+    assert merged["choices"][1]["message"]["content"] == "beta", merged
+    assert merged["usage"] == {"prompt_tokens": 20, "completion_tokens": 5,
+                               "total_tokens": 25}, merged
+
+
+@case
+def the_stream_carries_every_choice_by_index():
+    first = _completion("alpha")
+    second = _completion("beta", finish="length")
+    body = json.dumps(R.merge_choice_payloads([first, second])).encode()
+    events = _events(R.Handler._sse_bytes(body, "auto"))
+    indexes = {c["index"] for e in events if isinstance(e, dict)
+               for c in e.get("choices") or []}
+    assert indexes == {0, 1}, indexes
+    # the second choice's own finish_reason survives the merge
+    assert _finish_of(events, "length")
+    assert events[-1] == "DONE", events[-1]
+    text = "".join(c["delta"].get("content") or "" for e in events
+                   if isinstance(e, dict) for c in e.get("choices") or [])
+    assert text == "alphabeta", text
+
+
+
 def main() -> int:
     failed = 0
     for fn in CASES:

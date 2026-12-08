@@ -419,6 +419,23 @@ model is not asked to remember facts; it is asked to read the evidence in front 
    model's `supported_parameters` now lists `input`, `encoding_format`,
    `dimensions`.
 
+   `n` is **drawn, not rejected**. Measured on the board, 8 Dec 2026, a
+   `{"n": 2}` chat request answered
+   `400 Field 'n': Value must be between 1 <= value <= 1, but got 2` — the tier
+   runs one llama-server slot (`--parallel 1`), so llama.cpp cannot fill more
+   than one choice in a body. OpenAI's `n` is legal, and best-of is a normal
+   thing to ask; the router now runs the whole pipeline once per choice (same
+   route, same budget, same verification), merges the bodies with the choices
+   re-indexed and the usage summed, and emits one reply — JSON, or one SSE
+   stream that carries every choice under its own `index` and a single
+   `[DONE]`. Measured on the candidate: `n: 2` on the assistant route took
+   3.2 s, two distinct answers, indices `[0, 1]`, usage 270 tokens for the
+   pair; `n: 2` with a forced `get_weather` returned two `tool_calls` choices;
+   streamed, both choices arrived with their finish reasons. A choice is a full
+   generation on a 2-core CPU, so `n` is bounded by `ROUTER_MAX_CHOICES` (4) and
+   the work is sequential by necessity — the router never pretends its slot is
+   parallel. `n: 0`, `n: "2"` and `n: true` are a 400 before a model is touched.
+
    A body the router **cannot read** is a 400, not a dead socket. On 8 Dec 2026
    `"messages": "ciao"`, `"tools": "x"` and `POST /v1/embeddings []` each raised
    where the routing code called `.get` on a string and the client got a closed
