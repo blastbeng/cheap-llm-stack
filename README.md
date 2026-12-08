@@ -348,6 +348,19 @@ model is not asked to remember facts; it is asked to read the evidence in front 
    costs 249 s on this board (median of three), so clients still chunk (Open WebUI
    already does).
 
+   A body the router **cannot read** is a 400, not a dead socket. On 8 Dec 2026
+   `"messages": "ciao"`, `"tools": "x"` and `POST /v1/embeddings []` each raised
+   where the routing code called `.get` on a string and the client got a closed
+   connection with no status at all. `body_shape_error()` runs before any routing
+   work, on both the chat and the embedding surface: messages required, an array,
+   non-empty, every element an object with a known role, content present for every
+   non-assistant role, `tools` an array when present — the checks OpenAI makes,
+   answered in the OpenAI error shape (`invalid_request_error`, the message naming
+   the offending element). Vision content parts, an assistant turn with `tool_calls`
+   and a null content, and the legacy `/v1/completions` prompt shape all stay
+   legal; anything else the upstream validates (a numeric `content`, a string
+   `max_tokens`) still gets llama-server's own 400, forwarded verbatim.
+
 ### Shared files
 
 Clients and MCP servers run in different containers. Only three host trees are
@@ -368,6 +381,14 @@ exists in one container only.
 Measured: `read_image` on the Open WebUI container path answers
 `Error: File not found`; the same bytes under `/tmp/openwebui-uploads/` are read
 correctly. `scripts/filecheck.py` is the battery.
+
+An upstream error is a JSON error even on a stream: `stream: true` with a
+parameter llama-server refuses (`n: 2`) used to be re-emitted through
+`_sse_bytes`, which found no `choices` and sent `data: [DONE]` alone — HTTP 400
+and no message (measured 8 Dec 2026). `_forward` now returns any upstream status
+>= 400 as `application/json` with that status before any SSE conversion, the way
+OpenAI answers an error; `scripts/wirecheck.py` pins the last-resort event too,
+so a non-completion body can never become an empty stream again.
 
 Response headers: `X-Route`, `X-Route-Model`, `X-Route-By`, `X-Route-Ms`,
 `X-Route-Budget`, `X-Verify`, `X-Verify-Ratio`, `X-Verify-Claims`.
