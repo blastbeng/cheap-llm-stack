@@ -143,12 +143,38 @@ echo "embedding-model (mandatory, always online)"
 # message (a timeout, a refused connection) and the assertion it broke are the
 # evidence, so neither stderr is discarded here.
 #
-# And "busy" is not "broken": the embedder is one lane, and llama-swap answers a
-# second request while the first is in flight with HTTP 429 `concurrency_limit`
-# (measured on the board, 8 Dec 2026). A client indexing job held that lane for
-# minutes in the same window, so the probe now retries a few times and reports a
-# still-busy lane as `[busy]` - the service demonstrably works, it is rate
-# limiting. Only a real error (refused, 5xx, wrong model or shape) fails.
+# And "busy" is not "broken": the embedder is one lane, and a client indexing job
+# holds it for minutes (a 2 942-token input takes 150 s). Backpressure is
+# llama-swap's to choose, and it has chosen both ways in one day (board,
+# 8 Dec 2026): HTTP 429 `concurrency_limit` in 193 us at 14:24, and at 17:55 a
+# second request queued behind the first, still unanswered after 20 s. The probe
+# therefore retries a 429 a few times, and on a timeout asks llama-swap for the
+# embedder's address and reads its slot state: a lane that is processing means
+# the service works and is busy, which is `[busy]`, not `[FAIL]`. Only a real
+# error (refused, 5xx, wrong model or shape, a timeout with an idle lane) fails.
+emb_lane_busy() {
+    # True when the embedder is demonstrably working on a request right now.
+    local proxy
+    proxy=$(curl -fsS --max-time 4 "${SWAP}/running" 2>/dev/null | python3 -c '
+import json, sys
+try:
+    for m in json.load(sys.stdin).get("running", []):
+        if m.get("model") == "embedding-model":
+            print(m.get("proxy") or "")
+            break
+except Exception:
+    pass
+' 2>/dev/null)
+    [ -n "${proxy}" ] || return 1
+    curl -fsS --max-time 4 "${proxy}/slots" 2>/dev/null | python3 -c '
+import json, sys
+try:
+    sys.exit(0 if any(s.get("is_processing") for s in json.load(sys.stdin)) else 1)
+except Exception:
+    sys.exit(1)
+'
+}
+
 emb_err=$(mktemp)
 emb_out=""
 emb_code=000
@@ -167,6 +193,9 @@ if [ "${emb_code}" = "200" ]; then
 elif [ "${emb_code}" = "429" ]; then
     echo "  [busy] embedding-model is serving another request (HTTP 429 after ${attempt} tries)"
     echo "         the lane is alive and rate limiting - not a failure; re-run to measure it"
+elif [ "${emb_code}" = "000" ] && emb_lane_busy; then
+    echo "  [busy] embedding-model is serving a long request (no answer within 90 s, lane processing)"
+    echo "         the lane is alive and working - not a failure; re-run to measure it"
 else
     echo "  [FAIL] embeddings (HTTP ${emb_code}): $(cat "${emb_err}" 2>/dev/null | head -n 2 | tr '\n' ' ')"
     fail=1

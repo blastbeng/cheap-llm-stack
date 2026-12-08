@@ -714,22 +714,35 @@ closed in silence, which is what `http.server` does with an exception on its
 own.
 
 The embedder is one lane, and a client can hold it. Measured on the board,
-8 Dec 2026: a second request while the first is in flight gets HTTP 429
-`concurrency_limit` in 193 µs, and llama-server serialises embedding requests
-even with `--parallel 2` (three 2-token inputs sent during one 3 200-token input
-all returned after 258 s), so the router cannot buy a second lane with a flag —
-and a second resident copy costs ~750 MB, which the 16 k core set plus `vision`
-does not have to spare. The router therefore retries a busy lane twice (0.3 s,
-0.9 s) before falling back, and bounds each measurement by what the lane has
-measured (`~535 chars/s`, 12–90 s) instead of a flat 60 s. `healthcheck.sh`
-reports a lane that stays busy as `[busy]`, not `[FAIL]`: a rate-limited
-embedder is evidence it works.
+8 Dec 2026: llama-server serialises embedding requests even with `--parallel 2`
+(three 2-token inputs sent during one 3 200-token input all returned after
+258 s), so the router cannot buy a second lane with a flag — and a second
+resident copy costs ~750 MB, which the 16 k core set plus `vision` does not
+have to spare. Backpressure is llama-swap's to choose, and in one day it chose
+both ways: HTTP 429 `concurrency_limit` in 193 µs at 14:24, and at 17:55 a
+second request queued behind the first (a 5 940-char embedding, 48.5 s) with
+the late client still waiting when it gave up at 20 s. The router therefore
+retries a busy lane twice (0.3 s, 0.9 s) before falling back, and bounds each
+measurement by what the lane has measured (`~535 chars/s` for short texts,
+12–90 s) instead of a flat 60 s — the window's end is slower than its start:
+2 942 tokens took 150 s, the quadratic attention of a full window. A queued
+request that gives up is not left behind either: the client watchdog closes its
+upstream connection and llama-swap drops the work (board, 17:55:47 and
+17:56:07, two probes gone, the running embedding still answered 200).
+`healthcheck.sh` reports such a lane as `[busy]`, not `[FAIL]`: on a timeout it
+asks llama-swap for the embedder's address and reads its slot state, so a
+rate-limited or queued embedder is evidence it works.
 
-A client that hangs up does not keep a slot busy. The verified path buffers the
-upstream body, so a disconnect used to be noticed only by the write *after* the
-model had finished: an abandoned `reason` turn held the single `rag` slot for
-minutes. The router polls the client socket while it waits and shuts the upstream
-down on the FIN — llama.cpp aborts the sequence when its client goes away.
+A client that hangs up does not keep a slot busy. A non-streaming answer gets
+its response headers only once the whole generation exists (measured on the
+board, 8 Dec 2026: 300 tokens and `time_starttransfer` still 0 after 60 s), so
+the long wait is the one *before* the headers, inside `http.client`; a
+disconnect used to be noticed only by the write after the model had finished,
+and three abandoned turns sat in `getresponse()` with their client sockets in
+`CLOSE-WAIT`. The router now starts its client watchdog before the request
+leaves and shuts the upstream down on the FIN, whether the turn is waiting for
+the headers, reading the body or relaying the stream — measured: noticed in
+1.1 s, slot `is_processing: false` right after, one log line, no status.
 
 ---
 
