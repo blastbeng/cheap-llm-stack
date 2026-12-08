@@ -255,10 +255,12 @@ def a_tight_client_cap_still_has_room_for_the_value():
     tight = {"response_format": {"type": "json_object"}, "max_tokens": 80,
              "messages": [{"role": "user", "content": "Capitale dell'Italia?"}]}
     out = R.apply_route_knobs(tight, "assistant")
-    # Both the JSON floor (256) and the assistant thought floor (352) fire on this
-    # route, so the answer keeps the larger ceiling.
-    assert out["max_tokens"] == max(R.JSON_MIN_MAX_TOKENS,
-                                    R.ASSISTANT_MIN_MAX_TOKENS), out
+    # The JSON floor (256) is the one that fires: it is room for the value, and
+    # after it the cap holds the thought plus 160 tokens of value, so the thought
+    # stays. (A plain chat turn with the same 80-token cap drops the thought
+    # instead -- see wirecheck a_short_answer_cap_drops_the_thought_not_the_cap.)
+    assert out["max_tokens"] == R.JSON_MIN_MAX_TOKENS, out
+    assert out["reasoning_budget_tokens"] == 96, out
     assert out["reasoning_budget_tokens"] == 96, out
     roomy = {"response_format": {"type": "json_object"}, "max_tokens": 500,
              "messages": [{"role": "user", "content": "Capitale dell'Italia?"}]}

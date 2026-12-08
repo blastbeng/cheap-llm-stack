@@ -261,16 +261,19 @@ def the_forced_tool_turn_carries_one_leading_nudge():
 
 
 @case
-def a_short_answer_cap_still_fits_the_thought():
+def a_short_answer_cap_drops_the_thought_not_the_cap():
     # Measured on the board, 8 Dec 2026: "In una frase: cosa è il protocollo TCP?"
     # with max_tokens 60 -> finish_reason length and EMPTY content, because the
     # assistant route spends 96 tokens thinking and the answer shares max_tokens.
     out = R.apply_route_knobs(
         {"messages": [{"role": "user", "content": "x"}], "max_tokens": 60}, "assistant")
-    assert out["max_tokens"] >= R.ASSISTANT_MIN_MAX_TOKENS, out["max_tokens"]
-    # A ceiling the client set higher is never lowered.
+    assert out["max_tokens"] == 60, out["max_tokens"]
+    assert out["reasoning_budget_tokens"] == 0, out["reasoning_budget_tokens"]
+    assert out["chat_template_kwargs"]["enable_thinking"] is False, out
+    # A roomy cap keeps the thought and is never rewritten, up or down.
     big = R.apply_route_knobs({"messages": [], "max_tokens": 900}, "assistant")
     assert big["max_tokens"] == 900, big["max_tokens"]
+    assert big.get("reasoning_budget_tokens") == 96, big.get("reasoning_budget_tokens")
     # `fast` is chitchat: its ceiling is left alone so a one-liner stays terse.
     fast = R.apply_route_knobs({"messages": [], "max_tokens": 20}, "fast")
     assert fast["max_tokens"] == 20, fast["max_tokens"]
