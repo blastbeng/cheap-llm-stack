@@ -241,6 +241,16 @@ REASON_BUDGET = {"chitchat": int(os.environ.get("ROUTER_BUDGET_CHITCHAT", "0"))}
 # routes keep their own budgets: 96 on `assistant` is the setting whose measured
 # answers stay short and correct.
 LOW_COMPLEXITY_BUDGET = int(os.environ.get("ROUTER_BUDGET_LOW_COMPLEXITY", "32"))
+# A remembered tier is a model choice, not a reading of this turn's difficulty:
+# the reason that put the session on `reason` belongs to the turn that did it.
+# Measured on the board, 8 Dec 2026, a thread seeded with "spiega passo per
+# passo il NAT" then asked "E la porta 443?" spent the tier's full 256-token
+# thought again — 112 s and 556 completion tokens on a six-word follow-up. The
+# route is kept (a switch throws away the prompt cache of a live thread); only
+# the thought follows the turn. Ten words is the same ceiling the trivial rule
+# uses; an analytic follow-up ("passo per passo", "perché", a code block) keeps
+# the tier budget because it *is* the job the tier was chosen for.
+STICKY_SHORT_WORDS = int(os.environ.get("ROUTER_STICKY_SHORT_WORDS", "10"))
 
 
 def complexity_of(why: str) -> str:
@@ -3224,6 +3234,15 @@ def apply_route_knobs(body: dict, route: str, why: str = "") -> dict:
         # `content`), it just does not think for a minute first.
         if budget is None and why == "summarize-long":
             budget = LOW_COMPLEXITY_BUDGET
+        # A short follow-up on a remembered `reason` tier is not the job that
+        # selected the tier (see STICKY_SHORT_WORDS). The route stays, so the
+        # prompt cache survives; only the thought is that of the turn.
+        if budget is None and route == "reason" and str(why).startswith("sticky"):
+            ask = last_user_text(msgs) or ""
+            if (len(ask.split()) <= STICKY_SHORT_WORDS
+                    and not REASON_RE.search(ask) and not CODE_RE.search(ask)
+                    and not EXPLAIN_RE.search(ask)):
+                budget = LOW_COMPLEXITY_BUDGET
         if budget is None:
             budget = ROUTE_BUDGET.get(route, DEFAULT_ROUTE_BUDGET)
         caps = [body[f] for f in ("max_tokens", "max_completion_tokens")
