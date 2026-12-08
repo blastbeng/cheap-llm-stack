@@ -297,8 +297,17 @@ def is_meta(text: str) -> bool:
 
 
 def is_about_memory(text: str) -> bool:
-    """True for a question about the thread itself rather than the world."""
-    return bool(MEMORY_RE.search(text or ""))
+    """True for a question about the thread itself rather than the world.
+
+    A *save* request is not a recall: "Ricordati che il mio provider preferito è
+    X" matched `ricord\\w*` and left the tool route, so the save_memory call was
+    never emitted and the tool battery dropped to 8/9 (measured on the board,
+    8 Dec 2026). An action is never a question about the thread.
+    """
+    text = text or ""
+    if ACTION_RE.search(text):
+        return False
+    return bool(MEMORY_RE.search(text))
 
 
 # "chi sei" is a question about the assistant, not about the tools it has: it

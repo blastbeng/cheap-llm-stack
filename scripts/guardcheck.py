@@ -513,6 +513,14 @@ MEMORY_BODY = {"model": "auto", "messages": [
 ]}
 
 
+# The tool battery's `mem` case, as the router sees it.
+SAVE_WITH_TOOLS = {"model": "auto", "messages": [
+    {"role": "user", "content": "Ricordati che il mio provider LLM preferito è Groq."}],
+    "tools": [{"type": "function", "function": {
+        "name": "save_memory", "description": "Store a durable preference.",
+        "parameters": {"type": "object", "properties": {"content": {"type": "string"}}}}}]}
+
+
 def memory_question_routes_to_assistant():
     return R.decide(MEMORY_BODY, {}, "192.0.2.9")[:2] == ("assistant", "memory")
 
@@ -910,6 +918,20 @@ CASES = [
     ("route-memory-over-sticky",
      memory_question_leaves_a_sticky_fast_session,
      True, "a sticky fast session does not keep the thread summary on fast"),
+    # --- a save request is not a recall --------------------------------------
+    # "Ricordati che ..." matched `ricord\w*`, left the tool route and the
+    # save_memory call was never emitted: the tool battery dropped to 8/9
+    # (measured on the board, 8 Dec 2026).
+    ("memory-save-is-not-a-recall",
+     lambda: R.POLICY.is_about_memory(
+         "Ricordati che il mio provider LLM preferito è Groq."),
+     False, "an action is never a question about the thread"),
+    ("memory-save-keeps-the-tool-route",
+     lambda: R.decide(SAVE_WITH_TOOLS, {}, "192.0.2.9")[0] == "tools",
+     True, "save_memory still reaches the tool tier when a tool is offered"),
+    ("memory-recall-still-works",
+     lambda: R.POLICY.is_about_memory("Cosa ricordi della nostra conversazione?"),
+     True, "a real recall question keeps the thread route"),
 
     # --- summarize-long is the user's turn, not the client's wrapper ---------
     ("summarize-short-wrapper",
