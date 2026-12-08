@@ -1816,7 +1816,31 @@ CLOSED_BOOK_NOTE = (
     "searching for it; never invent dates, names, numbers or sources.")
 
 
-def closed_book_note(ask: str, prior_turns: int, route: str) -> str | None:
+def with_language(note: str | None, ask: str, language: str = "") -> str | None:
+    """Append the answer-language instruction a 1.7B actually follows.
+
+    The four frames are English, and a 1.7B mirrors the language of the rule it
+    is obeying: `Quali sono i tre fiumi più lunghi d'Europa?` opened with
+    "I cannot verify this with available documents or search results" and then
+    answered the whole question in English (measured on the board, 8 Dec 2026,
+    2 of 2 runs). The ledger prompts already end with "Write the answer in
+    Italian" (measured 3/3); the frames never got it. The code is the
+    deterministic guess — no model call, no extra latency — and an English
+    question adds nothing, because the frame is already English.
+    """
+    if not note:
+        return note
+    code = (language or "").strip().lower().replace("_", "-").split("-")[0]
+    if not code:
+        code = POLICY.language_guess(ask)
+    name = TABLES.LANGUAGES.get(code, "")
+    if not name or name == "English":
+        return note
+    return "%s Write the answer in %s." % (note, name)
+
+
+def closed_book_note(ask: str, prior_turns: int, route: str,
+                     language: str = "") -> str | None:
     """The frame for a turn with no tools and no evidence (None = no note).
 
     The order matters. A question about the thread is answered from the thread;
@@ -1825,18 +1849,22 @@ def closed_book_note(ask: str, prior_turns: int, route: str) -> str | None:
     "no documents" note, and only the routes that carry the default frame get it
     (`fast` is chit-chat, code and translation: a note there would be noise).
     A named fact never reaches this function — the gate refuses it first.
+
+    Every frame carries the question's language (`with_language`), so the
+    sentence the model writes back is the one the user typed in.
     """
+    note = None
     if POLICY.is_about_memory(ask):
-        return MEMORY_NOTE
-    if POLICY.is_followup(ask, prior_turns):
-        return FOLLOWUP_NOTE
-    if POLICY.is_concept(ask):
-        return CONCEPT_NOTE
-    if POLICY.is_advice(ask):
-        return ADVICE_NOTE
-    if route in ("assistant", "reason"):
-        return CLOSED_BOOK_NOTE
-    return None
+        note = MEMORY_NOTE
+    elif POLICY.is_followup(ask, prior_turns):
+        note = FOLLOWUP_NOTE
+    elif POLICY.is_concept(ask):
+        note = CONCEPT_NOTE
+    elif POLICY.is_advice(ask):
+        note = ADVICE_NOTE
+    elif route in ("assistant", "reason"):
+        note = CLOSED_BOOK_NOTE
+    return with_language(note, ask, language)
 
 
 def has_image(messages: list[dict]) -> bool:

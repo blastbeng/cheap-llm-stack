@@ -1402,6 +1402,26 @@ CASES = [
                                 "assistant").startswith(
          "You have no documents"),
      True, "the plain closed-book frame survives on the default route"),
+    ("note-speaks-the-question-language",
+     lambda: R.closed_book_note("Quali sono i tre fiumi più lunghi d'Europa?",
+                                0, "assistant").endswith(
+         "Write the answer in Italian."),
+     True, "an Italian frame ends with the language a 1.7B follows"),
+    ("note-concept-is-localised-too",
+     lambda: R.closed_book_note("Che cos'è il DNS?", 0, "assistant").endswith(
+         "Write the answer in Italian."),
+     True, "every frame carries the language, not only the closed-book one"),
+    ("note-english-needs-no-amplifier",
+     lambda: "Write the answer in English" in R.closed_book_note(
+         "Which are the longest rivers in Europe?", 0, "assistant"),
+     False, "the frame is already English: no redundant sentence"),
+    ("note-language-argument-wins",
+     lambda: R.with_language("Rule.", "Chi è?", "fr")
+     == "Rule. Write the answer in French.",
+     True, "a code the classifier named is used as given"),
+    ("note-no-language-no-suffix",
+     lambda: R.with_language("Rule.", "Hello there", "") == "Rule.",
+     True, "an unidentified language leaves the frame untouched"),
 ]
 
 
