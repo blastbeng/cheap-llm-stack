@@ -121,6 +121,20 @@ in `content` and the trace in `reasoning_content`, answered `Hai detto tu stesso
 **Luca, lavoro a Trento**.`, and no template token was left on the wire. The
 verifier reads `content` only, so monologue can no longer be counted as a claim.
 
+Every route carries its own thinking budget, and none is left unlimited. A route
+with no entry used to forward *no* budget at all, which llama.cpp reads as
+unrestricted: on 8 Dec 2026 the `fast` route spent 106-136 tokens of thought to
+answer `Ciao, come stai?` (4.8 s for a six-token answer) and the same turn with a
+30-token client cap came back as **empty content** with `finish_reason: length` —
+the "hung chat" a user sees. `fast` now gets 16 (a three-city list: 7.6-8.4 s with
+the exact list, 18.5-21.3 s unlimited and rambling), an extractor gets 0 (it copies
+fields, it does not think), and a pure social turn gets 0 by its routing *reason*
+(`chitchat`, including the classifier's `llm:chitchat/low`): `come stai?` answered
+in 2.5 s with a greeting instead of 6.2 s with the model introducing itself. The
+client's `max_tokens` is never rewritten; when it cannot hold the thought plus a
+one-liner the thought shrinks to a floor of 8, not to 0 — at 0 the same model wrote
+a self-correcting monologue into `content` (`…nel **Lombardia**? No, la Lombardia…`).
+
 A proxy prefix is not a second id. When an OpenAI connection is configured with a
 prefix (`cheap`), the client sends `cheap/auto`; the router strips the prefix and
 resolves the suffix against the tables above, so `cheap/auto` is `auto`,
@@ -613,6 +627,11 @@ Everything is an environment variable on `llm-router.service` (defaults in
 | `ROUTER_BUDGET_SAFETY` | `256` | chat-template overhead |
 | `ROUTER_BUDGET_SHRINK_CHARS` | `400` | excerpt size for a tool result the budget cuts |
 | `ROUTER_BUDGET_MAX_TOKENS` | `4096` | latency cap on the prompt, per tier (`ROUTER_BUDGET_MAX_*`; `tool` 8192; 0 = window only) |
+| `ROUTER_BUDGET_FAST` | `16` | thinking budget on the `fast` route (chitchat, trivial, translate-short) |
+| `ROUTER_BUDGET_CHITCHAT` | `0` | thinking budget for a social turn, keyed by the routing reason |
+| `ROUTER_TIGHT_CAP_BUDGET` | `8` | smallest thought when the client's `max_tokens` cannot hold the route budget plus a one-liner |
+| `ROUTER_BUDGET_DEFAULT` | `96` | budget any route without an entry gets, so none is unlimited |
+| `ROUTER_BUDGET_EXTRACT` | `0` | thinking budget for the 350M field copier |
 
 Per-model knobs live in `config.yaml`. `ROUTER_DEBUG_BODY=1` logs the exact JSON sent
 upstream (off by default: bodies carry user text).

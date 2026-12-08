@@ -261,22 +261,74 @@ def the_forced_tool_turn_carries_one_leading_nudge():
 
 
 @case
-def a_short_answer_cap_drops_the_thought_not_the_cap():
+def a_short_answer_cap_shrinks_the_thought_to_a_floor():
     # Measured on the board, 8 Dec 2026: "In una frase: cosa è il protocollo TCP?"
     # with max_tokens 60 -> finish_reason length and EMPTY content, because the
     # assistant route spends 96 tokens thinking and the answer shares max_tokens.
+    # The client's cap is never rewritten; the thought gives way -- but only down
+    # to the floor. Budget 0 was the old answer and it was worse: the same model
+    # at 0 wrote a rambling, self-correcting monologue into `content`.
     out = R.apply_route_knobs(
         {"messages": [{"role": "user", "content": "x"}], "max_tokens": 60}, "assistant")
     assert out["max_tokens"] == 60, out["max_tokens"]
-    assert out["reasoning_budget_tokens"] == 0, out["reasoning_budget_tokens"]
-    assert out["chat_template_kwargs"]["enable_thinking"] is False, out
+    assert out["reasoning_budget_tokens"] == R.TIGHT_CAP_BUDGET, out["reasoning_budget_tokens"]
+    assert "chat_template_kwargs" not in out, out
     # A roomy cap keeps the thought and is never rewritten, up or down.
     big = R.apply_route_knobs({"messages": [], "max_tokens": 900}, "assistant")
     assert big["max_tokens"] == 900, big["max_tokens"]
     assert big.get("reasoning_budget_tokens") == 96, big.get("reasoning_budget_tokens")
-    # `fast` is chitchat: its ceiling is left alone so a one-liner stays terse.
+    # `fast` has its own ceiling (16, measured on the trivial asks) and the same
+    # floor; its max_tokens is the client's and is left alone.
     fast = R.apply_route_knobs({"messages": [], "max_tokens": 20}, "fast")
     assert fast["max_tokens"] == 20, fast["max_tokens"]
+    assert fast["reasoning_budget_tokens"] == R.TIGHT_CAP_BUDGET, fast
+    roomy = R.apply_route_knobs({"messages": [], "max_tokens": 400}, "fast")
+    assert roomy["reasoning_budget_tokens"] == R.ROUTE_BUDGET["fast"] == 16, roomy
+
+
+@case
+def no_route_is_born_with_unlimited_thought():
+    # A route with no entry in ROUTE_BUDGET used to forward no budget at all, which
+    # llama.cpp reads as unrestricted: a greeting spent 136 tokens of thought and
+    # a 30-token client cap came back EMPTY. Every route the router can pick now
+    # carries an explicit ceiling.
+    for route in R.ROUTE_MODEL:
+        body = R.apply_route_knobs({"messages": [{"role": "user", "content": "x"}],
+                                    "max_tokens": 4000}, route, "probe")
+        assert isinstance(body.get("reasoning_budget_tokens"), int), (route, body)
+    # The 350M extractor must not think at all, and a social turn buys no thought
+    # either: measured, "come stai?" at 0 answered in 2.6 s, at 16 in 6.2 s with
+    # the model introducing itself instead of saying hello.
+    extract = R.apply_route_knobs({"messages": [], "max_tokens": 4000}, "extract", "extract-json")
+    assert extract["reasoning_budget_tokens"] == 0, extract
+    chat = R.apply_route_knobs({"messages": [], "max_tokens": 4000}, "fast", "chitchat")
+    assert chat["reasoning_budget_tokens"] == 0, chat
+    # The classifier's label for the same turn is `llm:chitchat/low`: the reason
+    # is matched token by token, so a joke is as cheap as a greeting.
+    joke = R.apply_route_knobs({"messages": [], "max_tokens": 4000}, "fast", "llm:chitchat/low")
+    assert joke["reasoning_budget_tokens"] == 0, joke
+    listed = R.apply_route_knobs({"messages": [], "max_tokens": 4000}, "fast", "trivial")
+    assert listed["reasoning_budget_tokens"] == 16, listed
+    # A client that names its own budget keeps it, on every route.
+    mine = R.apply_route_knobs({"messages": [], "max_tokens": 4000,
+                                "reasoning_budget_tokens": 40}, "assistant", "probe")
+    assert mine["reasoning_budget_tokens"] == 40, mine
+
+
+@case
+def the_answer_turn_keeps_its_own_budget():
+    # A tool turn is two jobs: the call needs 96 tokens of thought, the answer
+    # written from the result needs 256 or it stops with nothing left to say
+    # (measured, see TOOLS_SYNTH_BUDGET). The shared per-route ceiling is applied
+    # last, so it must not overwrite the synthesis value.
+    call = R.apply_route_knobs(
+        {"messages": [{"role": "user", "content": "q"}], "max_tokens": 200}, "tools", "tools")
+    assert call["reasoning_budget_tokens"] == 96, call
+    answer = R.apply_route_knobs(
+        {"messages": [{"role": "user", "content": "q"},
+                      {"role": "tool", "content": "result"}], "max_tokens": 200}, "tools", "tools")
+    assert answer["reasoning_budget_tokens"] == R.TOOLS_SYNTH_BUDGET, answer
+    assert answer["max_tokens"] == R.TOOLS_MIN_MAX_TOKENS, answer
 
 
 @case

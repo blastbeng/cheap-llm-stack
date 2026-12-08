@@ -143,11 +143,20 @@ MAX_STICKY = 1024
 #   256 for the rare "prove it / design it" request, which is the only place a long
 #       thinking pass pays for itself at 10 tok/s
 ROUTE_BUDGET = {
+    # `fast` hosts chitchat, trivial asks, short translations and code reading.
+    # 16 is measured (8 Dec 2026): "Scrivi una lista di 3 città italiane" took
+    # 7.6-8.3 s with the exact list, 18.5-21.3 s unlimited (and rambling), and a
+    # greeting is not slower because REASON_BUDGET["chitchat"] removes the thought
+    # from the social turns that do not need one.
+    "fast": int(os.environ.get("ROUTER_BUDGET_FAST", "16")),
     "assistant": int(os.environ.get("ROUTER_BUDGET_CHAT", "96")),
     "reason": int(os.environ.get("ROUTER_BUDGET_REASON", "256")),
     "tools": int(os.environ.get("ROUTER_BUDGET_TOOLS", "96")),
     "vision": int(os.environ.get("ROUTER_BUDGET_VISION", "32")),
     "vision-docs": int(os.environ.get("ROUTER_BUDGET_VISION", "32")),
+    # The 350M extractor is a field copier, not a thinker: any thought it spends
+    # is a field it does not copy, on the smallest window in the stack (4 k).
+    "extract": int(os.environ.get("ROUTER_BUDGET_EXTRACT", "0")),
     # Only used from the `deep` route: at 2.9 tok/s a 256-token thought is 88 s
     # before the first word of the answer.
     "deep": int(os.environ.get("ROUTER_BUDGET_DEEP", "128")),
@@ -183,6 +192,41 @@ REASON_MIN_MAX_TOKENS = int(os.environ.get("ROUTER_REASON_MIN_MAX_TOKENS", "1024
 # the client's cap is honoured. The routes whose *job* needs room (tools, json,
 # reason, synth) keep their floor instead -- there the answer itself does not fit.
 ASSISTANT_ANSWER_MIN = int(os.environ.get("ROUTER_ASSISTANT_ANSWER_MIN", "64"))
+# A route with no entry in ROUTE_BUDGET used to forward *no* budget at all, and
+# llama.cpp reads a missing budget as "unrestricted" (-1): `fast` spent 106-136
+# tokens of thought to answer "Ciao, come stai?" (4.8 s for a 6-token answer),
+# and the same turn with a 30-token client cap came back as EMPTY content with
+# finish_reason length (measured on the board, 8 Dec 2026). Two constants close
+# that class of bug, so a route added tomorrow cannot be born unlimited:
+#   * DEFAULT_ROUTE_BUDGET is what any route without an entry gets;
+#   * TIGHT_CAP_BUDGET is the smallest thought a turn is allowed when the client's
+#     max_tokens cannot hold the route budget plus a one-liner. It is not 0: at
+#     budget 0 the same model answers a trivial turn with a rambling monologue
+#     (measured: "In una frase: dove si trova Trento?" -> 3 self-corrections in
+#     the answer), while 8 keeps the answer and the finish_reason honest.
+DEFAULT_ROUTE_BUDGET = int(os.environ.get("ROUTER_BUDGET_DEFAULT", "96"))
+TIGHT_CAP_BUDGET = int(os.environ.get("ROUTER_TIGHT_CAP_BUDGET", "8"))
+# A pure social turn buys no thought: measured on the board at budget 0 and 16,
+# "come stai?" answered in 2.6 s with a greeting and in 6.2 s with the model
+# introducing itself ("Sono un LFM (Liquid Foundation Model)..."), and "dimmi una
+# barzelletta" in 4.2 s vs 7.7 s with the same joke. Keyed by the routing
+# *reason*, because the reason is what knows the turn is a greeting.
+REASON_BUDGET = {"chitchat": int(os.environ.get("ROUTER_BUDGET_CHITCHAT", "0"))}
+
+
+def reason_budget(why: str) -> int | None:
+    """The budget a routing *reason* overrides, if any.
+
+    The reason is a label (`chitchat`, `trivial`, `llm:chitchat/low`), so it is
+    matched token by token: the classifier's `llm:chitchat/low` means the same
+    thing as the rule's `chitchat`, and it is the same turn.
+    """
+    for token in re.split(r"[:/]", why or ""):
+        if token in REASON_BUDGET:
+            return REASON_BUDGET[token]
+    return None
+
+
 # A tool turn is two different jobs and they want opposite budgets.
 #   * emitting a call  -> 32 tokens of thinking is measured 7/7 at 17-19 s;
 #   * writing the answer from the tool result -> the thinking has to FIT, or the
@@ -2944,7 +2988,7 @@ class TextCallSniffer:
         return calls
 
 
-def apply_route_knobs(body: dict, route: str) -> dict:
+def apply_route_knobs(body: dict, route: str, why: str = "") -> dict:
     """Per-route sampling knobs: thinking budget, a token floor, a temperature floor."""
     msgs = body.get("messages") or []
     if wants_json(body):
@@ -2978,6 +3022,11 @@ def apply_route_knobs(body: dict, route: str) -> dict:
         return body
     if route == "extract":
         body["temperature"] = 0
+        # This branch returns early, so it cannot wait for the shared budget block
+        # below: an extractor that inherited the assistant ceiling (96) would spend
+        # its 4 k window thinking instead of copying fields.
+        if "reasoning_budget_tokens" not in body and "thinking_budget_tokens" not in body:
+            body["reasoning_budget_tokens"] = ROUTE_BUDGET["extract"]
         return body
     if route == "reason":
         # `rag` runs with --reasoning off because the synthesis turn must not
@@ -2990,16 +3039,6 @@ def apply_route_knobs(body: dict, route: str) -> dict:
             value = body.get(field)
             if not isinstance(value, int) or value < REASON_MIN_MAX_TOKENS:
                 body[field] = REASON_MIN_MAX_TOKENS
-    if route == "assistant":
-        # A cap that cannot hold the thought (96) plus a one-liner gets the answer
-        # without the thought; a roomy cap keeps both. Never rewrite the value the
-        # client sent: the ceiling is the contract, the thought is the option.
-        caps = [body[f] for f in ("max_tokens", "max_completion_tokens")
-                if isinstance(body.get(f), int)]
-        thought = ROUTE_BUDGET.get("assistant", 96)
-        if caps and min(caps) < thought + ASSISTANT_ANSWER_MIN:
-            body["reasoning_budget_tokens"] = 0
-            body.setdefault("chat_template_kwargs", {})["enable_thinking"] = False
     guarded = False
     if route in ("tools", "deep") and body.get("tools") and TOOL_LOOP_MAX_RESULTS > 0:
         used = tool_result_count(msgs)
@@ -3022,10 +3061,6 @@ def apply_route_knobs(body: dict, route: str) -> dict:
         # every other route.
         if "reasoning_budget_tokens" not in body and "thinking_budget_tokens" not in body:
             body["reasoning_budget_tokens"] = TOOLS_SYNTH_BUDGET
-    if "reasoning_budget_tokens" not in body and "thinking_budget_tokens" not in body:
-        budget = ROUTE_BUDGET.get(route)
-        if budget is not None:
-            body["reasoning_budget_tokens"] = budget
     if synth and TOOLS_GROUNDING and not guarded:
         # Measured with scripts/factcheck.py on 28 Nov (replayed web_search turns): the
         # incumbent MoE called the tool AGAIN in 3 of 7 grounded items instead of
@@ -3074,6 +3109,25 @@ def apply_route_knobs(body: dict, route: str) -> dict:
             value = body.get(field)
             if not isinstance(value, int) or value < TOOLS_MIN_MAX_TOKENS:
                 body[field] = TOOLS_MIN_MAX_TOKENS
+    # One explicit thinking ceiling for every route. A missing entry used to mean
+    # "send nothing", which llama.cpp reads as unrestricted (-1): that is how a
+    # greeting came to spend 136 tokens of thought and a 30-token client cap came
+    # back empty (see DEFAULT_ROUTE_BUDGET). The client's max_tokens stays the
+    # contract: when it cannot hold the thought plus a one-liner, the thought is
+    # what gives way, down to TIGHT_CAP_BUDGET -- never to 0, which the chat model
+    # answers with a rambling monologue instead of a refusal or a short answer.
+    if "reasoning_budget_tokens" not in body and "thinking_budget_tokens" not in body:
+        budget = reason_budget(why)
+        if budget is None:
+            budget = ROUTE_BUDGET.get(route, DEFAULT_ROUTE_BUDGET)
+        caps = [body[f] for f in ("max_tokens", "max_completion_tokens")
+                if isinstance(body.get(f), int)]
+        if caps and min(caps) < budget + ASSISTANT_ANSWER_MIN:
+            tight = min(budget, TIGHT_CAP_BUDGET)
+            log("tight cap %d leaves no room for thought %d: budget %d (route=%s)"
+                % (min(caps), budget, tight, route))
+            budget = tight
+        body["reasoning_budget_tokens"] = budget
     return body
 
 
@@ -3730,7 +3784,7 @@ class Handler(BaseHTTPRequestHandler):
                 ):
                     model = ROUTE_MODEL["tools"]
                     body["model"] = model
-                    body = apply_route_knobs(body, "tools")
+                    body = apply_route_knobs(body, "tools", "tools-on-tiny")
                     body = add_stop_markers(normalize_reasoning(body))
                     bump("tools")
                     log("route=tools model=%s by=tools-on-tiny (client asked %s)"
@@ -3754,7 +3808,7 @@ class Handler(BaseHTTPRequestHandler):
                 if route and route_available(route):
                     model = ROUTE_MODEL[route]
                     body["model"] = model
-                    body = apply_route_knobs(body, route)
+                    body = apply_route_knobs(body, route, by)
                     if route in SCHEMA_FREE_ROUTES:
                         body.pop("tools", None)
                         body.pop("tool_choice", None)
@@ -3892,7 +3946,7 @@ class Handler(BaseHTTPRequestHandler):
             body["model"] = model
             # The synthesis turn was decided from the history before the knobs ran;
             # tell apply_route_knobs through the route itself (it strips the schemas).
-            body = apply_route_knobs(body, route)
+            body = apply_route_knobs(body, route, why)
             # A chat turn that does not need a tool must not carry the schemas:
             # Open WebUI attaches its MCP surface to every message, and a model
             # offered a tool keeps looking for a reason to call it (measured:
