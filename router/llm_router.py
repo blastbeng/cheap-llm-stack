@@ -1182,8 +1182,15 @@ def clear_embed_cache() -> None:
         _embed_cache.clear()
 
 
-def embed(texts: list[str], use_cache: bool = True) -> list[list[float]]:
+def embed(texts: list[str], use_cache: bool = True,
+          timeout: float | None = None) -> list[list[float]]:
     """Vectors for `texts`, memoised unless `use_cache` is False.
+
+    `timeout` overrides the measurement deadline (`embed_deadline`). The warm
+    loop passes its own: loading a model is not a measurement, and a 12 s bound
+    timed out the very load it was asking for (measured on the board, 8 Dec 2026:
+    `warm embedding-model failed after 12.0s: timed out` on a restart while a
+    client held the lane).
 
     `use_cache=False` is what the warm loop needs: a llama-swap restart evicts
     every model, and "warm" is already in the cache from the previous warm-up,
@@ -1218,7 +1225,7 @@ def embed(texts: list[str], use_cache: bool = True) -> list[list[float]]:
     if missing:
         payload = {"model": "embedding-model", "input": missing,
                    "encoding_format": "float"}
-        deadline = embed_deadline(sum(len(t) for t in missing))
+        deadline = timeout or embed_deadline(sum(len(t) for t in missing))
         attempt = 0
         while True:
             try:
@@ -1424,8 +1431,9 @@ def warm_model(model: str) -> bool:
         if model.startswith("embedding"):
             # Never through the cache: "warm" is memoised from the previous
             # warm-up, so the cached path answers with the model still unloaded
-            # and the first real request pays the load (see embed()).
-            embed(["warm"], use_cache=False)
+            # and the first real request pays the load (see embed()). The
+            # timeout is the load budget, not a measurement deadline.
+            embed(["warm"], use_cache=False, timeout=WARM_TIMEOUT)
         else:
             upstream_json("/v1/chat/completions",
                           {"model": model,

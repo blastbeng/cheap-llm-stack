@@ -878,6 +878,20 @@ def _embed_rides_out_a_busy_lane():
     return len(out) == 2 and len(calls) == 3 and elapsed < 5, (len(out), calls, elapsed)
 
 
+def _embed_explicit_timeout_wins():
+    """The warm loop's load budget is not the measurement deadline."""
+    stub, calls = _busy_lane(0)
+    saved = R.upstream_json
+    R.upstream_json = stub
+    R.clear_embed_cache()
+    try:
+        R.embed(["alpha"], timeout=300)
+    finally:
+        R.upstream_json = saved
+        R.clear_embed_cache()
+    return calls == [300.0]
+
+
 def _embed_stops_after_two_retries():
     stub, calls = _busy_lane(99)
     try:
@@ -1619,6 +1633,9 @@ CASES = [
     ("embed-stops-after-two-retries",
      lambda: _embed_stops_after_two_retries()[0],
      True, "a lane busy past the retries raises instead of hanging"),
+    ("embed-explicit-timeout-wins",
+     lambda: _embed_explicit_timeout_wins(),
+     True, "the warm loop asks for a load, not for a measurement"),
 
     # --- the fixed refusal speaks the user's language ------------------------
     ("refusal-language-survives-a-name",
