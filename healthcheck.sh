@@ -138,9 +138,13 @@ else
 fi
 
 echo "embedding-model (mandatory, always online)"
+# The failure has to say why: a bare "[FAIL] embeddings" cost an afternoon on
+# 8 Dec 2026, when the same check passed by hand minutes later. curl's own
+# message (a timeout, a refused connection) and the assertion it broke are the
+# evidence, so neither stderr is discarded here.
 if curl -fsS --max-time 60 "${ROUTER}/v1/embeddings" -H 'Content-Type: application/json' \
-     -d '{"model":"embedding-model","input":"ping"}' 2>/dev/null \
-   | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("model") == "embedding-model", d.get("model"); print("  dims=%d model=%s" % (len(d["data"][0]["embedding"]), d["model"]))' 2>/dev/null; then :; else
+     -d '{"model":"embedding-model","input":"ping"}' \
+   | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("model") == "embedding-model", "model=%r" % d.get("model"); print("  dims=%d model=%s" % (len(d["data"][0]["embedding"]), d["model"]))'; then :; else
     echo "  [FAIL] embeddings"; fail=1
 fi
 
