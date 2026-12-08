@@ -142,11 +142,36 @@ echo "embedding-model (mandatory, always online)"
 # 8 Dec 2026, when the same check passed by hand minutes later. curl's own
 # message (a timeout, a refused connection) and the assertion it broke are the
 # evidence, so neither stderr is discarded here.
-if curl -fsS --max-time 60 "${ROUTER}/v1/embeddings" -H 'Content-Type: application/json' \
-     -d '{"model":"embedding-model","input":"ping"}' \
-   | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("model") == "embedding-model", "model=%r" % d.get("model"); print("  dims=%d model=%s" % (len(d["data"][0]["embedding"]), d["model"]))'; then :; else
-    echo "  [FAIL] embeddings"; fail=1
+#
+# And "busy" is not "broken": the embedder is one lane, and llama-swap answers a
+# second request while the first is in flight with HTTP 429 `concurrency_limit`
+# (measured on the board, 8 Dec 2026). A client indexing job held that lane for
+# minutes in the same window, so the probe now retries a few times and reports a
+# still-busy lane as `[busy]` - the service demonstrably works, it is rate
+# limiting. Only a real error (refused, 5xx, wrong model or shape) fails.
+emb_err=$(mktemp)
+emb_out=""
+emb_code=000
+for attempt in 1 2 3; do
+    emb_out=$(curl -sS --max-time 90 -w '\n%{http_code}' "${ROUTER}/v1/embeddings" \
+                     -H 'Content-Type: application/json' \
+                     -d '{"model":"embedding-model","input":"ping"}' 2>"${emb_err}")
+    emb_code=${emb_out##*$'\n'}
+    emb_out=${emb_out%$'\n'*}
+    [ "${emb_code}" = "200" ] || [ "${emb_code}" != "429" ] && break
+    sleep 4
+done
+if [ "${emb_code}" = "200" ]; then
+    printf '%s' "${emb_out}" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("model") == "embedding-model", "model=%r" % d.get("model"); print("  dims=%d model=%s" % (len(d["data"][0]["embedding"]), d["model"]))' \
+        && { [ "${attempt}" -gt 1 ] && echo "  (attempt ${attempt})" || true; } || { echo "  [FAIL] embeddings: bad response"; fail=1; }
+elif [ "${emb_code}" = "429" ]; then
+    echo "  [busy] embedding-model is serving another request (HTTP 429 after ${attempt} tries)"
+    echo "         the lane is alive and rate limiting - not a failure; re-run to measure it"
+else
+    echo "  [FAIL] embeddings (HTTP ${emb_code}): $(cat "${emb_err}" 2>/dev/null | head -n 2 | tr '\n' ' ')"
+    fail=1
 fi
+rm -f "${emb_err}"
 
 echo "vision"
 if curl -fsS --max-time 300 "${ROUTER}/v1/chat/completions" -H 'Content-Type: application/json' \

@@ -146,6 +146,30 @@ def the_buffered_body_loses_the_citation_markers():
 
 
 @case
+def a_control_token_never_reaches_the_client():
+    # Measured on the board, 8 Dec 2026: a `reason` turn at a 32-token thinking
+    # budget left a template tag in `content`. The prose is untouched; only the
+    # control-token shape goes, in the buffered message and in each streamed
+    # delta (a token is one delta, so a per-delta strip is enough).
+    body = _completion(content="A Trento.<|im_end|>")
+    body["choices"][0]["message"]["reasoning_content"] = "<|start_of_thought|>ci penso"
+    raw = json.dumps(body).encode()
+    out = json.loads(R.Handler._strip_answer_ids(raw))
+    assert out["choices"][0]["message"]["content"] == "A Trento.", out
+    assert out["choices"][0]["message"]["reasoning_content"] == "ci penso", out
+    # Prose that happens to contain markup is not a control token.
+    assert R.strip_template_tokens("a < b e <div>x</div> <|") == "a < b e <div>x</div> <|"
+    assert R.strip_template_tokens("ok</|end_of_sentence|>") == "ok"
+    # The same rule on a streamed delta.
+    h = _bare_handler()
+    event = {"choices": [{"delta": {"content": "fatto.<|im_end|>"}}]}
+    assert h._clean_deltas(event) is True
+    assert event["choices"][0]["delta"]["content"] == "fatto."
+    clean = {"choices": [{"delta": {"content": "tutto bene"}}]}
+    assert h._clean_deltas(clean) is False
+
+
+@case
 def a_model_id_never_becomes_the_route_header():
     # Measured on the board, 8 Dec 2026: `model: chat` answered `X-Route: chat`,
     # `model: rag` `X-Route: rag`, `model: embedding-model` (on a chat turn)
@@ -697,6 +721,85 @@ def a_handler_that_raises_answers_with_a_status():
     with _log_capture():
         h._guarded(lambda: (_ for _ in ()).throw(RuntimeError("later")))
     assert b"HTTP/1.1 500" in h.wfile.getvalue(), h.wfile.getvalue()[-80:]
+
+
+@case
+def a_hung_up_client_stops_the_generation():
+    # The verified path buffers the whole body before answering, so before this
+    # the client's FIN was noticed only by the write after the model finished:
+    # an abandoned `reason` turn held the single `rag` slot for minutes (board,
+    # 8 Dec 2026). `_read_buffered` polls the client socket and shuts the
+    # upstream down the moment it can no longer deliver the answer.
+    import socket
+    import time
+
+    h = _bare_handler()
+    c_router, c_peer = socket.socketpair()
+    h.connection = c_router
+    c_peer.close()                      # the client hung up
+
+    u_router, u_peer = socket.socketpair()
+
+    class _Conn:
+        sock = u_router
+        closed = False
+
+        def close(self):
+            self.closed = True
+            try:
+                u_router.close()
+            except OSError:
+                pass
+
+    class _Resp:
+        """An upstream that never answers: exactly the case that used to hang."""
+
+        def read(self):
+            return u_router.recv(65536)
+
+    conn = _Conn()
+    started = time.time()
+    try:
+        out = h._read_buffered(_Resp(), conn)
+    finally:
+        u_peer.close()
+        c_router.close()
+    elapsed = time.time() - started
+    assert out is None, "a hung-up client still produced a body"
+    assert conn.closed, "the upstream socket was left open"
+    assert elapsed < 5, "the watchdog took %.1fs to notice" % elapsed
+
+
+@case
+def a_waiting_client_still_gets_the_whole_body():
+    import socket
+
+    h = _bare_handler()
+    c_router, c_peer = socket.socketpair()
+    h.connection = c_router
+    u_router, u_peer = socket.socketpair()
+
+    class _Conn:
+        sock = u_router
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    class _Resp:
+        def read(self):
+            return b'{"choices": []}'
+
+    conn = _Conn()
+    try:
+        out = h._read_buffered(_Resp(), conn)
+    finally:
+        c_peer.close()
+        c_router.close()
+        u_router.close()
+        u_peer.close()
+    assert out == b'{"choices": []}', out
+    assert not conn.closed, "a waiting client's upstream was closed"
 
 
 def main() -> int:

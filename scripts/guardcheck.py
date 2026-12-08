@@ -49,6 +49,8 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
+import urllib.error
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "router"))
 
@@ -713,6 +715,38 @@ A_CHATTY_THREAD_THEN_A_FOLLOWUP = {"model": "auto", "messages": [
 ]}
 
 
+# The other half of the same mistake: a code block or a design word *anywhere in
+# the thread* promoted every later sentence to the thinking tier. Measured on the
+# board, 8 Dec 2026: "grazie mille, chiarissimo" after a Python block reached
+# `reason`/code and "grazie, molto chiaro" after "spiega passo per passo
+# l'architettura" reached `reason`/reasoning — minutes on a six-word thank-you.
+# A live thread keeps its tier through the sticky route, not through this rule.
+_CODE_THREAD_THEN_A_THANKS = {"model": "auto", "messages": [
+    {"role": "user", "content": "puoi spiegarmi questo codice?"},
+    {"role": "assistant", "content": "Certo:\n```python\nfor i in range(10):\n    print(i)\n```\nStampa i numeri da 0 a 9."},
+    {"role": "user", "content": "grazie mille, chiarissimo"},
+]}
+_REASON_THREAD_THEN_A_THANKS = {"model": "auto", "messages": [
+    {"role": "user", "content": "spiega passo per passo l'architettura del protocollo TCP"},
+    {"role": "assistant", "content": "Il protocollo TCP separa i ruoli in quattro livelli e "
+                                     "il trade-off principale è fra affidabilità e latenza."},
+    {"role": "user", "content": "grazie, molto chiaro"},
+]}
+# The positive controls: the tier is still chosen when the *turn* is the job.
+_CODE_TURN = {"model": "auto", "messages": [
+    {"role": "user", "content": "Questo codice Python non compila, come mai?\n"
+                                "```python\nfor i in range(10)\n    print(i)\n```"}]}
+_STEP_BY_STEP_TURN = {"model": "auto", "messages": [
+    {"role": "user", "content": "Spiega passo per passo come funziona il protocollo TCP e "
+                                "perché il three-way handshake è necessario, con un esempio "
+                                "concreto di connessione."}]}
+
+
+def _cold_of(body: dict):
+    msgs = body["messages"]
+    return R._decide_cold(msgs, R.message_text(msgs), body)
+
+
 def decide_after(route: str, body: dict, ip: str):
     """`decide` for a body whose session already remembers `route`."""
     key = R.session_key({}, body, ip)
@@ -791,6 +825,66 @@ VERIFY_QUESTION = ("Rispondi solo in base ai risultati: chi conduceva La ruota "
 
 def _unity_embed(texts):
     return [[1.0, 0.0] for _ in texts]
+
+
+# The tool surface Open WebUI sends with the MCP proxy connected: two meta-tools
+# and four flat ones. The pair rule is about names, so the descriptions stay
+# irrelevant to every assertion below.
+PAIR_TOOLS = [{"type": "function", "function": {"name": name, "description": name}}
+              for name in ("mcp-tools-lite_find_tool", "mcp-tools-lite_run_tool",
+                           "mcp-tools-lite_web_search", "get_weather",
+                           "save_memory", "query_vector_db")]
+
+
+def _dead_embed(texts):
+    """The measured failure: the embedder times out, the ranking goes lexical."""
+    raise TimeoutError("timed out")
+
+
+def _busy_lane(attempts_busy):
+    """Stand in for llama-swap while a client holds the single embedding lane.
+
+    Measured on the board, 8 Dec 2026: a second request while the first is in
+    flight gets HTTP 429 `concurrency_limit` in 193 µs. After `attempts_busy`
+    refusals the lane is free and answers properly. Returns (stub, calls).
+    """
+    calls = []
+
+    def stub(path, payload=None, timeout=120.0):
+        calls.append(round(timeout, 1))
+        if len(calls) <= attempts_busy:
+            raise urllib.error.HTTPError(path, 429, "Too many requests", {}, None)
+        return {"data": [{"embedding": [0.0, 1.0]} for _ in payload["input"]]}
+    return stub, calls
+
+
+def _embed_through(stub, texts=("alpha", "beta")):
+    """One `R.embed` call with `stub` as the upstream; returns (result, calls)."""
+    saved = R.upstream_json
+    R.upstream_json = stub
+    R.clear_embed_cache()
+    started = time.time()
+    try:
+        out = R.embed(list(texts))
+        return out, round(time.time() - started, 2)
+    finally:
+        R.upstream_json = saved
+        R.clear_embed_cache()
+
+
+def _embed_rides_out_a_busy_lane():
+    stub, calls = _busy_lane(2)
+    out, elapsed = _embed_through(stub)
+    return len(out) == 2 and len(calls) == 3 and elapsed < 5, (len(out), calls, elapsed)
+
+
+def _embed_stops_after_two_retries():
+    stub, calls = _busy_lane(99)
+    try:
+        _embed_through(stub)
+        return False, "no error"
+    except urllib.error.HTTPError as exc:
+        return exc.code == 429 and len(calls) == 3, (exc.code, calls)
 
 
 def verify_accepts_question_number():
@@ -1472,6 +1566,59 @@ CASES = [
      lambda: R.decide(A_CHATTY_THREAD_THEN_A_QUESTION, {},
                       "192.0.2.63")[0] != "fast",
      True, "rules 5a/5b read the last user turn, not the whole history"),
+    ("a-code-thread-does-not-promote-a-thank-you",
+     lambda: _cold_of(_CODE_THREAD_THEN_A_THANKS)[0] != "reason",
+     True, "rules 2/3 read the turn: a Python block in the history is not a job"),
+    ("a-reasoning-thread-does-not-promote-a-thank-you",
+     lambda: _cold_of(_REASON_THREAD_THEN_A_THANKS)[0] != "reason",
+     True, "an 'architettura/trade-off' history is not a job either"),
+    ("a-code-turn-still-goes-to-reason",
+     lambda: _cold_of(_CODE_TURN)[:2] == ("reason", "code"),
+     True, "the tier is chosen when the turn itself is code"),
+    ("a-step-by-step-turn-still-goes-to-reason",
+     lambda: _cold_of(_STEP_BY_STEP_TURN)[:2] == ("reason", "reasoning"),
+     True, "and when the turn itself asks for a long explanation"),
+
+    # --- the meta-tool pair is never split ----------------------------------
+    # Measured on the board, 8 Dec 2026: the embedder timed out, `select_tools`
+    # ranked lexically, the forced schema was `find_tool` and the one companion
+    # slot went to a flat tool. The model asked `find_tool`, read the capability
+    # back, had no `run_tool` to call it with and answered in prose — three math
+    # cases of the MCP battery read 0/4 with numerically right answers.
+    ("metatool-pair-find-forces-run",
+     lambda: R.metatool_pair(PAIR_TOOLS, {"mcp-tools-lite_find_tool"})
+     == {"mcp-tools-lite_find_tool", "mcp-tools-lite_run_tool"},
+     True, "one half of the pair is not a surface"),
+    ("metatool-pair-run-forces-find",
+     lambda: R.metatool_pair(PAIR_TOOLS, {"mcp-tools-lite_run_tool"})
+     == {"mcp-tools-lite_find_tool", "mcp-tools-lite_run_tool"},
+     True, "a history that used run_tool keeps its discovery half"),
+    ("metatool-pair-leaves-flat-tools-alone",
+     lambda: R.metatool_pair(PAIR_TOOLS, {"get_weather"}) == {"get_weather"},
+     True, "no pair, no change"),
+    ("metatool-pair-survives-a-lexical-ranking",
+     lambda: {t["function"]["name"] for t in G.select_tools(
+         PAIR_TOOLS, "quanto fa 128 per 2", _dead_embed, 2,
+         R.metatool_pair(PAIR_TOOLS, {"mcp-tools-lite_find_tool"}))[0]}
+     == {"mcp-tools-lite_find_tool", "mcp-tools-lite_run_tool"},
+     True, "the measured failure: embedder down, pair still whole"),
+
+    # --- one embedding lane: busy is not broken ------------------------------
+    # Measured on the board, 8 Dec 2026: llama-swap answers a second request on
+    # the single embedding lane with 429 `concurrency_limit`, and a client's
+    # indexing job held that lane for minutes. The router's own measurements now
+    # retry a busy lane for under two seconds instead of falling straight to a
+    # lexical tool ranking and an unverified answer.
+    ("embed-deadline-follows-the-measured-prefill",
+     lambda: (round(R.embed_deadline(18838), 3), R.embed_deadline(100),
+              R.embed_deadline(10 ** 6)) == (47.095, 12.0, 90.0),
+     True, "18 838 chars of blurbs prefill in 35.2 s on the board"),
+    ("embed-rides-out-a-busy-lane",
+     lambda: _embed_rides_out_a_busy_lane()[0],
+     True, "two 429s then the vectors, still under five seconds"),
+    ("embed-stops-after-two-retries",
+     lambda: _embed_stops_after_two_retries()[0],
+     True, "a lane busy past the retries raises instead of hanging"),
 
     # --- the fixed refusal speaks the user's language ------------------------
     ("refusal-language-survives-a-name",

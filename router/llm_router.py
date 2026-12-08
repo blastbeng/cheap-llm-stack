@@ -77,6 +77,8 @@ import json
 import math
 import os
 import re
+import select
+import socket
 import socketserver
 import struct
 import sys
@@ -1147,6 +1149,32 @@ EMBED_CACHE_MAX = int(os.environ.get("ROUTER_EMBED_CACHE", "512"))
 _embed_cache: dict[str, list[float]] = {}
 _embed_lock = threading.Lock()
 
+# One embedder, one lane. llama-swap answers a second request while the first is
+# in flight with 429 `concurrency_limit` (measured on the board, 8 Dec 2026:
+# 193 µs, {"code": "concurrency_limit"}), and llama-server serialises embedding
+# requests even with `--parallel 2` (measured: three 2-token inputs sent during
+# one 3 200-token input all returned 200 after 258 s, not before it). So a
+# client indexing job and a router measurement cannot overlap — but a 429 is
+# instant, and the bulk request that caused it usually ends in seconds: a short
+# bounded retry turns the common collision into a success instead of a lexical
+# tool ranking and an `X-Verify: unavailable`.
+EMBED_BUSY_DELAYS = (0.3, 0.9)
+
+# The other half of the trade-off is the wait: when the measurement does get
+# through the gate, it sits behind whatever the lane is doing. The deadline is
+# therefore tied to what this lane has measured — 18 838 chars of schema blurbs
+# prefill in 35.2 s (board, 8 Dec 2026), i.e. ~535 chars/s — instead of a flat
+# 60 s that a starved turn paid in full before falling back anyway.
+EMBED_CHARS_PER_SEC = 400.0
+EMBED_DEADLINE_MIN = 12.0
+EMBED_DEADLINE_MAX = 90.0
+
+
+def embed_deadline(chars: int) -> float:
+    """Seconds an embedding of `chars` characters is allowed to take."""
+    return max(EMBED_DEADLINE_MIN,
+               min(EMBED_DEADLINE_MAX, chars / EMBED_CHARS_PER_SEC))
+
 
 def clear_embed_cache() -> None:
     """Drop the memoised vectors (tests; never needed by the running router)."""
@@ -1188,11 +1216,22 @@ def embed(texts: list[str], use_cache: bool = True) -> list[list[float]]:
         vectors = {}
     missing = [t for t in unique if t not in vectors]
     if missing:
-        out = upstream_json(
-            "/v1/embeddings",
-            {"model": "embedding-model", "input": missing, "encoding_format": "float"},
-            timeout=60,
-        )
+        payload = {"model": "embedding-model", "input": missing,
+                   "encoding_format": "float"}
+        deadline = embed_deadline(sum(len(t) for t in missing))
+        attempt = 0
+        while True:
+            try:
+                out = upstream_json("/v1/embeddings", payload, timeout=deadline)
+                break
+            except urllib.error.HTTPError as exc:
+                if exc.code not in (429, 503) or attempt >= len(EMBED_BUSY_DELAYS):
+                    raise
+                delay = EMBED_BUSY_DELAYS[attempt]
+                attempt += 1
+                log("embed: upstream busy (HTTP %d), retry %d in %.1fs"
+                    % (exc.code, attempt, delay))
+                time.sleep(delay)
         got = [d["embedding"] for d in out["data"]]
         if len(got) != len(missing):
             # Never pair a vector with the wrong text: the caller treats this as
@@ -2071,6 +2110,28 @@ def normalize_reasoning(body: dict) -> dict:
 # agnostic and harmless when the template does not use them.
 STOP_MARKERS = ("</|end_of_sentence|>", "</｜end▁of▁sentence>", "<|im_end|>")
 
+# A stop string cannot cover every control token: some of them close a template
+# block the model is *supposed* to write (a bare `<|end_of_thought|>` ends the
+# thought), so stopping on them would truncate a healthy turn instead of cleaning
+# a degenerate one. They are stripped at the boundary instead — in the buffered
+# body and in every streamed delta.
+#
+# Only the control-token shape is matched, never a bare `<...>`: an answer may
+# legitimately contain HTML, a comparison (`a < b`) or a generic. Measured on the
+# board, 8 Dec 2026: a `reason` turn at a 32-token thinking budget left a template
+# tag in `content`, and a user must never read `<|im_end|>` as part of an answer.
+TEMPLATE_TOKEN_RE = re.compile(r"</?[|｜][^|｜<>\n]{1,40}[|｜]?>")
+
+
+def strip_template_tokens(text: str) -> str:
+    """`text` without the template's control tokens (the prose is untouched)."""
+    if not isinstance(text, str) or "<" not in text:
+        return text
+    clean = TEMPLATE_TOKEN_RE.sub("", text)
+    if clean == text:
+        return text
+    return clean.strip()
+
 
 REFUSAL_MARKERS = ("cannot", "can not", "can't", "unable", "not able", "no evidence",
                    "non posso", "non è possibile", "non posso verificare", "impossibile",
@@ -2851,6 +2912,28 @@ def schemas_of(tools: list) -> dict:
     return out
 
 
+def metatool_pair(tools: list, names: set) -> set:
+    """`names`, plus the other half of the meta-tool pair when one half is in it.
+
+    `find_tool` discovers a capability and `run_tool` executes it: the surface
+    the router drives needs BOTH, and they are picked by the same short list.
+    Measured on the board, 8 Dec 2026: with the embedder timing out, the tool
+    ranking went lexical, the forced schema was `find_tool` and the single
+    companion slot went to a flat tool — the model asked `find_tool`, got the
+    capability back, had no `run_tool` to call it with, and answered in prose.
+    Three math cases of the MCP battery read 0/4 with numerically right answers.
+    One half of a pair is never a surface.
+    """
+    keep = set(names or ())
+    find = MT.suffix_name(tools, "find_tool")
+    run = MT.suffix_name(tools, "run_tool")
+    if find in keep and run:
+        keep.add(run)
+    if run in keep and find:
+        keep.add(find)
+    return keep
+
+
 def _base(name: str) -> str:
     """`mcp-tools-lite_web_search` -> `web_search` (the client prefix is arbitrary)."""
     low = name.lower()
@@ -3468,6 +3551,8 @@ def _decide_cold(msgs: list[dict], text: str, body: dict) -> tuple[str, str]:
     # HTTP, docker, tokens, "optimize"), so a length or vocabulary rule read from
     # `text` would fire on the wrapper instead of on the question.
     ask = last_user_text(msgs) or text
+    ask_low = (ask or "").lower().strip()
+    ask_words = len(ask_low.split())
 
     # 1. images
     if has_image(msgs):
@@ -3475,11 +3560,18 @@ def _decide_cold(msgs: list[dict], text: str, body: dict) -> tuple[str, str]:
             return "vision-docs", "image+ocr-hint"
         return "vision", "image"
 
-    # 2. code
-    if CODE_RE.search(text):
+    # 2. code — judged on the turn, like rules 5 and 6 below. `text` carries
+    # every earlier message, so a code block once posted kept promoting each
+    # later sentence to the thinking tier: measured on the board, 8 Dec 2026,
+    # "grazie mille, chiarissimo" in a thread that had a Python block left the
+    # 1.7B to think for 200+ tokens and took minutes. A live code thread does
+    # not need this rule to stay on `reason`: the sticky route already holds it
+    # for 30 minutes, and this branch only runs when there is no remembered
+    # route. The code to *answer about* is still in the prompt either way.
+    if CODE_RE.search(ask):
         # asking *about* a two-line snippet is a fine job for the tiny tier; asking
         # it to *write* code is not, no matter how short the sentence is.
-        tiny_ok = words < 12 and len(text) < 160 and not GENERATE_RE.search(text)
+        tiny_ok = ask_words < 12 and len(ask) < 160 and not GENERATE_RE.search(ask)
         return ("fast", "code-short") if tiny_ok else ("reason", "code")
 
     # 3. reasoning / design
@@ -3487,10 +3579,12 @@ def _decide_cold(msgs: list[dict], text: str, body: dict) -> tuple[str, str]:
     # protocollo TCP e perché il three-way handshake è necessario, con un esempio
     # concreto di connessione." is 24 words / 145 chars and fell through to the
     # default route, where the chat budget cut its thought and leaked it into content.
+    # The length is the turn's, not the thread's: on the concatenation it is true
+    # for every message after the first long one, so the threshold decided nothing.
     if (DEEP_ENABLED and REASON_RE.search(ask)
-            and (len(ask.split()) >= DEEP_MIN_WORDS or len(ask) > DEEP_MIN_CHARS)):
+            and (ask_words >= DEEP_MIN_WORDS or len(ask) > DEEP_MIN_CHARS)):
         return "deep", "reasoning-deep"
-    if REASON_RE.search(text) and (words > 18 or len(text) > 160):
+    if REASON_RE.search(ask) and (ask_words > 18 or len(ask) > 160):
         return "reason", "reasoning"
 
     # 4. schema-shaped extraction -> the 350M specialist (42 tok/s, on demand),
@@ -3527,10 +3621,7 @@ def _decide_cold(msgs: list[dict], text: str, body: dict) -> tuple[str, str]:
     # d'Europa?" reached step 5a through the greeting in the history and left
     # the 1.7B with a 16-token thought — 2359 tokens of self-correcting
     # monologue, 262 s, where the same question alone is `assistant` in 52 s.
-    # Code and reasoning keep reading `text`: a code block anywhere in the turn
-    # is still a code block.
-    ask_low = (ask or "").lower().strip()
-    ask_words = len(ask_low.split())
+    # (Rules 2 and 3 read `ask` for the same reason; see above.)
 
     # 5a. small talk: greetings, thanks, "are you there"
     if ask_words <= 10 and CHITCHAT_RE.search(ask_low) and not EXPLAIN_RE.search(ask):
@@ -4360,7 +4451,8 @@ class Handler(BaseHTTPRequestHandler):
                     # user turn it derails this chat template (0/5).
                     tools_all = body.get("tools") or []
                     if TOOLS_DYNAMIC:
-                        kept, _ = G.select_tools(tools_all, question, embed, 2, {forced})
+                        kept, _ = G.select_tools(tools_all, question, embed, 2,
+                                                 metatool_pair(tools_all, {forced}))
                     else:
                         kept = tools_all
                     # Order is not cosmetic: this template emits a call for the
@@ -4388,7 +4480,7 @@ class Handler(BaseHTTPRequestHandler):
                         body["stream"] = False
                         client_stream = True
                 elif TOOLS_DYNAMIC:
-                    used = tool_names_used(msgs)
+                    used = metatool_pair(body.get("tools") or [], tool_names_used(msgs))
                     kept, dropped = G.select_tools(body.get("tools") or [], question, embed,
                                                    TOOLS_MAX, used)
                     if dropped:
@@ -4458,6 +4550,69 @@ class Handler(BaseHTTPRequestHandler):
                                extra={"X-Verify": "refused"})
 
     # -- proxying --------------------------------------------------------------
+    # A verified turn buffers the whole upstream body before answering, so the
+    # only thing that used to notice a client hanging up was the write that came
+    # *after* the model had finished thinking. Measured on the board, 8 Dec 2026:
+    # an abandoned `reason` turn held the single `rag` slot for minutes and then
+    # failed to write to a socket closed seconds into it. The client's FIN is
+    # checked while the model works; a hang-up shuts the upstream socket down,
+    # and llama.cpp aborts the sequence when its client goes away.
+    CLIENT_POLL_SECONDS = 0.5
+
+    def _client_gone(self) -> bool:
+        """True when the client has closed its half of the connection.
+
+        HTTP/1.1 has one request in flight per connection, so after the request
+        has been read the only thing the client socket can carry is a FIN:
+        `MSG_PEEK` returning b"" is that FIN, and an empty `select` means the
+        client is still waiting.
+        """
+        sock = getattr(self, "connection", None)
+        if sock is None:
+            return True
+        try:
+            ready, _, _ = select.select([sock], [], [], 0)
+        except (OSError, ValueError):
+            return False
+        if not ready:
+            return False
+        try:
+            return sock.recv(1, socket.MSG_PEEK) == b""
+        except (OSError, ValueError):
+            return True
+
+    def _watch_client(self, conn, done: threading.Event, gone: threading.Event) -> None:
+        while not done.wait(self.CLIENT_POLL_SECONDS):
+            if not self._client_gone():
+                continue
+            gone.set()
+            # shutdown() wakes a recv blocked in another thread; close() alone
+            # does not interrupt it on Linux.
+            try:
+                if getattr(conn, "sock", None) is not None:
+                    conn.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            return
+
+    def _read_buffered(self, resp, conn):
+        """The whole upstream body, or None when the client hangs up first."""
+        done, gone = threading.Event(), threading.Event()
+        threading.Thread(target=self._watch_client, args=(conn, done, gone),
+                         daemon=True).start()
+        try:
+            data = resp.read()
+        except OSError:
+            if not gone.is_set():
+                raise
+            data = b""
+        finally:
+            done.set()
+        if gone.is_set():
+            conn.close()
+            return None
+        return data
+
     def _forward(self, raw: bytes, path: str, model: str, route: str, why: str, ms: float,
                  budget=None, allowed: set | None = None, verify_items=None,
                  question: str = "", client_stream: bool = False, schemas=None,
@@ -4515,8 +4670,15 @@ class Handler(BaseHTTPRequestHandler):
                 conn.close()
             return
 
-        data = resp.read()
+        data = self._read_buffered(resp, conn)
         conn.close()
+        if data is None:
+            # The client is gone: the answer has nowhere to go, and the slot is
+            # free again. No status, no body — the socket is already closed.
+            log("%s: client went away while the model was generating; "
+                "upstream closed" % self._public_model(path))
+            self.close_connection = True
+            return
         if post is not None and resp.status < 400:
             # A route-level reshape of the finished body (embeddings: honour
             # `dimensions`). Nothing has been written to the client yet, so a
@@ -4690,10 +4852,17 @@ class Handler(BaseHTTPRequestHandler):
             return data
         if not isinstance(content, str):
             return data
-        clean = strip_ids(content)
-        if clean == content:
+        changed = False
+        for key in ("content", "reasoning_content"):
+            value = message.get(key)
+            if not isinstance(value, str):
+                continue
+            clean = strip_template_tokens(strip_ids(value))
+            if clean != value:
+                message[key] = clean
+                changed = True
+        if not changed:
             return data
-        message["content"] = clean
         return json.dumps(payload, ensure_ascii=False).encode()
 
     @staticmethod
@@ -5577,6 +5746,8 @@ class Handler(BaseHTTPRequestHandler):
             if isinstance(event, dict) and "model" in event:
                 event["model"] = public
                 touched = True
+            if isinstance(event, dict):
+                touched = self._clean_deltas(event) or touched
             if sniffer is not None:
                 finish = self._track_calls(event, partial) or finish
                 touched = self._rewrite_event(event, sniffer) or touched
@@ -5622,6 +5793,28 @@ class Handler(BaseHTTPRequestHandler):
         event = {"choices": [{"index": 0, "delta": body,
                               "finish_reason": "tool_calls" if calls else None}]}
         return b"data: " + json.dumps(event, ensure_ascii=False).encode() + b"\n"
+
+    def _clean_deltas(self, event: dict) -> bool:
+        """Strip control tokens from one event's deltas; True if it changed.
+
+        A control token is one token in the vocabulary, so it arrives whole in
+        one delta and a per-delta strip is enough; the buffered path does the
+        same thing on the finished message (see `_strip_answer_ids`).
+        """
+        touched = False
+        for choice in event.get("choices") or []:
+            delta = choice.get("delta") if isinstance(choice, dict) else None
+            if not isinstance(delta, dict):
+                continue
+            for key in ("content", "reasoning_content"):
+                value = delta.get(key)
+                if not isinstance(value, str):
+                    continue
+                clean = strip_template_tokens(value)
+                if clean != value:
+                    delta[key] = clean
+                    touched = True
+        return touched
 
     def _rewrite_event(self, event: dict, sniffer: TextCallSniffer) -> bool:
         """Patch one SSE event in place; True when it must be re-serialised."""

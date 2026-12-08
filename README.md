@@ -713,6 +713,24 @@ dependency timed out) or 500 with the traceback in the journal — never a socke
 closed in silence, which is what `http.server` does with an exception on its
 own.
 
+The embedder is one lane, and a client can hold it. Measured on the board,
+8 Dec 2026: a second request while the first is in flight gets HTTP 429
+`concurrency_limit` in 193 µs, and llama-server serialises embedding requests
+even with `--parallel 2` (three 2-token inputs sent during one 3 200-token input
+all returned after 258 s), so the router cannot buy a second lane with a flag —
+and a second resident copy costs ~750 MB, which the 16 k core set plus `vision`
+does not have to spare. The router therefore retries a busy lane twice (0.3 s,
+0.9 s) before falling back, and bounds each measurement by what the lane has
+measured (`~535 chars/s`, 12–90 s) instead of a flat 60 s. `healthcheck.sh`
+reports a lane that stays busy as `[busy]`, not `[FAIL]`: a rate-limited
+embedder is evidence it works.
+
+A client that hangs up does not keep a slot busy. The verified path buffers the
+upstream body, so a disconnect used to be noticed only by the write *after* the
+model had finished: an abandoned `reason` turn held the single `rag` slot for
+minutes. The router polls the client socket while it waits and shuts the upstream
+down on the FIN — llama.cpp aborts the sequence when its client goes away.
+
 ---
 
 ## Test batteries
