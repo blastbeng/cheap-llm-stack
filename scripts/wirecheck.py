@@ -337,6 +337,42 @@ def a_long_summarisation_thinks_briefly():
 
 
 @case
+def warming_the_embedder_never_answers_from_the_cache():
+    # Invariant: the embedding model is resident. A llama-swap restart evicts
+    # every model, and the warm loop used to call embed(["warm"]), whose answer
+    # was memoised from the previous warm-up: the router logged "warm
+    # embedding-model in 0.0s" with the server not loaded (/running listed only
+    # the four text tiers), and the first real embedding request paid 4.95 s of
+    # model load (measured on the board, 8 Dec 2026).
+    calls = []
+    real = R.upstream_json
+
+    def fake(path, body, timeout=60):
+        calls.append((path, body))
+        return {"data": [{"embedding": [0.0, 1.0, 0.0, 1.0]} for _ in body["input"]]}
+
+    R.upstream_json = fake
+    try:
+        R.clear_embed_cache()
+        R.embed(["warm"])
+        seen = len(calls)
+        assert seen == 1, calls
+        R.embed(["warm"])                     # cached: no request, by design
+        assert len(calls) == seen, calls
+        assert R.warm_model("embedding-model") is True
+        assert len(calls) == seen + 1, calls  # the warm-up reached the wire
+        assert calls[-1][0] == "/v1/embeddings", calls[-1]
+        assert calls[-1][1]["input"] == ["warm"], calls[-1]
+        # The warm-up does not poison the cache either: a later cached call for
+        # the same text is still a hit on what the real request stored.
+        assert R.embed(["warm"]) == [[0.0, 1.0, 0.0, 1.0]]
+        assert len(calls) == seen + 1, calls
+    finally:
+        R.upstream_json = real
+        R.clear_embed_cache()
+
+
+@case
 def the_answer_turn_keeps_its_own_budget():
     # A tool turn is two jobs: the call needs 96 tokens of thought, the answer
     # written from the result needs 256 or it stops with nothing left to say

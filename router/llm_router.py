@@ -1153,7 +1153,16 @@ def clear_embed_cache() -> None:
         _embed_cache.clear()
 
 
-def embed(texts: list[str]) -> list[list[float]]:
+def embed(texts: list[str], use_cache: bool = True) -> list[list[float]]:
+    """Vectors for `texts`, memoised unless `use_cache` is False.
+
+    `use_cache=False` is what the warm loop needs: a llama-swap restart evicts
+    every model, and "warm" is already in the cache from the previous warm-up,
+    so the cached path answered without ever touching the server. Measured on
+    the board, 8 Dec 2026: after `systemctl restart llama-swap` the router
+    logged `warm embedding-model in 0.0s` while `/running` listed only the four
+    text tiers, and the first real embedding request paid 4.95 s of model load.
+    """
     window = BUDGET.CTX.get("embedding-model", BUDGET.CONTEXT_DEFAULT)
     target = window - BUDGET.SAFETY
     fitted = []
@@ -1171,8 +1180,11 @@ def embed(texts: list[str]) -> list[list[float]]:
         log("embed: %d char(s) fitted to the %d-token window (%d text(s))"
             % (cut, window, len(texts)))
     unique = list(dict.fromkeys(fitted))
-    with _embed_lock:
-        vectors = {t: _embed_cache[t] for t in unique if t in _embed_cache}
+    if use_cache:
+        with _embed_lock:
+            vectors = {t: _embed_cache[t] for t in unique if t in _embed_cache}
+    else:
+        vectors = {}
     missing = [t for t in unique if t not in vectors]
     if missing:
         out = upstream_json(
@@ -1187,7 +1199,7 @@ def embed(texts: list[str]) -> list[list[float]]:
             raise RuntimeError("embedding model returned %d vector(s) for %d input(s)"
                                % (len(got), len(missing)))
         vectors.update(zip(missing, got))
-        if EMBED_CACHE_MAX > 0:
+        if use_cache and EMBED_CACHE_MAX > 0:
             with _embed_lock:
                 for t in missing:
                     _embed_cache[t] = vectors[t]
@@ -1370,7 +1382,10 @@ def warm_model(model: str) -> bool:
     t0 = time.time()
     try:
         if model.startswith("embedding"):
-            embed(["warm"])
+            # Never through the cache: "warm" is memoised from the previous
+            # warm-up, so the cached path answers with the model still unloaded
+            # and the first real request pays the load (see embed()).
+            embed(["warm"], use_cache=False)
         else:
             upstream_json("/v1/chat/completions",
                           {"model": model,
