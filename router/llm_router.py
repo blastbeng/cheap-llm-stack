@@ -3426,6 +3426,22 @@ def decide(body: dict, headers, client_ip: str) -> tuple[str, str]:
                 sticky_put(key, route)
                 return route, reason
             return sticky, "sticky-" + reason
+        # `reason` keeps its tier but not its *reason*: a swap would throw away
+        # the thread's prompt cache and change the conversation's voice, yet the
+        # thinking budget is sized by the routing reason and a bare "sticky"
+        # carries no difficulty. Measured on the board, 8 Dec 2026: in a session
+        # already on `reason`, "Scrivi i primi 5 numeri primi separati da
+        # virgola." took 27.2 s under the plain sticky label (the 256-token
+        # thought of the tier), against 9.9 s when the same question was
+        # classified `llm:math/low` on a cold turn. Re-running the cold rules on
+        # a turn that is *not* a continuation costs one cached classifier call
+        # and no model swap; when the cold rules still say `reason` (a code
+        # block, a "spiega passo per passo"), the tier and its reason both stay,
+        # and when they say something else the session keeps its tier anyway.
+        if sticky == "reason" and not POLICY.is_continuation(ask):
+            route, reason = _decide_cold(msgs, text, body)
+            if route == "reason":
+                return "reason", reason
         return sticky, "sticky"
 
     route, reason = _decide_cold(msgs, text, body)

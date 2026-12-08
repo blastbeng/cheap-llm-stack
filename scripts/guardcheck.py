@@ -712,6 +712,17 @@ A_CHATTY_THREAD_THEN_A_FOLLOWUP = {"model": "auto", "messages": [
     {"role": "user", "content": "E come stai?"},
 ]}
 
+# The same chat, but the last turn is a *new* reasoning question: a session left
+# on `reason` must keep the tier and re-read the reason, so the thinking budget
+# follows this turn's difficulty instead of the bare "sticky" label.
+A_REASON_THREAD_THEN_A_NEW_QUESTION = {"model": "auto", "messages": [
+    {"role": "user", "content": "ciao!"},
+    {"role": "assistant", "content": "Ciao! Come posso aiutarti oggi?"},
+    {"role": "user", "content": "Spiega passo per passo come funziona il protocollo "
+                                "TCP e perché il three-way handshake è necessario in "
+                                "una rete affidabile."},
+]}
+
 
 def decide_after(route: str, body: dict, ip: str):
     """`decide` for a body whose session already remembers `route`."""
@@ -1459,6 +1470,15 @@ CASES = [
      True, "an unidentified language leaves the frame untouched"),
 
     # --- the tier belongs to the turn, not to the session --------------------
+    ("sticky-reason-resizes-the-thought",
+     lambda: decide_after("reason", A_REASON_THREAD_THEN_A_NEW_QUESTION,
+                          "192.0.2.64")[:2] == ("reason", "reasoning"),
+     True, "a new question on a `reason` session keeps the tier but re-reads its reason"),
+    ("sticky-reason-holds-a-followup",
+     lambda: decide_after("reason", A_CHATTY_THREAD_THEN_A_FOLLOWUP,
+                          "192.0.2.65")[:2] == ("reason", "sticky")
+     and True,
+     True, "an elliptical follow-up keeps the plain sticky label"),
     ("sticky-fast-releases-a-new-question",
      lambda: decide_after("fast", A_CHATTY_THREAD_THEN_A_QUESTION,
                           "192.0.2.61")[0] != "fast",
