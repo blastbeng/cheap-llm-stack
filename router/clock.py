@@ -64,6 +64,48 @@ _OFFSET_WORDS = (
     (re.compile(r"\bdomani\b", re.I), 1),
     (re.compile(r"\btomorrow\b", re.I), 1),
 )
+# The clock also knows the time of day, and it must be the one that answers it.
+# Measured on the board, 8 Dec 2026: `Che ore sono?` reached the chat tier, which
+# answered `Ora sono le 14:32` twice out of two runs while the machine's own clock
+# read 07:5x -- a fabricated value, and the same value in both runs because the
+# prompt cache made the model confident. A time is machine state, exactly like the
+# date (invariant 4 is about not inventing facts, not about refusing to read the
+# clock), so it is answered here in 0 ms.
+_IT_TIME_ASK = re.compile(
+    r"\bche\s+or[ae]\s+(?:è|e'|sono|fa|abbiamo)\b"
+    r"|\bche\s+or[ae]\b"
+    r"|\bmi\s+dici\s+l'?ora\b"
+    r"|\b(?:ora|orario)\s+(?:attuale|esatt[ao]|corrente)\b",
+    re.I,
+)
+_EN_TIME_ASK = re.compile(
+    r"\bwhat(?:'s|\s+is)?\s+the\s+time\b"
+    r"|\bwhat\s+time\s+is\s+it\b"
+    r"|\bcurrent\s+time\b|\bexact\s+time\b|\btime\s+right\s+now\b",
+    re.I,
+)
+# `A che ora chiude il supermercato?` contains the ask phrase and is not a clock
+# question: a schedule verb or a named place/zone makes it a question about the
+# world, which the model or a tool answers. The word bound keeps it short, so a
+# long prompt that mentions the time is not answered with one sentence.
+_CLOCK_VERB_RE = re.compile(
+    r"\b(?:chiude|chiudono|chiudi|apre|aprono|apri|parte|partono|parti|arriva|"
+    r"arrivano|inizia|iniziano|finisce|finiscono|svegli\w*|open|opens|opened|"
+    r"close|closes|closed|start|starts|leave|leaves|arrive|arrives|wake)\b",
+    re.I,
+)
+_OTHER_ZONE_RE = re.compile(
+    r"\b(?:a|ad|in|at|of)\s+[A-ZÀ-Ý][\w'’]+"
+    r"|\b(?:UTC|GMT|CET|CEST|CET|EST|PST|MST|fuso\s+orario|time\s*zone)\b"
+    r"|\b[+-]\d{1,2}(?::\d{2})?\b",
+    re.I,
+)
+# "solo l'ora (HH:MM)" asks for a value, not a sentence.
+_HM_RE = re.compile(
+    r"\bHH:MM\b|\bsolo\s+l'?ora\b|\bonly\s+the\s+time\b|\bformato\s+24\s*h\b",
+    re.I,
+)
+
 # A turn whose answer depends on the current date, even when the question is not
 # "what day is it": the date goes into the prompt as a system line.
 _TIME_RE = re.compile(
@@ -102,10 +144,26 @@ def is_day_question(question: str) -> bool:
     return bool(_IT_ASK.search(question or "") or _EN_ASK.search(question or ""))
 
 
+def is_clock_question(question: str) -> bool:
+    """True when the question asks for the current time and nothing else.
+
+    `A che ora chiude il supermercato?` asks *when*, not *what time is it*: a
+    schedule verb, a named place or an explicit zone sends the turn back to the
+    normal route, because the board's clock is the answer only to its own now.
+    """
+    q = question or ""
+    if not (_IT_TIME_ASK.search(q) or _EN_TIME_ASK.search(q)):
+        return False
+    if _CLOCK_VERB_RE.search(q) or _OTHER_ZONE_RE.search(q):
+        return False
+    return len(q.split()) <= 8
+
+
 def _language(question: str, language: str) -> str:
     if language:
         return "it" if language.strip().lower().startswith("it") else "en"
-    it, en = bool(_IT_ASK.search(question)), bool(_EN_ASK.search(question))
+    it = bool(_IT_ASK.search(question) or _IT_TIME_ASK.search(question))
+    en = bool(_EN_ASK.search(question) or _EN_TIME_ASK.search(question))
     if it and not en:
         return "it"
     if en and not it:
@@ -132,9 +190,21 @@ def answer(question: str, at: datetime | None = None, language: str = "") -> str
     normal route.
     """
     q = question or ""
-    if not is_day_question(q):
+    day_ask = is_day_question(q)
+    if not day_ask and not is_clock_question(q):
         return None
     at = at or now()
+    if not day_ask:
+        if _HM_RE.search(q):
+            return at.strftime("%H:%M")
+        zone = _tz_suffix(at)
+        if _language(q, language) == "it":
+            return "Sono le %s (%s) di %s %d %s %d." % (
+                at.strftime("%H:%M"), zone, _WEEKDAY_IT[at.weekday()], at.day,
+                _MONTH_IT[at.month - 1], at.year)
+        return "It is %s (%s) on %s, %d %s %d." % (
+            at.strftime("%H:%M"), zone, _WEEKDAY_EN[at.weekday()], at.day,
+            _MONTH_EN[at.month - 1], at.year)
     delta = 0
     for pattern, offset in _OFFSET_WORDS:
         if pattern.search(q):

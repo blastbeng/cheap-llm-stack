@@ -75,6 +75,34 @@ def the_calendar_wraps_and_handles_a_leap_day():
 
 
 @case
+def the_time_of_day_is_answered_from_the_clock():
+    # Measured on the board, 8 Dec 2026: `Che ore sono?` reached the chat tier and
+    # answered `Ora sono le 14:32` in two runs out of two while the machine's clock
+    # read 07:5x. A time is machine state, like the date.
+    assert _answer("Che ore sono?") == (
+        "Sono le 16:26 (UTC+01:00) di lunedì 7 dicembre 2026.")
+    assert _answer("che ora è?") == (
+        "Sono le 16:26 (UTC+01:00) di lunedì 7 dicembre 2026.")
+    assert _answer("What time is it?") == (
+        "It is 16:26 (UTC+01:00) on Monday, 7 December 2026.")
+    assert _answer("Che ore sono adesso?") == (
+        "Sono le 16:26 (UTC+01:00) di lunedì 7 dicembre 2026.")
+    # A client that asks for the value gets the value.
+    assert _answer("Dammi l'ora esatta (HH:MM).") == "16:26"
+
+
+@case
+def a_schedule_or_another_zone_is_not_the_board_clock():
+    # "A che ora chiude?" asks *when*, not *what time is it*; another place or an
+    # explicit zone is not the board's own now. Those turns keep the normal route.
+    assert _answer("A che ora chiude il supermercato?") is None
+    assert _answer("Che ore sono a New York?") is None
+    assert _answer("che ore sono in UTC?") is None
+    assert _answer("What time is it in Tokyo?") is None
+    assert not C.is_clock_question("A che ora parte il treno per Roma?")
+
+
+@case
 def a_non_calendar_question_is_not_answered():
     assert _answer("Cosa è successo oggi?") is None
     assert _answer("Quanti giorni mancano a Natale 2026?") is None
