@@ -111,6 +111,19 @@ Environment=ROUTER_SYNTH_TEMPERATURE=0
 # tool runs on the MCP server the client is connected to. 0 disables.
 Environment=ROUTER_METATOOLS=1
 Environment=ROUTER_META_ARGS_MODEL=rag
+# Arithmetic over tool results (`router/calc.py`). A quantity question whose
+# evidence states a relation in words -- "la galleria è lunga 128 metri; il
+# doppio è la lunghezza della gemella", then "il corridoio è lungo quanto la
+# gemella" -- is computed in Python and enters the ledger as `calculation
+# result: 256`. Every 1.7B reads the two snippets correctly and quotes both:
+# the reading was never the problem, the multiplication was, and it is the one
+# grounded battery item that stayed red after every prompt fix. The expression
+# is derived deterministically for the relations the module knows (`il doppio`,
+# `la metà`, `il triplo`, `il quadruplo`, `N volte`, a percentage) and compiled
+# by `chat` otherwise; an operand that is not in the evidence is rejected, so a
+# number can only be reported with a record that proves it. 0 disables.
+Environment=ROUTER_CALC=1
+Environment=ROUTER_CALC_MODEL=chat
 # Unknown tool names the model emits ("research" for web_search) are remapped
 # when the arguments fit a real schema, dropped otherwise; a `Tool X not found`
 # reply is removed from the history instead of being summarised.

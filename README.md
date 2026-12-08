@@ -193,7 +193,12 @@ model is not asked to remember facts; it is asked to read the evidence in front 
    model was trained on — instead of forwarding the raw tool JSON.
 9. **Synthesis** — `rag` with thinking disabled, temperature 0.2, min 400 tokens,
    one citation per factual sentence. When the ledger holds a `calculation result`
-   line, the prompt says that line *is* the requested quantity.
+   line, the prompt says that line *is* the requested quantity. That line is
+   computed by `router/calc.py`, never by a model: a relation the evidence states
+   in words (`il doppio`, `la metà`, `il triplo`, `N volte`, a percentage) becomes
+   an expression directly, anything else is compiled by `chat` and validated — an
+   operand that is not in the evidence, a bare result, an unsupported operator or
+   two competing relations are all rejected, and the turn answers as before.
 10. **Verification** — `router/grounding.py` splits the answer into claims and checks
    each one against the ledger: embedding similarity to its best evidence sentence
    (or to the whole ledger), every number present, most proper nouns present, and —
@@ -489,7 +494,7 @@ Board: Orange Pi Zero 3W, kernel 6.18, llama.cpp 1.1.0 (`-fa on`, KV `q8_0`,
 |---|---|---|---|
 | tool calling, 9-case battery | `tools` | **9/9** (one argument warning: collection name typo) | 4.3–23 s/case |
 | MCP end to end, 4-case battery | `tools`→`synth` | **4/4** (`find_tool`→`run_tool`→answer, incl. 128×2 via SymPy) | 25–60 s/case |
-| grounded answers, 7-case battery | `synth` | **6/7** | 9–85 s/call |
+| grounded answers, 7-case battery | `synth` | **7/7** | 4–29 s/call |
 | named entity, no tools | `assistant` | refusal in the question's language (fixed sentence when the model mixes) | 7.3 s median, 12.6 s worst |
 | capability question | `assistant` | answer built from the connected surface | **0 ms** |
 | calendar question | `assistant` | the board date in it/en (`2026-12-07`), no model call | **0 ms** (3 ms median, 26 ms worst) |
@@ -500,10 +505,12 @@ Board: Orange Pi Zero 3W, kernel 6.18, llama.cpp 1.1.0 (`-fa on`, KV `q8_0`,
 
 Full 9-case tool battery: `telegram`, `web`, `mem`, `vec`, `wx`, `multi`, `none`,
 `synth`, `synthweb`. The 7-case grounded battery is `gs-grounded`, `gap`,
-`conflict`, `middle`, `multihop`, `verbatim`, `length`: only `multihop` fails, and
-only because that battery is a **single turn** — with no MCP surface there is no
-`math_eval` to call. The same fixture, played through a real client, is
-`mcpcheck.py math_evidence` and passes.
+`conflict`, `middle`, `multihop`, `verbatim`, `length`: **7/7** on 8 Dec 2026, on
+two runs. `multihop` (128 × 2 over two snippets) was the last red one and it was
+never a language problem: every model of this size reads both snippets and quotes
+both. `router/calc.py` computes the quantity from the stated relation and puts it
+in the ledger as `calculation result: 256`, so the answer turn reports a number it
+has a record for — 15 s and a repair turn before, 3.5 s and no repair after.
 
 Cold load with the page cache warm: 4–10 s per model. From a cold microSD: 20–90 s.
 
@@ -526,6 +533,7 @@ scripts/wirecheck.py                                    # SSE finish/usage contr
 scripts/jsoncheck.py                                    # response_format contract (offline)
 scripts/policycheck.py                                  # tool-surface intent gate (offline)
 scripts/clockcheck.py                                   # calendar answers (offline, frozen clock)
+scripts/calccheck.py                                    # arithmetic over evidence (offline)
 benchmark.sh --all
 ```
 
@@ -590,11 +598,14 @@ not to offer a tool surface to a prompt the text already answers.
   expressed with a synonym outside that lexicon, or spread over two sentences, is
   still invisible. A trained entailment checker (MiniCheck / HHEM) remains the next
   step and needs ONNX + tokenizers on aarch64.
-- **Arithmetic needs the MCP surface.** `128 × 2 = 256` is never computed by a model
-  here: the router discovers `math_eval`, has the RAG model write the expression and
-  emits the `run_tool` call, so SymPy computes it. That requires the client to expose
-  `find_tool`/`run_tool` (or `math_*` directly). A single-turn API call with no MCP
-  surface still cannot compute, and says so instead of guessing.
+- **Arithmetic is computed, but only what the evidence proves.** `128 × 2 = 256` is
+  never computed by a model: an explicit calculation goes to `math_eval` on the MCP
+  server, and a quantity the evidence states as a relation is evaluated by
+  `router/calc.py` and enters the ledger as a record. The grammar is a closed
+  whitelist, an operand must appear in the evidence (or be a plain multiplier), and
+  the router abstains when two records state a relation — which is a reading, not
+  arithmetic. A chain spread over three sentences that no relation word names still
+  depends on the model's own reading.
 - **No NPU.** The A733 has a 3 TOPS NPU, but there is no driver in this kernel
   (`dmesg` is silent) and the mainline work covers the GPU, not the NPU.
 - **No vLLM/SGLang.** They need AVX/GPU; llama.cpp is the right runtime here.
@@ -636,6 +647,7 @@ router/extract.py         price / depth / class extraction, product records
 router/files.py           shared-filesystem contract (client path -> /tmp, staging)
 router/budget.py          deterministic prompt budget (fits the body to the window)
 router/clock.py           board clock as evidence (date answer, relative-time context)
+router/calc.py            arithmetic over evidence (relation -> [S#] record)
 systemd/                  llama-swap, llm-router, update timer, earlyoom args
 scripts/toolcheck.py      9-case tool-calling battery
 scripts/factcheck.py      memory + grounded factuality battery

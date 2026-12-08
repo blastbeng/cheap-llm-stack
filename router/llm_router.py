@@ -85,6 +85,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import budget as BUDGET
+import calc as CALC
 import clock as CLOCK
 import files as FILES
 import grounding as G
@@ -379,6 +380,16 @@ METATOOLS = os.environ.get("ROUTER_METATOOLS", "1") == "1"
 # LFM2-Tool answers in prose. It is the same model the synth turn uses.
 META_ARGS_MODEL = os.environ.get("ROUTER_META_ARGS_MODEL", "rag")
 META_ARGS_TOKENS = int(os.environ.get("ROUTER_META_ARGS_TOKENS", "200"))
+# Arithmetic over tool results (`router/calc.py`): the quantity a question asks
+# for and the evidence states as a relation ("il doppio è la lunghezza della
+# gemella") is computed here and enters the ledger as `calculation result: 256`,
+# so the synthesis turn reports a number it has evidence for instead of quoting
+# the inputs. This is the `multihop` case, the one grounded battery item a 1.7B
+# kept failing after every prompt fix: the reading was right, the multiplication
+# was not. CALC.MODEL compiles an expression only for relations the module
+# cannot derive itself (`chat` is core/persistent, so that hop is warm).
+# 0 disables.
+CALC_MODEL = CALC.MODEL
 # Unknown tool names emitted by the model are remapped onto a real schema when
 # the arguments fit, and dropped otherwise (a client answers "Tool X not found"
 # and the whole turn dies). 0 disables.
@@ -3465,6 +3476,8 @@ class Handler(BaseHTTPRequestHandler):
                 body["temperature"] = 0
             if GROUNDING and route in ("synth", "tools", "assistant", "reason", "rag"):
                 items = G.evidence_items(msgs, skip_ids=meta_ids)[:GROUNDING_MAX_ITEMS]
+                if route == "synth" and items and CALC.ENABLED:
+                    items = self._computed_items(question, items)
             if route in ("assistant", "reason") and GROUNDING and why != "task" \
                     and not items and not has_tools(body):
                 # No tool surface and no evidence: this is the closed-book case that
@@ -3502,11 +3515,19 @@ class Handler(BaseHTTPRequestHandler):
                 computed = [i for i in items if str(i.get("text", "")).startswith(
                     "calculation result")]
                 computed_rule = ""
+                computed_hint = ""
                 if computed:
+                    # The rule lives in the system prompt and a 1.7B with thinking
+                    # off does not reliably read it (measured: the computed item in
+                    # the ledger, the answer still quoting both snippets). The same
+                    # sentence after the question is what the model follows.
                     computed_rule = (" The context contains a calculation result "
                                      "([%s]): the requested quantity IS that number, "
                                      "report it as the answer and cite it."
                                      % computed[-1]["id"])
+                    computed_hint = ("\n\nAnswer in one sentence: state the quantity "
+                                     "the question asks for, taken from the calculation "
+                                     "result [%s], and cite it." % computed[-1]["id"])
                 body["messages"] = [
                     {"role": "system", "content": (
                         "Answer ONLY from the context provided. Every sentence that "
@@ -3519,7 +3540,8 @@ class Handler(BaseHTTPRequestHandler):
                         "the context. Answer in the language of the question.") + computed_rule},
                     {"role": "user", "content": (
                         "Use the following context to answer the question.\n\n"
-                        "%s\n\nQuestion: %s%s" % (G.evidence_block(items), question, follow))},
+                        "%s\n\nQuestion: %s%s%s" % (G.evidence_block(items), question,
+                                                    follow, computed_hint))},
                 ]
                 # Buffer the answer so the verifier can act on it; the client still
                 # gets SSE (see _forward) if that is what it asked for.
@@ -4383,6 +4405,48 @@ class Handler(BaseHTTPRequestHandler):
                         stream: bool, t0: float, tools: list | None = None):
         return self._emit_tool_calls(route, why, [{"name": name, "args": args}],
                                      stream, t0, tools)
+
+    def _computed_items(self, question: str, items: list) -> list:
+        """Add the arithmetic the evidence implies as one more `[S#]` record.
+
+        Measured on the board: `multihop` (128 x 2 over two snippets) is the one
+        grounded case a 1.7B misses, and it misses it on every model of this
+        size — the snippets are read correctly and both are quoted, the product
+        is never written. So the product is computed here (Python is exact) and
+        enters the ledger like a tool result, and the answer turn reports a
+        number it can cite. `router/calc.py` owns the grammar and the premise
+        check: an operand that is not in the evidence is rejected, never
+        estimated.
+        """
+        if any(str(i.get("text", "")).startswith("calculation result") for i in items):
+            return items
+        evidence = G.evidence_block(items)
+        if not MT.evidence_query(question, evidence):
+            return items
+        expr = CALC.relation_expr(evidence)
+        if not expr:
+            expr = CALC.expr_from(self._calc_reply(question, evidence) or "")
+        item = CALC.item(expr, evidence)
+        if not item:
+            log("calc: no expression the evidence proves (%r)" % (expr or ""))
+            return items
+        item["id"] = "S%d" % (len(items) + 1)
+        log("calc: %s -> %s" % (expr, item["text"]))
+        return items + [item]
+
+    def _calc_reply(self, question: str, evidence: str) -> str:
+        """One short hop: the model writes the expression, it never computes it."""
+        try:
+            payload = upstream_json("/v1/chat/completions", {
+                "model": CALC_MODEL,
+                "messages": CALC.compile_prompt(question, evidence),
+                "temperature": 0.0, "max_tokens": 64, "stream": False,
+                "reasoning_budget_tokens": 0,
+                "chat_template_kwargs": {"enable_thinking": False}}, timeout=120)
+            return payload["choices"][0]["message"].get("content") or ""
+        except Exception as exc:
+            log("calc: compiler unavailable (%s)" % exc)
+            return ""
 
     def _synth_ledger(self, items: list, question: str, stream: bool, t0: float,
                       why: str, system: str = "", shape: str = ""):
