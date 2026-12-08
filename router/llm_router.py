@@ -3218,6 +3218,12 @@ def apply_route_knobs(body: dict, route: str, why: str = "") -> dict:
         budget = reason_budget(why)
         if budget is None and route == "reason" and complexity_of(why) == "low":
             budget = LOW_COMPLEXITY_BUDGET
+        # A summarization is a restatement, not a deduction: 96 tokens of
+        # thought on `assistant` buy a plan the answer does not use. The turn
+        # still thinks (32 keeps the chat model from leaking its monologue into
+        # `content`), it just does not think for a minute first.
+        if budget is None and why == "summarize-long":
+            budget = LOW_COMPLEXITY_BUDGET
         if budget is None:
             budget = ROUTE_BUDGET.get(route, DEFAULT_ROUTE_BUDGET)
         caps = [body[f] for f in ("max_tokens", "max_completion_tokens")
@@ -3487,8 +3493,16 @@ def _decide_cold(msgs: list[dict], text: str, body: dict) -> tuple[str, str]:
     # one. `ask` is what the user actually wrote; a genuinely long pasted
     # document still clears the threshold on its own, and a multi-turn
     # conversation never reaches here cold (a sticky route holds it).
+    # It lands on `assistant`, not `reason`: a summary is not a reasoning job,
+    # and the tier is what the turn pays for. Measured on the board, 8 Dec
+    # 2026, the same ~26 kB document with "riassumi": `reason` (Qwen3-1.7B,
+    # thinking on, 768-token ceiling) took 428.4 s for 340 tokens, while the
+    # same tier family on `chat` decodes 3-4x faster and does not spend a
+    # 256-token thought on restating a document (see README, measured table).
+    # The classifier already sends `summarize` to `assistant` (CLASS_ROUTES);
+    # this rule was the only place that promoted it to the thinking tier.
     if SUMMARY_RE.search(ask) and (len(ask) > 2500 or len(ask.split()) > 400):
-        return "reason", "summarize-long"
+        return "assistant", "summarize-long"
 
     # Rules 5 and 6 are about the *current turn*, so they read `ask` and not the
     # thread: `text` is the concatenation of every message, and judged on it a

@@ -110,6 +110,18 @@ the context (LFM3 is a tri-hybrid backbone), so the number that matters for a
 budget is the one measured at length: 7 Dec 2026, cold — `chat` 36.9 tok/s at
 4 724 tokens, `tool` 19.8 tok/s at 10 096, `rag` 10.6 tok/s at 4 096.
 
+That gap is why a pasted document is summarised by `assistant` and not by
+`reason`. Measured on the board, 8 Dec 2026, the same 4.4-4.6 k-token document
+with `Riassumi in tre punti`, back to back on an idle board: `reason` (Qwen3-1.7B,
+256-token thought, 768-token ceiling) needed **572.6 s** for 183 tokens — 8.8
+tok/s prefill, 3.48 tok/s decode — while `assistant` (`chat`, LFM3-1.7B, 32-token
+thought, same ceiling) finished the same job in **146.4 s** for 207 tokens, at
+37.4 tok/s prefill and 7.02 tok/s decode, with the three points equally complete.
+The tri-hybrid backbone is what pays for itself here: the same 1.7B parameters
+prefill 4x faster once only six global layers keep a full cache. A summary is a
+restatement, so it also does not buy a 256-token thought: the reason
+`summarize-long` drops to the low-complexity budget (32).
+
 Thinking never reaches `content`. Every tier starts with `--reasoning-format
 deepseek`, so a thought goes to `message.reasoning_content` and the answer is the
 only thing in `message.content` — in a buffered body and in every streamed delta.
@@ -668,6 +680,7 @@ Board: Orange Pi Zero 3W, kernel 6.18, llama.cpp 1.1.0 (`-fa on`, KV `q8_0`,
 | calendar question | `assistant` | the board date in it/en (`2026-12-07`), no model call | **0 ms** (3 ms median, 26 ms worst) |
 | research plan, fixtures | `agent` | 4–8 hops, constraints respected, Telegram sent | instant (no model) |
 | general question | `assistant` | correct, cited-less | 4–10 s |
+| long document summary (~4.5 k tokens in) | `assistant` | three points, complete | 146.4 s (was 572.6 s on `reason`) |
 | image + OCR | `vision` | on demand | seconds after load |
 | resident set | — | **8.6 GB committed** (RSS + swap; 3.8 GB of GGUF files) + ~2.4 GB when vision is loaded | — |
 

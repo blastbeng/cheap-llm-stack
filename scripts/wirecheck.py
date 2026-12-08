@@ -316,6 +316,27 @@ def no_route_is_born_with_unlimited_thought():
 
 
 @case
+def a_long_summarisation_thinks_briefly():
+    # A pasted document is restated, not reasoned about. The `assistant` route
+    # spends 96 tokens of thought on a plan the summary does not use; this
+    # reason drops it to the low-complexity budget while keeping the route's
+    # own answer ceiling (a client that named a cap keeps it).
+    out = R.apply_route_knobs(
+        {"messages": [{"role": "user", "content": "x"}]}, "assistant", "summarize-long")
+    assert out["reasoning_budget_tokens"] == R.LOW_COMPLEXITY_BUDGET, out
+    assert out["max_tokens"] == R.ANSWER_MAX_TOKENS["assistant"], out
+    # The same route on an ordinary question keeps the 96-token thought.
+    other = R.apply_route_knobs(
+        {"messages": [{"role": "user", "content": "x"}]}, "assistant", "default")
+    assert other["reasoning_budget_tokens"] == R.ROUTE_BUDGET["assistant"], other
+    # A client's own budget still wins.
+    mine = R.apply_route_knobs(
+        {"messages": [{"role": "user", "content": "x"}], "reasoning_budget_tokens": 40},
+        "assistant", "summarize-long")
+    assert mine["reasoning_budget_tokens"] == 40, mine
+
+
+@case
 def the_answer_turn_keeps_its_own_budget():
     # A tool turn is two jobs: the call needs 96 tokens of thought, the answer
     # written from the result needs 256 or it stops with nothing left to say

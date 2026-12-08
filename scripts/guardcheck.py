@@ -758,12 +758,20 @@ def summarize_short_turn_ignores_wrapper():
     return R._decide_cold(msgs, text, {"messages": msgs})[1] != "summarize-long"
 
 
-def summarize_long_user_turn_still_reason():
-    """A genuinely long pasted document still takes the reasoning tier."""
+def summarize_long_user_turn_stays_off_the_thinking_tier():
+    """A genuinely long pasted document is summarised by the fast tier.
+
+    It used to be promoted to `reason` (Qwen3-1.7B, a 256-token thought, a
+    768-token answer). Measured on the board, 8 Dec 2026, the same ~26 kB
+    document: 428.4 s for 340 tokens on `reason`, against 79.1 s for 135
+    tokens on `chat` with the same prompt. A summary is a restatement, and
+    the classifier's own CLASS_ROUTES has always sent `summarize` to
+    `assistant`; only this keyword rule disagreed.
+    """
     msgs = [{"role": "user", "content": _LONG_USER_SUMMARIZE}]
     text = R.message_text(msgs)
     route, why = R._decide_cold(msgs, text, {"messages": msgs})
-    return why == "summarize-long" and route == "reason"
+    return why == "summarize-long" and route == "assistant"
 
 
 # --- a number the question carried is a premise, not an invented figure ------
@@ -1175,8 +1183,8 @@ CASES = [
      summarize_short_turn_ignores_wrapper,
      True, "a long system prompt does not make a short summarize a long one"),
     ("summarize-long-user",
-     summarize_long_user_turn_still_reason,
-     True, "a genuinely long pasted document still takes the reasoning tier"),
+     summarize_long_user_turn_stays_off_the_thinking_tier,
+     True, "a genuinely long pasted document is summarised by the fast tier"),
 
     # --- the public surface is `auto` and `embedding-model` only --------------
     # llama-swap answers with the tier it ran (`chat`, `tool`, `rag`, ...). Those
