@@ -273,8 +273,32 @@ def is_task_prompt(text: str) -> bool:
     return bool(TASK_RE.search(text or ""))
 
 
+# "Che cosa sai di me?" is a question about the conversation, not about the
+# assistant's capabilities: it matched META_RE ("che sai") and a user asking for
+# a summary of what the model knows about them got the fixed self-description
+# (measured on the board, 8 Dec 2026: five-turn thread, turn five -> "Sono auto,
+# un assistente che gira interamente su un server locale..."). The thread itself
+# is the assistant's own context, so it is answered from the history like any
+# other turn, and no closed-book note belongs in front of it.
+MEMORY_RE = re.compile(
+    r"\b(?:di me|su di me|about me|what\s+(?:do|did)\s+you\s+know|ricord\w*|"
+    r"sai\s+(?:di|del|della|dei|degli|delle|su|sul|sulla)\b|"
+    r"conversazione|conversation|thread|chat history|cronologia|"
+    r"ci siamo detti|detto prima|said before|told you|ho detto|i said|"
+    r"riassumi\s+(?:la\s+|questa\s+)?(?:nostra\s+)?(?:chat|conversazione))\b",
+    re.I)
+
+
 def is_meta(text: str) -> bool:
-    return bool(META_RE.search(text or ""))
+    text = text or ""
+    if MEMORY_RE.search(text):
+        return False
+    return bool(META_RE.search(text))
+
+
+def is_about_memory(text: str) -> bool:
+    """True for a question about the thread itself rather than the world."""
+    return bool(MEMORY_RE.search(text or ""))
 
 
 # "chi sei" is a question about the assistant, not about the tools it has: it

@@ -2856,6 +2856,15 @@ def decide(body: dict, headers, client_ip: str) -> tuple[str, str]:
     if POLICY.is_task_prompt(ask):
         return "assistant", "task"
 
+    # A question about the thread itself is answered from the thread. Sticky is
+    # a model choice; this is an instruction the answer needs (what the user
+    # said, not who the assistant is), and `assistant` is where the notes live.
+    # Measured 8 Dec 2026: turn five of a real thread ended "Sono un LFM
+    # (Liquid Foundation Model) costruito da Liquid AI" on the sticky `fast`
+    # route. Both routes run the same model, so this costs no reload.
+    if POLICY.is_about_memory(ask):
+        return "assistant", "memory"
+
     sticky = sticky_get(key)
     if sticky and not route_available(sticky):
         log("dropping sticky route %r for session %s: unreachable in this config"
@@ -3539,6 +3548,7 @@ class Handler(BaseHTTPRequestHandler):
                 # documents or search results", which reads as a broken model
                 # (measured on the board, 8 Dec 2026). The anti-invention floor
                 # stays in both notes; only the frame changes.
+                note = None
                 if POLICY.is_concept(ask_of(question)):
                     note = ("This is a request to explain a concept, not to verify a "
                             "fact about a named entity. Answer from general knowledge, "
@@ -3546,13 +3556,23 @@ class Handler(BaseHTTPRequestHandler):
                             "documents or sources. Do not invent dates, names or "
                             "figures you are not sure of, and never cite a URL you "
                             "cannot verify.")
+                elif POLICY.is_about_memory(ask_of(question)):
+                    note = ("Answer from the conversation above: say what the user "
+                            "told you, in the language of the question. Do not "
+                            "describe yourself, your training or your capabilities, "
+                            "and do not add anything the conversation does not "
+                            "contain.")
                 else:
                     note = ("You have no documents and no search results for this "
                             "question. If the answer needs a verifiable fact, state "
                             "that you cannot verify it and suggest searching for it; "
                             "never invent dates, names, numbers or sources.")
-                body["messages"] = [{"role": "system", "content": note}] + list(
-                    body.get("messages") or [])
+                # A question about the thread is answered from the thread: a
+                # "no documents" note in front of it made a summary of the
+                # conversation read like a refusal (measured 8 Dec 2026).
+                if note:
+                    body["messages"] = [{"role": "system", "content": note}] + list(
+                        body.get("messages") or [])
             if route == "synth" and items:
                 # The RAG model was trained on "context + question" in ONE user
                 # turn, not on a trailing system message: with the note appended

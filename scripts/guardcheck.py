@@ -502,6 +502,31 @@ def auto_stays_off_a_disabled_deep():
         R.DEEP_ENABLED = prev
 
 
+# Turn five of the measured thread: the user asks for a summary of what the
+# assistant knows about them. It used to be answered with the fixed
+# self-description (the capability gate matched "che sai"), and on a sticky
+# `fast` session it ended with "Sono un LFM (Liquid Foundation Model)".
+MEMORY_BODY = {"model": "auto", "messages": [
+    {"role": "user", "content": "Mi chiamo Marco, lavoro come bibliotecario a Trento."},
+    {"role": "assistant", "content": "Piacere, Marco."},
+    {"role": "user", "content": "Riassumi in due righe tutto quello che sai di me."},
+]}
+
+
+def memory_question_routes_to_assistant():
+    return R.decide(MEMORY_BODY, {}, "192.0.2.9")[:2] == ("assistant", "memory")
+
+
+def memory_question_leaves_a_sticky_fast_session():
+    """Stickiness is a model choice; the thread instruction wins over it."""
+    key = R.session_key({}, MEMORY_BODY, "192.0.2.9")
+    R.sticky_put(key, "fast")
+    try:
+        return R.decide(MEMORY_BODY, {}, "192.0.2.9")[:2] == ("assistant", "memory")
+    finally:
+        R.sticky_drop(key)
+
+
 # A short "summarize this sentence" wrapped in the kind of long system prompt a
 # client sends on every turn. Measured on the board, 7 Dec 2026: the same 11-word
 # request routed `assistant`/default without a system prompt and
@@ -735,6 +760,28 @@ CASES = [
      lambda: R.POLICY.is_concept("Che cosa è il DNS?"),
      True, "an all-caps acronym is not a proper name"),
 
+    # --- the thread is the context, not a capability -------------------------
+    # Measured on the board, 8 Dec 2026: turn five of a real thread asked
+    # "riassumi tutto quello che sai di me" and read back the fixed
+    # self-description, because "che sai" is the capability pattern. The thread
+    # is answered from the history like any other turn.
+    ("memory-question-is-not-meta",
+     lambda: (not R.POLICY.is_meta("Riassumi in due righe tutto quello che sai di me."))
+     and R.POLICY.is_about_memory("Riassumi in due righe tutto quello che sai di me."),
+     True, "the measured turn five: answered from the thread, not a capability"),
+    ("memory-question-english",
+     lambda: R.POLICY.is_meta("What do you know about me so far?"),
+     False, "the English spelling of the same question"),
+    ("memory-question-about-a-topic",
+     lambda: R.POLICY.is_meta("Che cosa sai del mio lavoro?"),
+     False, "what you know *about something I told you*"),
+    ("capability-question-stays-meta",
+     lambda: R.POLICY.is_meta("Che cosa sai fare?"),
+     True, "the capability list is still the capability list"),
+    ("conversation-summary-is-not-meta",
+     lambda: R.POLICY.is_meta("Riassumi la conversazione in tre righe."),
+     False, "a thread summary is not a surface question"),
+
     # --- a name plus two Italian words is not English ------------------------
     # The classifier labelled "Chi è Gerry Scotti?" as `en` (measured 8 Dec
     # 2026) and the English refusal went out to an Italian user. Two Italian
@@ -856,6 +903,13 @@ CASES = [
     ("route-deep-tier-off",
      auto_stays_off_a_disabled_deep,
      True, "ROUTER_DEEP_TIER=0: a long reasoning turn stays on rag"),
+    # --- a question about the thread is answered from the thread ------------
+    ("route-memory-question",
+     memory_question_routes_to_assistant,
+     True, "the measured turn five lands on assistant/memory, not on the surface"),
+    ("route-memory-over-sticky",
+     memory_question_leaves_a_sticky_fast_session,
+     True, "a sticky fast session does not keep the thread summary on fast"),
 
     # --- summarize-long is the user's turn, not the client's wrapper ---------
     ("summarize-short-wrapper",
