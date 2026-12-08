@@ -92,6 +92,45 @@ def the_time_of_day_is_answered_from_the_clock():
 
 
 @case
+def days_to_a_date_are_calendar_arithmetic():
+    # Measured on the board, 8 Dec 2026: `Quanti giorni mancano a Natale 2026?`
+    # was REFUSED -- "non posso verificarlo" -- because the strict-facts gate read
+    # "Natale" as an unsourced named entity. It is arithmetic on the calendar.
+    assert _answer("Quanti giorni mancano a Natale 2026?") == (
+        "Mancano 18 giorni: venerdì 25 dicembre 2026 (2026-12-25).")
+    # No year written: the next occurrence.
+    assert _answer("Quanti giorni mancano a Capodanno?") == (
+        "Mancano 25 giorni: venerdì 1 gennaio 2027 (2027-01-01).")
+    assert _answer("Quanti giorni mancano al 25/12/2026") == (
+        "Mancano 18 giorni: venerdì 25 dicembre 2026 (2026-12-25).")
+    assert _answer("How many days until Christmas 2026?") == (
+        "There are 18 days left: Friday, 25 December 2026 (2026-12-25).")
+
+
+@case
+def today_and_tomorrow_are_worded_in_the_singular():
+    eve = datetime(2026, 12, 24, 9, 0, tzinfo=timezone(timedelta(hours=1)))
+    assert _answer("Quanti giorni mancano a Natale?", at=eve) == (
+        "Manca 1 giorno: venerdì 25 dicembre 2026 (2026-12-25).")
+    day = datetime(2026, 12, 25, 9, 0, tzinfo=timezone(timedelta(hours=1)))
+    assert _answer("Quanti giorni mancano a Natale?", at=day) == (
+        "È oggi: venerdì 25 dicembre 2026 (2026-12-25).")
+    # The next occurrence rolls over the year, never negative.
+    after = datetime(2026, 12, 26, 9, 0, tzinfo=timezone(timedelta(hours=1)))
+    assert _answer("Quanti giorni mancano a Natale?", at=after) == (
+        "Mancano 364 giorni: sabato 25 dicembre 2027 (2027-12-25).")
+
+
+@case
+def an_unknown_or_past_target_keeps_the_normal_route():
+    assert _answer("Quanti giorni mancano a Roma?") is None
+    assert _answer("Quanti giorni mancano a Natale 2025?") is None
+    # A movable feast is not guessed: Easter is not a fixed date.
+    assert _answer("Quanti giorni mancano a Pasqua 2027?") is None
+    assert not C.is_days_question("Quanti abitanti ha Roma?")
+
+
+@case
 def a_schedule_or_another_zone_is_not_the_board_clock():
     # "A che ora chiude?" asks *when*, not *what time is it*; another place or an
     # explicit zone is not the board's own now. Those turns keep the normal route.
@@ -105,7 +144,10 @@ def a_schedule_or_another_zone_is_not_the_board_clock():
 @case
 def a_non_calendar_question_is_not_answered():
     assert _answer("Cosa è successo oggi?") is None
-    assert _answer("Quanti giorni mancano a Natale 2026?") is None
+    # "Quanti giorni mancano a Natale 2026?" used to sit here and is now answered
+    # (see days_to_a_date_are_calendar_arithmetic): a number of days is arithmetic
+    # on the calendar, not a fact to recall.
+    assert _answer("Quanti abitanti ha Roma?") is None
     assert _answer("Quel jour sommes-nous ?") is None
     assert _answer("Spiega la fotosintesi.") is None
 

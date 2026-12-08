@@ -106,6 +106,32 @@ _HM_RE = re.compile(
     re.I,
 )
 
+# "Quanti giorni mancano a Natale 2026?" is arithmetic on the calendar, not a fact
+# to recall. Measured on the board, 8 Dec 2026: it landed on the assistant route,
+# the strict-facts gate read "Natale" as an unsourced named entity and the client
+# got a refusal -- a wrong refusal for a question the machine answers exactly.
+# The holiday table is public calendar data (fixed dates only: Easter and the
+# other movable feasts are not guessed), and an explicit date is parsed too.
+_HOLIDAYS = {
+    "natale": (12, 25), "christmas": (12, 25),
+    "capodanno": (1, 1), "new year": (1, 1), "new year's day": (1, 1),
+    "epifania": (1, 6), "befana": (1, 6), "twelfth night": (1, 6),
+    "san valentino": (2, 14), "valentine": (2, 14), "valentine's day": (2, 14),
+    "festa del lavoro": (5, 1), "labour day": (5, 1), "labor day": (5, 1),
+    "liberazione": (4, 25), "festa della repubblica": (6, 2),
+    "ferragosto": (8, 15), "ognissanti": (11, 1), "halloween": (10, 31),
+    "immacolata": (12, 8),
+}
+_DAYS_UNTIL = re.compile(
+    r"\bquanti\s+giorni\s+(?:mancano|ci\s+sono|restano)\s+"
+    r"(?:a|al|allo|alla|all'|ad|ai|per|prima\s+di)\s*(.+)"
+    r"|\bhow\s+many\s+days\s+(?:until|till|to|before)\s+(.+)",
+    re.I,
+)
+_ISO_DATE = re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b")
+_SLASH_DATE = re.compile(r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b")
+_YEAR_RE = re.compile(r"\b(20\d{2})\b")
+
 # A turn whose answer depends on the current date, even when the question is not
 # "what day is it": the date goes into the prompt as a system line.
 _TIME_RE = re.compile(
@@ -159,6 +185,100 @@ def is_clock_question(question: str) -> bool:
     return len(q.split()) <= 8
 
 
+def is_days_question(question: str) -> bool:
+    """True when the question asks how many days separate it from a date."""
+    return bool(_DAYS_UNTIL.search(question or ""))
+
+
+def _target_day(when: str, at: datetime) -> tuple[object, str, int, int] | None:
+    """(date, label, month, day) for a "days until" target, or None.
+
+    `when` is the text after the ask phrase. A fixed holiday resolves to its next
+    occurrence when the year is not written; an explicit `YYYY-MM-DD`, `D/M/YYYY`
+    or `Natale 2027` resolves to exactly that day. Anything else -- a city, a
+    person, a movable feast -- returns None and keeps the normal route.
+    """
+    from datetime import date as _date
+    text = (when or "").strip().rstrip("?.! ").strip()
+    if not text:
+        return None
+    low = text.lower()
+    year = None
+    match = _YEAR_RE.search(text)
+    if match:
+        year = int(match.group(1))
+    iso = _ISO_DATE.search(text)
+    if iso:
+        y, m, d = (int(part) for part in iso.groups())
+    else:
+        slash = _SLASH_DATE.search(text)
+        if not slash:
+            return _fixed_day(low, year, at)
+        d, m, y = (int(part) for part in slash.groups())
+    try:
+        target = _date(y, m, d)
+    except ValueError:
+        return None
+    return target, target.isoformat(), target.month, target.day
+
+
+def _fixed_day(low: str, year: int | None, at: datetime) -> tuple[object, str, int, int] | None:
+    from datetime import date as _date
+    name = ""
+    for key in sorted(_HOLIDAYS, key=len, reverse=True):
+        if re.search(r"\b%s\b" % re.escape(key), low):
+            name = key
+            break
+    if not name:
+        return None
+    month, day = _HOLIDAYS[name]
+    if year is None:
+        # The next occurrence: today counts as zero days away, never negative.
+        target = _date(at.year, month, day)
+        if target < at.date():
+            target = _date(at.year + 1, month, day)
+    else:
+        target = _date(year, month, day)
+    return target, target.isoformat(), target.month, target.day
+
+
+def days_until(question: str, at: datetime | None = None, language: str = "") -> str | None:
+    """Days from today to a date or a fixed holiday, or None.
+
+    The result is a sentence in the question's language; a past date or an
+    unknown target returns None (no wrong answer is better than a refusal).
+    """
+    q = question or ""
+    match = _DAYS_UNTIL.search(q)
+    if not match:
+        return None
+    at = at or now()
+    found = _target_day(match.group(1) or match.group(2) or "", at)
+    if not found:
+        return None
+    target, iso, month, day = found
+    delta = (target - at.date()).days
+    if delta < 0:
+        return None
+    if _language(q, language) == "it":
+        if delta == 0:
+            return "È oggi: %s %d %s %d (%s)." % (
+                _WEEKDAY_IT[target.weekday()], day, _MONTH_IT[month - 1], target.year, iso)
+        if delta == 1:
+            return "Manca 1 giorno: %s %d %s %d (%s)." % (
+                _WEEKDAY_IT[target.weekday()], day, _MONTH_IT[month - 1], target.year, iso)
+        return "Mancano %d giorni: %s %d %s %d (%s)." % (
+            delta, _WEEKDAY_IT[target.weekday()], day, _MONTH_IT[month - 1], target.year, iso)
+    if delta == 0:
+        return "It is today: %s, %d %s %d (%s)." % (
+            _WEEKDAY_EN[target.weekday()], day, _MONTH_EN[month - 1], target.year, iso)
+    if delta == 1:
+        return "There is 1 day left: %s, %d %s %d (%s)." % (
+            _WEEKDAY_EN[target.weekday()], day, _MONTH_EN[month - 1], target.year, iso)
+    return "There are %d days left: %s, %d %s %d (%s)." % (
+        delta, _WEEKDAY_EN[target.weekday()], day, _MONTH_EN[month - 1], target.year, iso)
+
+
 def _language(question: str, language: str) -> str:
     if language:
         return "it" if language.strip().lower().startswith("it") else "en"
@@ -190,10 +310,15 @@ def answer(question: str, at: datetime | None = None, language: str = "") -> str
     normal route.
     """
     q = question or ""
+    at = at or now()
+    # "How many days until X" is calendar arithmetic and is answered first: the
+    # strict-facts gate would otherwise read X as an unsourced named entity.
+    span = days_until(q, at=at, language=language)
+    if span is not None:
+        return span
     day_ask = is_day_question(q)
     if not day_ask and not is_clock_question(q):
         return None
-    at = at or now()
     if not day_ask:
         if _HM_RE.search(q):
             return at.strftime("%H:%M")
