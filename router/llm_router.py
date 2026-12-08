@@ -231,6 +231,30 @@ TIGHT_CAP_BUDGET = int(os.environ.get("ROUTER_TIGHT_CAP_BUDGET", "8"))
 # barzelletta" in 4.2 s vs 7.7 s with the same joke. Keyed by the routing
 # *reason*, because the reason is what knows the turn is a greeting.
 REASON_BUDGET = {"chitchat": int(os.environ.get("ROUTER_BUDGET_CHITCHAT", "0"))}
+# The thinking budget belongs to the difficulty of the job, which is what the
+# classifier was asked to grade. The reduction applies to the route that pays
+# for the thought (`reason`, 256): a `low` reading there is the model saying
+# "this is not a reasoning job". Measured on the board, 8 Dec 2026, "Scrivi i
+# primi 10 numeri primi separati da virgola" (`llm:math/low`) took 42.6 s at
+# 256 and 9.9 s at 32 with the same list both times; the palindrome function
+# (`llm:code/low`) 84.4 s at 256 and 55.8 s at 32 with the same code. The other
+# routes keep their own budgets: 96 on `assistant` is the setting whose measured
+# answers stay short and correct.
+LOW_COMPLEXITY_BUDGET = int(os.environ.get("ROUTER_BUDGET_LOW_COMPLEXITY", "32"))
+
+
+def complexity_of(why: str) -> str:
+    """The complexity the classifier named in a routing reason (`llm:<intent>/<x>`).
+
+    The thinking budget belongs to the difficulty of the job, which is what the
+    classifier was asked to grade: a `low` reading on the thinking route is the
+    model saying "this is not a reasoning job", and it pays for a 256-token
+    thought anyway. Measured on the board, 8 Dec 2026, "Scrivi i primi 10 numeri
+    primi separati da virgola" (`llm:math/low`): 42.6 s at 256, 9.9 s at 32, the
+    same list both times.
+    """
+    parts = re.split(r"[:/]", (why or ""))
+    return parts[-1] if len(parts) == 3 and parts[0] == "llm" else ""
 
 
 def reason_budget(why: str) -> int | None:
@@ -3192,6 +3216,8 @@ def apply_route_knobs(body: dict, route: str, why: str = "") -> dict:
     # answers with a rambling monologue instead of a refusal or a short answer.
     if "reasoning_budget_tokens" not in body and "thinking_budget_tokens" not in body:
         budget = reason_budget(why)
+        if budget is None and route == "reason" and complexity_of(why) == "low":
+            budget = LOW_COMPLEXITY_BUDGET
         if budget is None:
             budget = ROUTE_BUDGET.get(route, DEFAULT_ROUTE_BUDGET)
         caps = [body[f] for f in ("max_tokens", "max_completion_tokens")

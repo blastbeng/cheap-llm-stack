@@ -513,6 +513,29 @@ def no_text_route_is_born_with_an_unbounded_answer():
     assert out["max_completion_tokens"] == 700 and "max_tokens" not in out, out
 
 
+@case
+def a_low_reading_does_not_pay_for_a_full_thought():
+    # `reason` is the route that pays for a 256-token thought. When the
+    # classifier itself graded the job `low`, that is the model saying it is not
+    # a reasoning job, and the measured cost is all thought: 42.6 s vs 9.9 s for
+    # "Scrivi i primi 10 numeri primi separati da virgola", same list.
+    assert R.complexity_of("llm:math/low") == "low"
+    assert R.complexity_of("llm:code/high") == "high"
+    assert R.complexity_of("default") == ""
+    assert R.complexity_of("semantic(0.54/0.15)") == ""
+    low = R.apply_route_knobs({"messages": []}, "reason", "llm:math/low")
+    assert low["reasoning_budget_tokens"] == R.LOW_COMPLEXITY_BUDGET == 32, low
+    high = R.apply_route_knobs({"messages": []}, "reason", "llm:code/high")
+    assert high["reasoning_budget_tokens"] == R.ROUTE_BUDGET["reason"], high
+    # The routes with their own measured budgets keep them: the reduction is
+    # only for the tier that pays 256.
+    keep = R.apply_route_knobs({"messages": []}, "assistant", "llm:question/low")
+    assert keep["reasoning_budget_tokens"] == 96, keep
+    # A reason that is already keyed (a greeting) wins over the complexity rule.
+    greet = R.apply_route_knobs({"messages": []}, "fast", "llm:chitchat/low")
+    assert greet["reasoning_budget_tokens"] == 0, greet
+
+
 def main() -> int:
     failed = 0
     for fn in CASES:

@@ -640,6 +640,7 @@ Everything is an environment variable on `llm-router.service` (defaults in
 | `ROUTER_BUDGET_MAX_TOKENS` | `4096` | latency cap on the prompt, per tier (`ROUTER_BUDGET_MAX_*`; `tool` 8192; 0 = window only) |
 | `ROUTER_BUDGET_FAST` | `16` | thinking budget on the `fast` route (chitchat, trivial, translate-short) |
 | `ROUTER_BUDGET_CHITCHAT` | `0` | thinking budget for a social turn, keyed by the routing reason |
+| `ROUTER_BUDGET_LOW_COMPLEXITY` | `32` | thinking budget on `reason` when the classifier graded the job `low` |
 | `ROUTER_TIGHT_CAP_BUDGET` | `8` | smallest thought when the client's `max_tokens` cannot hold the route budget plus a one-liner |
 | `ROUTER_BUDGET_DEFAULT` | `96` | budget any route without an entry gets, so none is unlimited |
 | `ROUTER_BUDGET_EXTRACT` | `0` | thinking budget for the 350M field copier |
