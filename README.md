@@ -229,9 +229,23 @@ model is not asked to remember facts; it is asked to read the evidence in front 
    also be present and wrong: the same day the classifier's first object said
    `"en"` for `Quanti giorni mancano a Natale 2026?` and then corrected itself in
    prose — a reply that is not one JSON object is no verdict, and three Italian
-   function words override a contradictory code. The gate is
+   function words override a contradictory code; and a bare name plus two Italian
+   function words (*"Chi è Gerry Scotti?"*) outranks an `en` label when the text
+   carries no English function word at all. The gate is
    narrow on purpose: an action (*"send me…"*), a
-   meta question, a translation and a background task are never refused. A role the
+   meta question, a translation and a background task are never refused. A
+   **definition is not a fact**: `policy.is_concept` answers what a thing *is*
+   — *"che cosa è il DNS"*, *"what is a hash table"*, *"differenza tra TCP e
+   UDP"*, *"come funziona X"* — from general knowledge, behind the same
+   anti-invention note (no dates, names, figures or URLs it is not sure of). The
+   rule is deterministic: a definition pattern *and* no proper name outside the
+   first word of a sentence, where an all-caps 2–8 letter token is an acronym
+   (DNS, HTTP, LLM) and a quoted work is an entity. Measured on the board, 8 Dec
+   2026: before, *"Che cosa è il DNS?"* was refused while *"Cos'è il DNS?"* was
+   answered, and *"Chi è Gerry Scotti?"* got an English refusal; after, DNS, hash
+   table, LLM router, embedding and photosynthesis are answered accurately with
+   no *"no documents"* hedge, and every named entity is still refused, in
+   Italian. A role the
    question asks for and no evidence states gets one deterministic closing line
    (*"Nei risultati non è indicato: corriere."*) — the verifier just proved the
    absence, so nothing is invented.
@@ -609,8 +623,12 @@ not to offer a tool surface to a prompt the text already answers.
 - **No NPU.** The A733 has a 3 TOPS NPU, but there is no driver in this kernel
   (`dmesg` is silent) and the mainline work covers the GPU, not the NPU.
 - **No vLLM/SGLang.** They need AVX/GPU; llama.cpp is the right runtime here.
-- **Closed-book facts are refused on purpose.** If the client sends no tools and asks
-  about a named entity, the answer is "I cannot verify this" — by design.
+- **Closed-book facts are refused on purpose; closed-book concepts are not.** If the
+  client sends no tools and asks about a named entity (a person, a place, a work, a
+  date), the answer is "I cannot verify this" — by design. A definition or an
+  explanation is answered from general knowledge instead, because that is what a
+  1.7B does reliably: it explains DNS, hash tables, embeddings and photosynthesis,
+  while it gets two of six named facts wrong and confident.
 - **Research is deterministic, not open-ended.** The agent plan understands a
   shopping/comparison instruction (a product category, numeric constraints, shops,
   brands, "top N"), and it can only report the fields it could extract: price,

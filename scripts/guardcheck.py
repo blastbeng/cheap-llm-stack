@@ -691,6 +691,64 @@ CASES = [
          "Il sindaco di Miradolo Terme non è Giuseppe Rossi: nel 2026 la carica è "
          "ricoperta da un commissario prefettizio.", MAYOR),
      False, "a negated fact is an answer, not a missing datum"),
+    ("answer-question-prefix",
+     lambda: R._refusal_ok(
+         "What is a hash table? What is a hash table? You cannot verify it "
+         "because no search results or documents were provided.",
+         "What is a hash table?"),
+     False, "the measured echo: the question restated first is not usable"),
+
+    # --- a definition is a concept, not a fact about an entity ---------------
+    # Measured on the board, 8 Dec 2026: "Che cosa è il DNS?" was refused while
+    # "Cos'è il DNS?" (same question, other spelling) was answered correctly,
+    # and the model explains TCP/UDP, entropy and photosynthesis well with no
+    # evidence at all. A definition is an explanation; only a named entity, a
+    # quoted work or a year needs a source.
+    ("concept-italian-acronym",
+     lambda: R.POLICY.refusal_allowed("Che cosa è il DNS?"),
+     False, "a definition is answered, not refused"),
+    ("concept-italian-class",
+     lambda: R.POLICY.refusal_allowed("Che cosa è un router LLM?"),
+     False, "an all-caps token is an acronym, not a name"),
+    ("concept-english-class",
+     lambda: R.POLICY.refusal_allowed("What is a hash table?"),
+     False, "an English definition is answered too"),
+    ("concept-meaning",
+     lambda: R.POLICY.refusal_allowed("Che cosa significa HTTP?"),
+     False, "a meaning question is a definition"),
+    ("concept-how-it-works",
+     lambda: R.POLICY.refusal_allowed("Come funziona il TCP?"),
+     False, "a how-it-works question is an explanation"),
+    ("entity-italian-name",
+     lambda: R.POLICY.refusal_allowed("Chi è Gerry Scotti?"),
+     True, "a named person with no evidence keeps the refusal"),
+    ("entity-english-name",
+     lambda: R.POLICY.refusal_allowed("What is the capital of France?"),
+     True, "\"what is\" plus a proper name is still a fact"),
+    ("entity-quoted-work",
+     lambda: R.POLICY.refusal_allowed("Cos'è «Il fu Mattia Pascal»?"),
+     True, "a quoted work is an entity, not a concept"),
+    ("concept-quoted-title",
+     lambda: R.POLICY.is_concept('What is "Hamlet" about?'),
+     False, "a quoted title is never a concept"),
+    ("concept-acronym-not-a-name",
+     lambda: R.POLICY.is_concept("Che cosa è il DNS?"),
+     True, "an all-caps acronym is not a proper name"),
+
+    # --- a name plus two Italian words is not English ------------------------
+    # The classifier labelled "Chi è Gerry Scotti?" as `en` (measured 8 Dec
+    # 2026) and the English refusal went out to an Italian user. Two Italian
+    # function words outrank the label when the text carries no English one.
+    ("names-only-question-italian",
+     lambda: _with_classifier_reply(
+         '{"intent": "question", "language": "en"}',
+         lambda: R.language_code("Chi è Gerry Scotti?")) == "it",
+     True, "the measured `en` label on an Italian names-only question"),
+    ("names-only-english-kept",
+     lambda: _with_classifier_reply(
+         '{"intent": "question", "language": "en"}',
+         lambda: R.language_code("Who is Gerry Scotti?")) == "en",
+     True, "an English names-only question keeps the English label"),
 
     # --- sentence-initial capitals are grammar, mid-sentence ones are names --
     ("entity-sentence-start",

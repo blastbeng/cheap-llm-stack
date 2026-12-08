@@ -99,11 +99,70 @@ LOOKUP_RE = re.compile(
 )
 
 # A question that expects a verifiable fact (the anti-hallucination gate).
+# The definition spellings are here too: "Cos'è la Divina Commedia?" and "Che
+# cosa è la Divina Commedia?" are one question, and only `is_concept` may exempt
+# it — not the way it was typed. Measured 8 Dec 2026: the first was answered
+# from memory, the second refused.
 FACT_RE = re.compile(
-    r"^\s*(chi|cosa|che cosa|quando|dove|quanto|quanti|quante|quale|quali|come si "
-    r"chiama|who|what|when|where|how much|how many|which)\b",
+    r"^\s*(chi|cosa|che cosa|cos['’]?[eè]|che cos['’]?[eè]|quando|dove|quanto|"
+    r"quanti|quante|quale|quali|come si chiama|"
+    r"who|what|when|where|how much|how many|which)\b",
     re.I,
 )
+
+# A question that asks what something *is*: an explanation, not a fact about a
+# named entity. The factual gate below matched the spelling, not the intent —
+# "Che cosa è il DNS?" was refused deterministically while "Cos'è il DNS?" (the
+# same question, other spelling) was answered correctly, and "che cosa è un
+# router LLM?" was refused while the model explains DNS, TCP/UDP, entropy and
+# photosynthesis well without any evidence (measured on the board, 8 Dec 2026).
+# A definition is exactly where a 1.7B is reliable; refusing it makes one model
+# feel like two, so the gate has to tell a concept from an entity.
+CONCEPT_RE = re.compile(
+    r"\b(?:che\s+cos['’]?[eè]|cos['’]?[eè]"
+    r"|che\s+cosa\s+(?:[eè]|sono|significa|vuol\s+dire|vuole\s+dire)"
+    r"|cosa\s+(?:[eè]|sono|significa|vuol\s+dire|vuole\s+dire)"
+    r"|che\s+(?:significa|vuol\s+dire|vuole\s+dire)"
+    r"|significato\s+di|definizione\s+di|differenza\s+(?:tra|fra)"
+    r"|come\s+(?:funziona|funzionano|si\s+usa|si\s+fa)\b"
+    r"|what\s+(?:is|are)\s+(?:a|an|the)\b"
+    r"|what\s+does\b.{0,60}?\bmean|what\s+do\s+you\s+mean"
+    r"|meaning\s+of|definition\s+of|difference\s+between"
+    r"|how\s+does\b.{0,60}?\bwork)", re.I)
+
+# A quoted title, a quoted phrase or a straight quote pair: the question is about
+# that object, and "Cos'è «Il fu Mattia Pascal»?" is a fact about a work, not a
+# definition of a class.
+QUOTED_RE = re.compile(r"[«»“”\"]|(?<![\w'’])['’][^'’]{2,}['’](?!\w)")
+
+# Where a sentence starts, a capital is grammar and says nothing about a name.
+_SENTENCE_START = ".!?…\n"
+
+
+def is_concept(text: str) -> bool:
+    """True for a definition/explanation of a class, not a fact about an entity.
+
+    Deterministic and conservative: it needs a definition pattern *and* no
+    proper name outside the first word of a sentence. An all-caps token of 2-8
+    letters is an acronym (DNS, HTTP, LLM), not a name. A quoted work, a
+    capitalised mid-sentence word or a year is an entity, so the factual gate
+    keeps it.
+    """
+    text = (text or "").strip()
+    if not CONCEPT_RE.search(text):
+        return False
+    if QUOTED_RE.search(text):
+        return False
+    for found in re.finditer(r"(?<![\w'’])[A-ZÀ-Þ][A-Za-zÀ-ÿ'’\-]+", text):
+        word = found.group(0)
+        if word.isupper() and 2 <= len(word) <= 8:
+            continue                    # acronym: DNS, HTTP, LLM
+        before = text[:found.start()].rstrip()
+        if not before or before[-1] in _SENTENCE_START:
+            continue                    # a capital at the start of a sentence
+        return False                    # a proper name: a fact about that entity
+    return True
+
 
 # A request to *do* something is never refused for lack of evidence.
 DO_RE = re.compile(
@@ -170,6 +229,22 @@ def italian_score(text: str) -> int:
     stronger claim and needs a stronger signal.
     """
     return len(ITALIAN_RE.findall(text or ""))
+
+
+# Distinctive English function words only: "in", "on", "to", "of" are Italian
+# words too, and counting them would let an Italian question look English. This
+# is not a language detector — it is the "does the text carry any English at
+# all" test that lets two Italian markers outrank a wrong model label.
+ENGLISH_RE = re.compile(
+    r"\b(the|what|who|whom|whose|which|when|where|why|how|is|are|was|were|"
+    r"does|do|did|you|your|please|tell|about|can|could|would|should|this|"
+    r"that|these|those|with|from|have|has|not|and|there|here|their|been)\b",
+    re.I)
+
+
+def english_score(text: str) -> int:
+    """How many distinctively English function words `text` carries."""
+    return len(ENGLISH_RE.findall(text or ""))
 
 
 def language_guess(text: str) -> str:
@@ -294,12 +369,20 @@ def needs_tools(question: str, messages: list, body: dict) -> bool:
 
 
 def refusal_allowed(question: str) -> bool:
-    """True only for a factual question about an entity with no evidence."""
+    """True only for a factual question about an entity with no evidence.
+
+    A definition ("what is DNS", "what does HTTP mean", "difference between TCP
+    and UDP") is an explanation, not a verifiable fact: it is answered, with the
+    anti-invention note in front of the model, and never refused. Everything
+    that names an entity keeps the refusal.
+    """
     text = (question or "").strip()
     if not text or "?" not in text:
         return False
     if is_task_prompt(text) or is_meta(text) or DO_RE.search(text):
         return False
     if is_action(text):
+        return False
+    if is_concept(text):
         return False
     return is_fact(text)

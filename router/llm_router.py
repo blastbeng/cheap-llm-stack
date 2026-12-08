@@ -592,6 +592,14 @@ def language_code(question: str) -> str:
         return "it"
     if POLICY.italian_score(question) >= 3:
         return "it"
+    # A question that is a bare name plus two Italian function words — "Chi è
+    # Gerry Scotti?", "Quando è nato ...?" — is labelled `en` by the classifier
+    # (the name dominates the text) and the English refusal went out to an
+    # Italian user (measured on the board, 8 Dec 2026). Two Italian markers
+    # outrank the label when the text carries no English marker at all: only the
+    # absence of the other language counts, nothing is guessed.
+    if code and POLICY.italian_score(question) >= 2 and not POLICY.english_score(question):
+        return "it"
     return code or POLICY.language_guess(question)
 
 
@@ -1682,9 +1690,16 @@ def _refusal_ok(answer: str, question: str) -> bool:
     # fragment, and the marker plus the echo check below already do that.
     if len(text) < 8:
         return False
-    if text.strip().strip("?").lower() == " ".join((question or "").split()).strip("?").lower():
-        return False
+    asked = " ".join((question or "").split()).strip().strip("?").lower()
     low = text.lower()
+    if asked and len(asked) >= 12 and low.startswith(asked):
+        # The model restated the question and then refused: "What is a hash
+        # table? What is a hash table? You cannot verify it..." (measured 8 Dec
+        # 2026). The refusal is right and the echo is not — the fixed sentence
+        # is cleaner and already in the question's language.
+        return False
+    if text.strip().strip("?").lower() == asked:
+        return False
     return any(marker in low for marker in REFUSAL_MARKERS) or bool(REFUSAL_RE.search(text))
 
 
@@ -3519,11 +3534,25 @@ class Handler(BaseHTTPRequestHandler):
                     return self._refuse(path, model, route, why, elapsed=0.0,
                                         stream=bool(body.get("stream")),
                                         question=question, t0=t0)
-                body["messages"] = [{"role": "system", "content": (
-                    "You have no documents and no search results for this question. "
-                    "If the answer needs a verifiable fact, state that you cannot "
-                    "verify it and suggest searching for it; never invent dates, "
-                    "names, numbers or sources.")}] + list(body.get("messages") or [])
+                # A concept question is answered, not hedged: the old note made a
+                # correct explanation of photosynthesis open with "I have no
+                # documents or search results", which reads as a broken model
+                # (measured on the board, 8 Dec 2026). The anti-invention floor
+                # stays in both notes; only the frame changes.
+                if POLICY.is_concept(ask_of(question)):
+                    note = ("This is a request to explain a concept, not to verify a "
+                            "fact about a named entity. Answer from general knowledge, "
+                            "concisely and directly, with no mention of missing "
+                            "documents or sources. Do not invent dates, names or "
+                            "figures you are not sure of, and never cite a URL you "
+                            "cannot verify.")
+                else:
+                    note = ("You have no documents and no search results for this "
+                            "question. If the answer needs a verifiable fact, state "
+                            "that you cannot verify it and suggest searching for it; "
+                            "never invent dates, names, numbers or sources.")
+                body["messages"] = [{"role": "system", "content": note}] + list(
+                    body.get("messages") or [])
             if route == "synth" and items:
                 # The RAG model was trained on "context + question" in ONE user
                 # turn, not on a trailing system message: with the note appended
