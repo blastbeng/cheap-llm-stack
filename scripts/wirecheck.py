@@ -338,6 +338,31 @@ def a_model_is_retrieved_by_its_public_id():
 
 
 @case
+def tool_choice_none_is_a_text_turn():
+    # Measured on the board, 8 Dec 2026: `tool_choice: "none"` plus tools came
+    # back `finish_reason: tool_calls` with a `get_weather` call — the router
+    # forced its own tool over the client's explicit "do not call one". The same
+    # body upstream replaces the call with
+    # `<|tool_call_start|>[get_weather(city="Milano")]<|tool_call_end|>` in
+    # `content`, so "none" must drop the schemas before anything reads them.
+    none_body = {"tools": [{"type": "function", "function": {"name": "x"}}],
+                 "tool_choice": "none"}
+    assert R.tools_disabled(none_body) is True
+    assert R.tools_disabled({"tool_choice": {"type": "none"}}) is True
+    assert R.tools_disabled({"tool_choice": "auto"}) is False
+    assert R.tools_disabled({"tool_choice": "required"}) is False
+    assert R.tools_disabled({"tool_choice": {"type": "function",
+                                             "function": {"name": "x"}}}) is False
+    assert R.tools_disabled({}) is False
+    # An explicit function choice is returned to the caller, and only that shape.
+    assert R.chosen_tool({"tool_choice": {"type": "function",
+                                          "function": {"name": "get_weather"}}}) \
+        == "get_weather"
+    assert R.chosen_tool({"tool_choice": "auto"}) is None
+    assert R.chosen_tool({"tool_choice": "none"}) is None
+
+
+@case
 def the_catalogue_never_names_the_runtime():
     # Measured on the board, 8 Dec 2026: the embedding entry was the upstream
     # object verbatim — `owned_by: llama-swap`, `meta.llamaswap`, an

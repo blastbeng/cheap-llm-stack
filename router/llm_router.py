@@ -1712,6 +1712,39 @@ def has_image(messages: list[dict]) -> bool:
     return False
 
 
+def tools_disabled(body: dict) -> bool:
+    """True when the client explicitly turned the tool surface off.
+
+    OpenAI's `tool_choice: "none"` (or `{"type": "none"}`) means "answer in
+    text". llama-server parses the field and then ignores it: with `tools`
+    present it still installs the tool grammar and returns the call as
+    `<|tool_call_start|>[get_weather(city="Milano")]<|tool_call_end|>` inside
+    `content` (measured on the board, 8 Dec 2026), and the router's own forcing
+    overrode the client anyway — a user who switched tools off in Open WebUI
+    still got a `get_weather` call. The right reading of "none" is no schemas at
+    all: without them the model answers in prose, as the same probe showed.
+    """
+    choice = body.get("tool_choice")
+    if isinstance(choice, str):
+        return choice.strip().lower() == "none"
+    if isinstance(choice, dict):
+        return str(choice.get("type") or "").strip().lower() == "none"
+    return False
+
+
+def chosen_tool(body: dict) -> str | None:
+    """The function the client named in `tool_choice`, if any.
+
+    An explicit choice outranks the router's own forcing: the client said which
+    tool to call, so `force_tool` must not replace it with its guess.
+    """
+    choice = body.get("tool_choice")
+    if isinstance(choice, dict) and str(choice.get("type") or "").lower() == "function":
+        name = (choice.get("function") or {}).get("name")
+        return name if isinstance(name, str) and name else None
+    return None
+
+
 def has_tools(body: dict) -> bool:
     """The client offered tools on this turn."""
     tools = body.get("tools")
@@ -3353,6 +3386,15 @@ class Handler(BaseHTTPRequestHandler):
             shape = body_shape_error(body, path)
             if shape:
                 return self._invalid(shape, "messages" if "messages" in shape else "")
+            # "none" is an instruction the router used to override: it forced its
+            # own tool and the turn ended in a `tool_calls` a user had switched
+            # off. The schemas go before any of the tool machinery looks at them,
+            # so the turn is routed and answered as text (see tools_disabled).
+            if tools_disabled(body):
+                body.pop("tools", None)
+                body.pop("tool_choice", None)
+                raw = json.dumps(body).encode()
+                log("tool_choice=none: schemas dropped, the turn is answered as text")
             stream_options = body.get("stream_options")
             self._include_usage = bool(
                 isinstance(stream_options, dict) and stream_options.get("include_usage"))
@@ -3745,8 +3787,16 @@ class Handler(BaseHTTPRequestHandler):
                 log("synth: %d evidence items, compact turn, verification on"
                     % len(items))
             elif route == "tools" and has_tools(body):
-                forced = None
-                if TOOL_FORCE and not has_tool_history(msgs):
+                # An explicit `tool_choice: {"type": "function", ...}` is the
+                # client's decision and outranks the router's guess; forcing
+                # replaced it, which is the same mistake `none` was.
+                forced = chosen_tool(body)
+                if forced and forced not in {
+                        ((t.get("function") or t).get("name"))
+                        for t in (body.get("tools") or []) if isinstance(t, dict)}:
+                    log("tool_choice names %r, which is not in the surface" % forced)
+                    forced = None
+                if forced is None and TOOL_FORCE and not has_tool_history(msgs):
                     forced = force_tool(body.get("tools") or [], question)
                 if forced:
                     # Measured on this board, 3 runs per case, temperature 0:

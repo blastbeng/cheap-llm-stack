@@ -177,7 +177,19 @@ model is not asked to remember facts; it is asked to read the evidence in front 
 5. **Tool forcing** — for intents with exactly one right tool (weather, memory save,
    vector search, web search, read URL) the policy layer picks the tool, exposes it
    first with one neighbour, and calls at temperature 0. Measured on the 9-case
-   battery: the 1.2 B model alone scored 6/9; with forcing it is 9/9.
+   battery: the 1.2 B model alone scored 6/9; with forcing it is 9/9. The client's
+   own `tool_choice` outranks the guess: `{"type": "function", "function": …}` is
+   honoured verbatim (and ignored only when it names a tool that is not in the
+   surface), while `"none"` — or `{"type": "none"}` — drops the schemas before any
+   of the tool machinery reads them and the turn is answered as text. Measured on
+   the board, 8 Dec 2026: before, `tool_choice: "none"` plus a weather question
+   returned `finish_reason: tool_calls` with a `get_weather` call (the router forced
+   its own tool over the client's instruction; llama-server itself answers the same
+   body with `<|tool_call_start|>[get_weather(city="Milano")]<|tool_call_end|>` in
+   `content`, because it parses the field and ignores it); after, the same request
+   is `assistant` + `finish_reason: stop` + prose in 8.7 s, `auto` still forces
+   `get_weather` in 2.7 s, and an explicit `telegram_send_message` is the call
+   emitted.
 6. **MCP meta-tools** — a client can expose ten flat tools plus `find_tool`/
    `run_tool` over a catalogue of 116. The 1.2 B cannot drive that indirection
    (measured 0/3 on each hop: it answers in prose with `tool_choice` forced), so the
