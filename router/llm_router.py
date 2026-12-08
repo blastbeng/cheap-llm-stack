@@ -3124,8 +3124,9 @@ def apply_route_knobs(body: dict, route: str, why: str = "") -> dict:
                 if isinstance(body.get(f), int)]
         if caps and min(caps) < budget + ASSISTANT_ANSWER_MIN:
             tight = min(budget, TIGHT_CAP_BUDGET)
-            log("tight cap %d leaves no room for thought %d: budget %d (route=%s)"
-                % (min(caps), budget, tight, route))
+            if tight < budget:
+                log("tight cap %d leaves no room for thought %d: budget %d (route=%s)"
+                    % (min(caps), budget, tight, route))
             budget = tight
         body["reasoning_budget_tokens"] = budget
     return body
