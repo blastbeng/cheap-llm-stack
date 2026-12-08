@@ -1435,6 +1435,49 @@ JSON_NOTE = ("Reply with one valid JSON value only: no markdown fences, no "
              "commentary before or after it.")
 
 
+CHAT_ROLES = ("system", "developer", "user", "assistant", "tool", "function")
+# Endpoints whose body carries a chat transcript. `/v1/completions` is the
+# legacy prompt-in/text-out shape and is deliberately not in this list.
+CHAT_PATHS = ("/v1/chat/completions", "/api/chat")
+
+
+def body_shape_error(body, path: str) -> str | None:
+    """The structural checks a real chat API makes before any model work.
+
+    A malformed body used to reach the routing code and raise there: the
+    threaded handler answered nothing at all — connection closed, traceback in
+    the journal — for `"messages": "ciao"` and for `"tools": "x"`, and
+    `POST /v1/embeddings []` crashed on `body["model"] = ...` (measured on the
+    board, 8 Dec 2026). OpenAI answers 400 with a message; so does this router,
+    and the model is never called for a request that cannot be understood.
+    """
+    if not isinstance(body, dict):
+        return "the request body must be a JSON object"
+    route = path.split("?")[0]
+    if route in CHAT_PATHS:
+        messages = body.get("messages")
+        if messages is None:
+            return "'messages' is required"
+        if not isinstance(messages, list):
+            return "'messages' must be an array"
+        if not messages:
+            return "'messages' must contain at least one message"
+        for index, message in enumerate(messages):
+            if not isinstance(message, dict):
+                return "messages[%d] must be an object" % index
+            role = message.get("role")
+            if not isinstance(role, str) or role not in CHAT_ROLES:
+                return ("messages[%d]: invalid 'role' %r" % (index, role))
+            # An assistant turn may carry `tool_calls` and a null content; every
+            # other role must say something.
+            if role != "assistant" and message.get("content") is None:
+                return "messages[%d]: 'content' is required" % index
+    tools = body.get("tools")
+    if tools is not None and not isinstance(tools, list):
+        return "'tools' must be an array"
+    return None
+
+
 def wants_json(body: dict):
     """The JSON contract a request asks for, or None.
 
@@ -3088,6 +3131,13 @@ class Handler(BaseHTTPRequestHandler):
         sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
 
     # -- helpers ---------------------------------------------------------------
+    def _invalid(self, message: str, param: str = "") -> None:
+        """The OpenAI-shaped 400 for a body that cannot be understood."""
+        return self._json(400, {"error": {"message": message,
+                                          "type": "invalid_request_error",
+                                          "param": param,
+                                          "code": "invalid_request"}})
+
     def _json(self, code: int, payload: dict) -> None:
         body = json.dumps(payload).encode()
         self.send_response(code)
@@ -3208,6 +3258,9 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.loads(raw or b"{}")
             except Exception:
                 return self._json(400, {"error": {"message": "invalid json"}})
+            shape = body_shape_error(body, path)
+            if shape:
+                return self._invalid(shape)
             body["model"] = "embedding-model"
             # A client's own text is fitted like every other wire bound: llama.cpp
             # answers a single oversized input with 400 exceed_context_size_error
@@ -3225,6 +3278,12 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.loads(raw or b"{}")
             except Exception:
                 return self._json(400, {"error": {"message": "invalid json"}})
+            # A body the router cannot read must be a 400 before anything looks
+            # at it: `"messages": "ciao"` used to raise in the routing code and
+            # the client got a closed connection with no response.
+            shape = body_shape_error(body, path)
+            if shape:
+                return self._invalid(shape, "messages" if "messages" in shape else "")
             stream_options = body.get("stream_options")
             self._include_usage = bool(
                 isinstance(stream_options, dict) and stream_options.get("include_usage"))

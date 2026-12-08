@@ -997,6 +997,54 @@ CASES = [
     ("verify-invented-number",
      verify_rejects_invented_number,
      True, "1936 is in neither question nor evidence: still unsupported"),
+
+    # --- a body the router cannot read is a 400, not a dead connection -------
+    # Measured on the board, 8 Dec 2026: `"messages": "ciao"`, `"tools": "x"`
+    # and `POST /v1/embeddings []` each raised inside the threaded handler and
+    # the client got a closed connection with no status and no body.
+    ("shape-messages-string",
+     lambda: R.body_shape_error({"messages": "ciao"}, "/v1/chat/completions") is not None,
+     True, "the measured crash: a string where an array belongs"),
+    ("shape-tools-string",
+     lambda: R.body_shape_error(
+         {"messages": [{"role": "user", "content": "x"}], "tools": "x"},
+         "/v1/chat/completions") is not None,
+     True, "the second measured crash"),
+    ("shape-embeddings-list",
+     lambda: R.body_shape_error([], "/v1/embeddings") is not None,
+     True, "the third measured crash"),
+    ("shape-no-messages",
+     lambda: R.body_shape_error({"model": "auto"}, "/v1/chat/completions") is not None,
+     True, "a chat body without messages is not a chat"),
+    ("shape-empty-messages",
+     lambda: R.body_shape_error({"messages": []}, "/v1/chat/completions") is not None,
+     True, "an empty transcript is not a chat either"),
+    ("shape-bad-role",
+     lambda: R.body_shape_error(
+         {"messages": [{"role": "wizard", "content": "x"}]},
+         "/v1/chat/completions") is not None,
+     True, "a role no client can execute"),
+    ("shape-null-user-content",
+     lambda: R.body_shape_error(
+         {"messages": [{"role": "user", "content": None}]},
+         "/v1/chat/completions") is not None,
+     True, "a user turn with nothing in it"),
+    ("shape-vision-parts-ok",
+     lambda: R.body_shape_error(
+         {"messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]},
+         "/v1/chat/completions") is None,
+     True, "content parts stay legal"),
+    ("shape-tool-loop-ok",
+     lambda: R.body_shape_error(
+         {"messages": [{"role": "user", "content": "x"},
+                       {"role": "assistant", "content": None,
+                        "tool_calls": [{"id": "call_1"}]},
+                       {"role": "tool", "tool_call_id": "call_1", "content": "r"}]},
+         "/v1/chat/completions") is None,
+     True, "an assistant tool call may carry a null content"),
+    ("shape-completions-prompt",
+     lambda: R.body_shape_error({"prompt": "x"}, "/v1/completions") is None,
+     True, "the legacy prompt shape is not a chat transcript"),
 ]
 
 
