@@ -23,3 +23,5 @@ __pycache__/
 
 # ONNX sidecar weights (NLI/reranker) are board-local, like models/
 /onnx/
+/training/data/
+/training/out/
