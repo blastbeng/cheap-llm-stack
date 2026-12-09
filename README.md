@@ -754,6 +754,32 @@ the headers, reading the body or relaying the stream — measured: noticed in
 
 ---
 
+## Distillation (measured, rejected once)
+
+`scripts/distill_gen.py` + `training/train_qlora.py` are the pipeline that turns a
+bigger teacher (`groq/qwen/qwen3.8-27b`, 0.5 s per call) into a fine-tune of the
+4B: tool calls are templated so their labels are exact, prose comes from the
+teacher and passes a mechanical check (a citation, no figure absent from its own
+evidence), and the held-out split is by scenario family so a paraphrase cannot
+leak the answer.
+
+Two runs (187 and 200 examples, QLoRA r=16, 3 epochs, 1e-4) were gated against
+the same batteries as the shipped model and **rejected**:
+
+| | bakeoff v1 | toolcheck | grounded | p50 tool | tok/s |
+|---|---|---|---|---|---|
+| published 4B | 32/37 | 9/9 | 7/7 | 15.8 s | 2.15 |
+| FT v1 (through the router) | 31/37 | **8/9** | **6/7** | 33.1 s | 1.62 |
+| FT v1 (tier direct) | 32/37 | — | — | 15.2 s | 2.65 |
+
+It is 23 % faster and fixes one grounding case, and it loses instruction
+following: it calls a tool on "come posso migliorare il mio sonno?" and answers
+the multihop case in English. 200 examples is too small for that trade to come
+out ahead, and the failure is a label ratio, not a data bug. The next attempt is
+lr 5e-5 over 2 epochs on a set where the no-call family is ~40 % of the tool
+turns (`distill_gen.py` v4) - it needs a GPU, and a candidate only earns a route
+by beating the row above.
+
 ## Test batteries
 
 ```bash
