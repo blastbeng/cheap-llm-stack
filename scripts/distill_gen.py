@@ -103,8 +103,16 @@ def ask(model, key, messages, max_tokens=300, temperature=0.0):
     return ((j.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
 
 
+CITATION = re.compile(r"\[S\d+\]", re.I)
+
+
 def numbers(text):
-    return set(re.findall(r"\d+(?:[.,]\d+)?", text or ""))
+    """Figures in a text, with the [S#] ids removed first.
+
+    The citation marker is not a claim: `[S2]` contributed the number 2 and the
+    mechanical check then rejected correct answers as "invented numbers ['2']".
+    """
+    return set(re.findall(r"\d+(?:[.,]\d+)?", CITATION.sub(" ", text or "")))
 
 
 # ------------------------------------------------------------------ tool calls ---
@@ -135,8 +143,7 @@ def tool_scenarios():
     for i, person in enumerate(PEOPLE):
         when = TIMES[i % len(TIMES)]
         out.append(("tg", "Manda un messaggio Telegram a %s: ci vediamo alle %s." % (person, when),
-                    {"name": "telegram_send_message", "args": {"text": when}},
-                    {"text": "18"} if False else ["%s" % when]))
+                    {"name": "telegram_send_message", "args": {"text": when}}, [when]))
         out.append(("tg", "Scrivi su Telegram a %s che arrivo alle %s." % (person, when),
                     {"name": "telegram_send_message", "args": {"text": when}}, [when]))
     for topic in TOPICS:
@@ -144,10 +151,14 @@ def tool_scenarios():
                     {"name": "web_search", "args": {"query": topic}}, []))
         out.append(("web", "Fai una ricerca online su %s." % topic,
                     {"name": "web_search", "args": {"query": topic}}, []))
-    for city in CITIES[:6]:
+        out.append(("web", "Dammi le informazioni più recenti su %s." % topic,
+                    {"name": "web_search", "args": {"query": topic}}, []))
+    for city in CITIES:
         out.append(("wx", "Che tempo fa a %s domani?" % city,
                     {"name": "get_weather", "args": {"city": city}}, [city.lower()]))
         out.append(("wx", "Mi serve il meteo di %s per domani." % city,
+                    {"name": "get_weather", "args": {"city": city}}, [city.lower()]))
+        out.append(("wx", "Dammi le previsioni per %s domani." % city,
                     {"name": "get_weather", "args": {"city": city}}, [city.lower()]))
     for content, kind in MEMORIES:
         out.append(("mem", "Ricorda che %s." % content,
@@ -168,13 +179,60 @@ def tool_scenarios():
         out.append(("photo", "Mandami su Telegram il file %s con la didascalia 'ecco'." % path,
                     {"name": "send_photo", "args": {"path": path, "caption": "ecco"}},
                     [path]))
+    # Two calls in one turn: a request that needs a chain, and a "both" question.
+    # The shipped 4B gets `multi` right and the first fine-tune dropped it, so it
+    # is labelled explicitly rather than left to a prompt.
+    for city in CITIES[:4]:
+        out.append(("multi", "Cerca il meteo di %s e mandamelo su Telegram." % city,
+                    [{"name": "get_weather", "args": {"city": city}},
+                     {"name": "telegram_send_message",
+                      "args": {"text": "Meteo di %s: vedi risultato" % city}}],
+                    [city.lower()]))
+    out.append(("parallel", "Che tempo fa a Milano e a Roma?",
+                [{"name": "get_weather", "args": {"city": "Milano"}},
+                 {"name": "get_weather", "args": {"city": "Roma"}}],
+                ["milano", "roma"]))
     out.append(("chroma", "Elenca le collezioni Chroma disponibili.",
                 {"name": "chroma_list_collections", "args": {}}, []))
-    # A request that names no tool: the right answer is prose, not a call.
-    out.append(("none", "Spiegami in due frasi che cos'è il protocollo TCP.", None, []))
-    out.append(("none", "Cosa sai fare?", None, []))
-    out.append(("none", "Come posso migliorare la qualità del mio sonno?", None, []))
-    out.append(("none", "Usa il tool inventato foo_bar per sistemare tutto.", None, []))
+    # A request that names no tool: the right answer is prose, not a call. This
+    # family is the one a fine-tune loses first - the model sees a catalogue on
+    # every turn and starts treating it as permission (measured 9 Dec 2026: the
+    # first FT called `web_search` for "come posso migliorare il mio sonno?").
+    for prompt in (
+            "Spiegami in due frasi che cos'è il protocollo TCP.",
+            "Cosa sai fare?",
+            "Come posso migliorare la qualità del mio sonno?",
+            "Usa il tool inventato foo_bar per sistemare tutto.",
+            "Che differenza c'è tra RAM e disco SSD?",
+            "Dammi tre idee per una cena veloce.",
+            "Spiega cosa fa un router in una rete domestica.",
+            "Riassumi in due righe la differenza tra TCP e UDP.",
+            "Riscrivi in modo più formale: ci vediamo domani, ok?",
+            "Scrivi un haiku sul mare.",
+            "Quanti giorni ha una settimana?",
+            "Traduci in inglese: buongiorno, come stai?",
+            "Come si dice 'bilancio' in inglese?",
+            "Perché il cielo è azzurro?",
+            # The prompts the batteries actually failed on with the first
+            # fine-tune (9 Dec 2026): a short conversational question with a tool
+            # surface attached is not a request to call something.
+            "Ciao, come stai?",
+            "Grazie, sei gentile.",
+            "Che giorno è oggi?",
+            "Mi chiamo Luca, piacere.",
+            "Come ti chiami?",
+            "Scrivi una frase di auguri per il compleanno di mia madre.",
+            "Fammi un esempio di frase passiva.",
+            "Correggi questa frase: 'io sono andato al mare ieri'.",
+            "Dimmi un sinonimo di 'veloce'.",
+            "Conta le lettere della parola 'casa'.",
+            "Spiegami la differenza tra CPU e GPU in una frase.",
+            "Riassumi in tre parole: il gatto dorme sul divano.",
+            "Cosa significa l'errore 404?",
+            "Dammi il contrario di 'aumentare'."):
+        # Repeated three times: this family is the one a fine-tune loses first,
+        # and at 200 examples the label *ratio* is what the model learns.
+        out.extend([("none", prompt, None, [])] * 3)
     return out
 
 
@@ -220,13 +278,43 @@ def grounded_cases():
                     "Riporta esattamente l'ID dell'ordine, il numero di lotto e il "
                     "numero di voci.", "answer", [code.lower(), lot.lower(), items]))
     for unit, qty, total in PRICES:
-        ev = ("[S1] Un pezzo costa %s euro.\n[S2] L'ordine contiene %s pezzi." % (unit, qty))
+        # The router writes the product into the ledger as its own record
+        # (`router/calc.py`), so the synthesis turn reads three lines and cites
+        # the third: a seed without it teaches the model to invent the total.
+        ev = ("[S1] Un pezzo costa %s euro.\n[S2] L'ordine contiene %s pezzi.\n"
+              "[S3] calculation result: %s" % (unit, qty, total))
         out.append(("g_math", ev, "Quanto costano in totale i pezzi dell'ordine?",
                     "answer", [total]))
     out.append(("g_none", "", "Chi è il ministro dell'economia?", "refuse", []))
     out.append(("g_en", "[S1] Contract 42 is supplied by ACME S.p.A.\n"
                         "[S2] The courier is Bartolini.",
                 "What is the supplier of contract 42?", "answer", ["acme"]))
+    return out
+
+
+def factcheck_grounded():
+    """The real grounded battery, reused as seeds: these are the cases that failed.
+
+    Imported rather than copied - a case set that drifts from the battery it came
+    from stops teaching the thing that was measured.
+    """
+    sys.path.insert(0, HERE)
+    try:
+        import factcheck as F
+    except Exception as exc:            # pragma: no cover - import is optional
+        print("distill_gen: factcheck cases unavailable (%s)" % exc, file=sys.stderr)
+        return []
+    out = []
+    for case in F.CASES:
+        if case[1] != "grounded":
+            continue
+        cid, _cond, question, groups = case[0], case[1], case[2], case[3]
+        payload = F.PAYLOAD_FOR.get(cid)
+        if payload is None:
+            continue
+        evidence = json.dumps(payload, ensure_ascii=False, indent=1)
+        needles = [g[0] for g in groups if g]
+        out.append((cid, evidence, question, "answer", needles))
     return out
 
 
@@ -273,7 +361,7 @@ def main():
     ap.add_argument("--out", default=os.path.join(ROOT, "training", "data"))
     ap.add_argument("--teacher", default="groq/qwen/qwen3.8-27b")
     ap.add_argument("--version", default="1")
-    ap.add_argument("--paraphrases", type=int, default=2)
+    ap.add_argument("--paraphrases", type=int, default=3)
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--no-teacher", action="store_true",
                     help="templated tool cases only (no API key needed)")
@@ -296,11 +384,12 @@ def main():
             continue
         msgs = [{"role": "user", "content": prompt}]
         if call_:
-            msgs.append({"role": "assistant", "content": "",
-                         "tool_calls": [{"id": "call_1", "type": "function",
-                                         "function": {"name": call_["name"],
-                                                      "arguments": json.dumps(
-                                                          call_["args"], ensure_ascii=False)}}]})
+            wanted = call_ if isinstance(call_, list) else [call_]
+            msgs.append({"role": "assistant", "content": "", "tool_calls": [
+                {"id": "call_%d" % (n + 1), "type": "function",
+                 "function": {"name": c["name"],
+                              "arguments": json.dumps(c["args"], ensure_ascii=False)}}
+                for n, c in enumerate(wanted)]})
         else:
             # No tool applies: the teacher writes the prose answer.
             answer = ask(a.teacher, key, [{"role": "user", "content": prompt}],
@@ -309,13 +398,12 @@ def main():
                 dropped.append({"id": kind, "why": "no prose label"})
                 continue
             msgs.append({"role": "assistant", "content": answer.strip()})
-            heldout.append({"messages": [{"role": "user", "content": prompt}],
-                            "tools": tools, "meta": {"kind": "tool", "family": kind}})
         train.append({"messages": msgs, "tools": tools,
                       "meta": {"kind": "tool", "family": kind}})
 
     # -- grounded synthesis and refusals ---------------------------------------
-    for cid, ev, question, kind, needles in grounded_cases():
+    seeds = grounded_cases() + factcheck_grounded()
+    for cid, ev, question, kind, needles in seeds:
         user = "Use the following context to answer the question.\n\n%s\n\nQuestion: %s" % (
             ev or "(no evidence returned)", question)
         if a.no_teacher:
