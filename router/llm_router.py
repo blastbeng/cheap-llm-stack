@@ -420,6 +420,42 @@ GROUNDING = os.environ.get("ROUTER_GROUNDING", "1") == "1"
 VERIFY = os.environ.get("ROUTER_VERIFY", "1") == "1"
 # Minimum embedding similarity between a claim and its best evidence sentence.
 VERIFY_MIN = float(os.environ.get("ROUTER_VERIFY_MIN", "0.55"))
+# Multilingual entailment sidecar. The embedding verifier cannot see a wrong
+# relation between two true entities; this one can. Empty URL = disabled, and a
+# sidecar that is down leaves the old verdict untouched.
+NLI_URL = os.environ.get("ROUTER_NLI_URL", "").strip()
+NLI_MIN = float(os.environ.get("ROUTER_NLI_MIN", "0.55"))
+NLI_TIMEOUT = float(os.environ.get("ROUTER_NLI_TIMEOUT", "4"))
+_nli_cache: dict = {}
+_nli_lock = threading.Lock()
+_NLI_CACHE_MAX = 512
+
+
+def nli_score(premise: str, hypothesis: str):
+    """Entailment probability for (evidence, claim), or None if unavailable."""
+    if not NLI_URL:
+        return None
+    key = ((premise or "")[:400], (hypothesis or "")[:400])
+    with _nli_lock:
+        if key in _nli_cache:
+            return _nli_cache[key]
+    body = json.dumps({"premise": (premise or "")[:2000],
+                       "hypothesis": (hypothesis or "")[:1000]}).encode()
+    req = urllib.request.Request(NLI_URL, data=body,
+                                 headers={"Content-Type": "application/json"})
+    score = None
+    try:
+        with urllib.request.urlopen(req, timeout=NLI_TIMEOUT) as resp:
+            payload = json.loads(resp.read().decode("utf-8", "replace"))
+        score = float(payload.get("entailment"))
+    except Exception as exc:
+        log("nli unavailable: %s" % exc)
+    if score is not None:
+        with _nli_lock:
+            if len(_nli_cache) >= _NLI_CACHE_MAX:
+                _nli_cache.clear()
+            _nli_cache[key] = score
+    return score
 # Share of claims that must be supported for the answer to pass unchanged.
 VERIFY_MIN_RATIO = float(os.environ.get("ROUTER_VERIFY_MIN_RATIO", "0.9"))
 # One bounded rewrite when the verifier flags claims. 0 disables the retry.
@@ -455,6 +491,12 @@ FACT_RE = re.compile(
     r"(?:(\d+(?:[.,]\d+)?)\s*(€|eur|euro|kg|cm|mm)(?![a-z]))"
     r"|(?:(?:€|eur|euro)\s*(\d+(?:[.,]\d+)?)(?![\d.,]))", re.I)
 SYNTH_TEMPERATURE = float(os.environ.get("ROUTER_SYNTH_TEMPERATURE", "0.2"))
+# A synthesis turn is a read-and-cite job: the evidence that matters is the
+# newest ledger, not the whole thread. On the 4B (~12 tok/s prefill) a 4 k synth
+# prompt cost 316 s on the 1.5 kB `synthweb` case; 2048 keeps the evidence and
+# the question while cutting the older turns first. `0` falls back to the model
+# cap.
+SYNTH_MAX = int(os.environ.get("ROUTER_BUDGET_MAX_SYNTH", "2048"))
 # A question about a named entity, with no tool surface and no evidence, gets a
 # deterministic "non posso verificarlo" instead of a model call. This is the one
 # place where refusing is the correct answer, and a 1.2-1.7B model asked to
@@ -4855,7 +4897,10 @@ class Handler(BaseHTTPRequestHandler):
         # the model that was actually chosen. It is the only place where the
         # final body is known — the tool-cap pass above runs before the route is
         # decided and cannot see the synth turn the router rebuilds.
-        raw, trimmed = BUDGET.fit_bytes(raw, model, tokenizer_cap(raw, model))
+        cap = tokenizer_cap(raw, model)
+        if route == "synth" and SYNTH_MAX > 0:
+            cap = SYNTH_MAX if cap is None else min(cap, SYNTH_MAX)
+        raw, trimmed = BUDGET.fit_bytes(raw, model, cap)
         if trimmed is not None and trimmed.changed:
             log(trimmed.line())
             if not trimmed.fits:
@@ -5176,7 +5221,8 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return data
         best, best_key = data, (0, 0.0)
-        r = G.verify(first_text, items, embed, VERIFY_MIN)
+        r = G.verify(first_text, items, embed, VERIFY_MIN,
+                     nli_fn=nli_score, nli_min=NLI_MIN)
         best_key = (r["supported"], r["ratio"])
         for _ in range(SYNTH_SAMPLES - 1):
             conn, headers = self._upstream("POST", path)
@@ -5185,7 +5231,8 @@ class Handler(BaseHTTPRequestHandler):
                 resp = conn.getresponse()
                 candidate = resp.read()
                 text = json.loads(candidate)["choices"][0]["message"].get("content") or ""
-                r = G.verify(text, items, embed, VERIFY_MIN)
+                r = G.verify(text, items, embed, VERIFY_MIN,
+                             nli_fn=nli_score, nli_min=NLI_MIN)
                 key = (r["supported"], r["ratio"])
                 if key > best_key:
                     best, best_key = candidate, key
@@ -5314,7 +5361,8 @@ class Handler(BaseHTTPRequestHandler):
             follows for the tool surface.
             """
             try:
-                return G.verify(text, items, embed, VERIFY_MIN, question=question)
+                return G.verify(text, items, embed, VERIFY_MIN, question=question,
+                                nli_fn=nli_score, nli_min=NLI_MIN)
             except Exception as exc:
                 log("verify unavailable: %s: %s" % (type(exc).__name__, exc))
                 return None

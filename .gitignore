@@ -20,3 +20,6 @@
 # python bytecode
 __pycache__/
 *.pyc
+
+# ONNX sidecar weights (NLI/reranker) are board-local, like models/
+/onnx/

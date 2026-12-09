@@ -280,7 +280,7 @@ def _cosine(a: list[float], b: list[float]) -> float:
 
 
 def verify(answer: str, items: list[dict], embed_fn, threshold: float = 0.55,
-           question: str = "") -> dict:
+           question: str = "", nli_fn=None, nli_min: float = 0.55) -> dict:
     """Check every claim against the ledger.
 
     Returns `{"total", "supported", "unsupported": [claim...], "ratio"}`.
@@ -352,6 +352,22 @@ def verify(answer: str, items: list[dict], embed_fn, threshold: float = 0.55,
         # ("Forniture Elvel" is the shop in the result title) but the payload
         # never said it was the courier. Bind role and value in one item.
         rel_ok = _relation_ok(bare, items)
+        # A lexicon sees the role word and the value in one line; it cannot see
+        # that the sentence asserts a different relation. The multilingual NLI
+        # sidecar can: the evidence line is the premise, the claim is the
+        # hypothesis, and a low entailment means the line does not support it.
+        # Applied only to role claims (the documented weak spot) and skipped on
+        # denials, which assert no relation. A sidecar that is missing or slow
+        # returns None and leaves the old verdict untouched.
+        if ok and rel_ok and nli_fn is not None and roles_of(bare) and not re.search(
+                r"\b(non|nessun[oa]?|sconosciut[oa])\b", bare, re.I):
+            premise = (best or {}).get("text") or ""
+            try:
+                entailment = nli_fn(premise, bare)
+            except Exception:
+                entailment = None
+            if entailment is not None and entailment < nli_min:
+                rel_ok = False
         if ok and rel_ok:
             supported += 1
         else:

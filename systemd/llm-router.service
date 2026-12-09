@@ -79,6 +79,9 @@ Environment=ROUTER_BUDGET_MAX_CHAT=4096
 # result.
 Environment=ROUTER_BUDGET_MAX_TOOL=4096
 Environment=ROUTER_BUDGET_MAX_RAG=4096
+# Synthesis reads the newest ledger and cites it; it does not need the whole
+# thread. 2048 keeps the evidence and cuts the 316 s prefill outlier.
+Environment=ROUTER_BUDGET_MAX_SYNTH=2048
 # Loop guard: after 10 tool results a turn answers with what it has. The schemas
 # stay in the request — removing them (or tool_choice:"none", same thing) makes
 # llama.cpp stop parsing and the model's `<tool_call>` markup leak into `content`
@@ -97,6 +100,15 @@ Environment=ROUTER_VERIFY=1
 Environment=ROUTER_VERIFY_MIN=0.55
 Environment=ROUTER_VERIFY_MIN_RATIO=0.9
 Environment=ROUTER_VERIFY_REPAIR=1
+# Multilingual NLI sidecar (mDeBERTa XNLI int8, Italian included). Measured on
+# the board, 9 Dec 2026: it scores 0.915 entailment for premise
+# "il contratto 99 ha come fornitore ACME" -> hypothesis "il corriere del
+# contratto 99 è ACME", i.e. it accepts a wrong role swap, which is the exact
+# gap it was meant to close. It is therefore OFF: the lexicon keeps the role
+# check, and the sidecar code/unit/model stay for a model that passes the pair.
+# Enable by setting this URL and `systemctl enable --now llm-nli`.
+Environment=ROUTER_NLI_URL=
+Environment=ROUTER_NLI_MIN=0.55
 # Dynamic tool surface: keep the 4 most relevant schemas plus the ones already
 # used in the loop (31 MCP schemas are 7 640 prompt tokens on this board).
 Environment=ROUTER_TOOLS_DYNAMIC=1

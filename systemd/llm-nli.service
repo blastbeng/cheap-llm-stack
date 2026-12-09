@@ -1,0 +1,22 @@
+[Unit]
+Description=cheap-llm-stack ONNX NLI sidecar (multilingual entailment)
+Documentation=file:///opt/cheap-llm-stack/onnx_sidecar.py
+After=network.target
+
+[Service]
+Type=simple
+User=blast
+Group=blast
+WorkingDirectory=/opt/cheap-llm-stack
+Environment=NLI_HOST=127.0.0.1
+Environment=NLI_PORT=10900
+Environment=NLI_MAX_LEN=512
+ExecStart=/usr/bin/python3 /opt/cheap-llm-stack/onnx_sidecar.py
+Restart=always
+RestartSec=3
+# The model is 338 MB int8; runtime buffers stay under this. A runaway is a
+# sidecar restart, never the board's OOM killer.
+MemoryMax=1200M
+
+[Install]
+WantedBy=multi-user.target

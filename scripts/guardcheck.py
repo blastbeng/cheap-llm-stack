@@ -158,7 +158,7 @@ def repair_cannot_make_the_answer_worse():
     first = "Il prezzo è 649 euro. [S1]"
     rewrite = "Il prezzo è 399 euro. [S1]"
 
-    def fake_verify(text, items, embed, minimum, question=""):
+    def fake_verify(text, items, embed, minimum, question="", **kwargs):
         if text == first:
             return {"ratio": 0.60, "supported": 3, "total": 5,
                     "unsupported": ["a", "b"], "relations": []}
