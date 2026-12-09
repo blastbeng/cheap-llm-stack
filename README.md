@@ -43,84 +43,70 @@ curl/agents─┘    │  · dynamic tool surface (top-k schemas)       │
                                  │ OpenAI API
                  ┌───────────────▼──────────────────────────────┐
                  │  llama-swap  :10001  (model pool, groups)     │
-                 └───┬────────┬────────┬────────┬────────┬──────┘
-                     │        │        │        │        │
-                  embedding  chat     tool     rag     extract / deep / vision
-                  Qwen3     LFM3     LFM2     Qwen3    LFM2-350M / Qwen3-4B / LFM3-VL
-                  0.6B      1.7B     1.2B-T   1.7B     (on demand)
+                 └───┬──────────────────┬─────────────────────┘
+                     │                  │
+              embedding-model          tool            chat ─┐   vision ─┐
+              Qwen3-Emb-0.6B      Qwen3.5-4B + MTP   Qwen3.5-2B  LFM3-VL │
+              (core, persistent)  (core, persistent) (heavy: they swap) ─┘
 ```
 
-`core` group (always resident): embedding + fast + tool + rag + extract. Those
-GGUF files are **3.8 GB**, but with the 16k windows the group's *committed*
-memory is **8.6 GB** (RSS + swap, measured 7 Dec 2026: chat 2.2, rag 3.1,
-tool 1.5, embedding 1.4, extract 0.5) — KV cache and compute buffers are real,
-not page cache. `vision` (~2.4 GB) still loads on top of that and fits. `deep`
-does not: it reached 3.6 GB, drove zram to 100 % (swap free 25 MB,
-MemAvailable 422 MB) and earlyoom killed it after ~2 minutes, so
-`ROUTER_DEEP_TIER=0` and `auto` never selects it (`model: deep` is re-homed to
-`rag`). `deep` and `vision` still share the `heavy` group so they can never be
-resident together. Turning `deep` back on needs **>=2 GB freed from core first**.
+`core` is `embedding-model` + `tool`, `swap: false`, `persistent: true`: 6.9 GB
+committed, warm at every request, and no eviction to pay for with a microSD read.
+`heavy` is `chat` + `vision` with `swap: true`, so an image turn evicts the 2B and
+never the 4B. With all three warm the board measures 9.4 GB RSS, 60 MB of swap and
+~1 GB of page cache (9 Dec 2026); that is the ceiling this hardware has, and every
+additional resident model is a swap story waiting to happen.
 
 ---
 
 ## Models
 
-| id | model | size | decode | prefill | role |
+Four ids, and only two of them answer text.
+
+| id | model | GGUF | decode | prefill | role |
 |---|---|---|---|---|---|
-| `embedding-model` | Qwen3-Embedding-0.6B Q8_0 | 0.64 GB | — | — | routing prototypes, RAG, memory (1024-d) |
-| `chat` | LFM3-1.7B Q4_0 | 1.05 GB | 10 tok/s | 60 tok/s | chitchat, query rewriting, general answers |
-| `tool` | LFM2-1.2B-Tool Q4_0 | 0.66 GB | 14 tok/s | 87 tok/s | emits one native tool call, non-thinking |
-| `rag` | Qwen3-1.7B Q4_K_M | 1.22 GB | 7.3 tok/s | 30 tok/s | synthesis from the evidence pack; the reasoning tier, thinking on for `reason` turns |
-| `extract` | LFM2-350M-Extract Q4_0 | 0.21 GB | 42 tok/s | 278 tok/s | schema-shaped JSON extraction |
-| `deep` | Qwen3-4B-Instruct-2507 Q4_K_M | 2.38 GB | 3.4 tok/s | 12 tok/s | opt-in precision tier: **not reachable on this board** (`ROUTER_DEEP_TIER=0`) — 8.6 GB core + 3.6 GB deep exhausts zram; `model: deep` is re-homed to `rag` |
-| `vision` | LFM3-VL-2B + mmproj | 1.25 GB | — | — | images, OCR, screenshots |
+| `embedding-model` | Qwen3-Embedding-0.6B Q8_0 | 0.64 GB | — | ~78 tok/s | route prototypes, tool ranking, evidence ranking, claim verification (1024-d) |
+| `chat` | Qwen3.5-2B Q4_0 | 1.21 GB | 7.1 tok/s | ~30 tok/s | chitchat, one-liners, rewrite |
+| `tool` | Qwen3.5-4B Q4_0 + MTP | 2.67 GB | 3.0 tok/s | 17-19 tok/s | tool calls, synthesis from the ledger, reasoning, JSON extraction, the verifier's judge |
+| `vision` | LFM3-VL-2B + mmproj | 1.25 GB | — | — | images, OCR, screenshots, on demand |
 
-Every model answers to exactly one id: llama-swap carries no `aliases:` entries,
-so **llama-swap's** `GET /v1/models` lists exactly the seven ids above and
-nothing else. The router does not forward that list: measured on the board, 7
-Dec 2026, it did, so the list a client read carried six ops ids (`chat`, `deep`,
-`extract`, `rag`, `tool`, `vision`) beside the two public ones — each of them a
-way to pin a tier and bypass every routing decision. Its own `GET /v1/models`
-now advertises exactly `auto` and `embedding-model`, and both entries are built
-from one template of its own (`public_catalogue`): the embedding entry used to be
-llama-swap's object verbatim — `owned_by: llama-swap`, a `meta.llamaswap` block,
-an `architecture` block and, worst, `capabilities.function_calling: true` with
-`supported_parameters: ["tools", "tool_choice"]` (measured on the board, 8 Dec
-2026), i.e. the runtime named on the public wire and a tool surface advertised by
-a model that cannot call a tool. Now every entry says `owned_by:
-cheap-llm-stack`, the embedder declares only `embeddings`, and no entry carries
-upstream bookkeeping. A tier id is still honoured
-when a client sends it explicitly (that is how an operator debugs one tier), it
-is just never listed. A client can also send the router's *route* names —
-`fast`/`assistant` → `chat`,
-`reason`/`synth` → `rag`, `tools` → `tool`, `extract` → `extract`, `vision`/
-`vision-docs` → `vision`, `deep` → `deep`, `embedding` → `embedding-model` — plus
-the magic `auto`; the router resolves a route to its model and that route's
-sampling knobs before the request reaches llama-swap. One exception: `deep` is
-turned off on this board (`ROUTER_DEEP_TIER=0`): `auto` never selects it, and an
-explicit `model: deep` is re-homed to `rag` rather than loading a tier that does
-not fit.
-Otherwise `auto` reaches every tier by itself: `chat` for a short turn, `tool`
-when a call is needed, `rag` for synthesis or reasoning, `extract` for
-schema-shaped JSON, `vision` when the turn carries a picture, `embedding-model`
-for `/v1/embeddings`.
+`tool` carries every job that needs judgement: fill a schema, read a ledger, decide
+an entailment, write from evidence. `chat` exists because most turns need none of
+that and a 2B answers them 2.3x faster. The split was measured, not assumed: on the
+bakeoff golden set (19 tool cases, 10 grounded, 8 chat) the 4B scored **33/37**
+against **30/37** for the five-model stack it replaced, while the 2B alone managed
+8/8 chat at 7.1 tok/s and 6/10 on tool cases — exactly the work it is not given. A
+9B Q4_K_M was also measured: same quality on this golden set (17/19 tool, 8/10
+grounded) at 1.07 tok/s, so it is not on the board at all.
 
-Prefill in that table is a **short-prompt** figure. The cost per token rises with
-the context (LFM3 is a tri-hybrid backbone), so the number that matters for a
-budget is the one measured at length: 7 Dec 2026, cold — `chat` 36.9 tok/s at
-4 724 tokens, `tool` 19.8 tok/s at 10 096, `rag` 10.6 tok/s at 4 096.
+`--spec-type draft-mtp --spec-draft-n-max 2` on `tool`: the model's own
+multi-token-prediction head drafts, the model verifies, 2.5 -> 3.03 tok/s measured
+with 86-90 % acceptance. `scripts/mtpcheck.py` proves it is still drafting after
+every rebuild, because a build that drops the flag starts, answers and looks
+correct — just 30-40 % slower, which no other check would notice.
 
-That gap is why a pasted document is summarised by `assistant` and not by
-`reason`. Measured on the board, 8 Dec 2026, the same 4.4-4.6 k-token document
-with `Riassumi in tre punti`, back to back on an idle board: `reason` (Qwen3-1.7B,
-256-token thought, 768-token ceiling) needed **572.6 s** for 183 tokens — 8.8
-tok/s prefill, 3.48 tok/s decode — while `assistant` (`chat`, LFM3-1.7B, 32-token
-thought, same ceiling) finished the same job in **146.4 s** for 207 tokens, at
-37.4 tok/s prefill and 7.02 tok/s decode, with the three points equally complete.
-The tri-hybrid backbone is what pays for itself here: the same 1.7B parameters
-prefill 4x faster once only six global layers keep a full cache. A summary is a
-restatement, so it also does not buy a 256-token thought: the reason
-`summarize-long` drops to the low-complexity budget (32).
+Resident set: `embedding-model` + `tool` are the `core` group (persistent, never
+evicted, ~6.9 GB committed); `chat` shares the `heavy` group with `vision` and
+`swap: true`, so a rare image turn evicts the 2B instead of pushing the board over
+12 GB. Measured 9 Dec 2026 with all three warm: **9.4 GB RSS** (2.52 + 5.50 +
+1.39), 60 MB of swap, ~1 GB of page cache left, 57 C. That is the whole budget,
+and it is why there are two text tiers and not five.
+
+Every id answers to exactly one name: the router advertises **`auto`** and
+**`embedding-model`** on `GET /v1/models` and nothing else, so no client can pin a
+tier and bypass the routing. A concrete tier id is still honoured when an operator
+sends it on purpose — `curl` against one tier is how a model is debugged — it is
+just never listed. Route names resolve before the wire as well: `fast`/`assistant`
+-> `chat`, `tools`/`synth`/`reason`/`extract`/`deep` -> `tool`,
+`vision`/`vision-docs` -> `vision`, `embedding` -> `embedding-model`.
+
+Prefill is what a long prompt costs and it is the number that decides the
+budget, not the window: at 17-19 tok/s on `tool`, a 4 000-token body is four
+minutes before the first token, and the cost per token rises with the context.
+That is why the router compacts instead of raising the window: per-route caps
+(`ROUTER_BUDGET_MAX_*`), evidence ranked down to the 8 lines that match the
+question, tool results capped at 1 500 chars as they enter the history, and a
+2 048-token ceiling on the synthesis turn.
 
 Thinking never reaches `content`. Every tier starts with `--reasoning-format
 deepseek`, so a thought goes to `message.reasoning_content` and the answer is the
@@ -280,7 +266,7 @@ model is not asked to remember facts; it is asked to read the evidence in front 
    none: measured on the board, 8 Dec 2026, `get_weather` returned
    `{"min_c": 4, "max_c": 13, …}`, the ledger came out empty and a correct answer
    was stamped `ratio=0.00 claims=0/2` with a user-visible caveat.
-9. **Synthesis** — `rag` with thinking disabled, temperature 0.2, min 400 tokens,
+9. **Synthesis** — `tool` with thinking disabled, temperature 0.2, min 400 tokens,
    one citation per factual sentence. When the ledger holds a `calculation result`
    line, the prompt says that line *is* the requested quantity. That line is
    computed by `router/calc.py`, never by a model: a relation the evidence states
@@ -369,20 +355,20 @@ model is not asked to remember facts; it is asked to read the evidence in front 
    `chat` fit the 16 384 window and spent **866 621 ms** in prefill (15.2 tok/s
    — the tri-hybrid cost per token rises with the context: 21.6 ms/token at
    2 247, 65.6 at 13 209), holding the model's only slot for fourteen minutes.
-   `ROUTER_BUDGET_MAX_CHAT=4096`, `MAX_TOOL=8192` (schema room: 4-10 schemas,
-   all 31 MCP schemas are 7 640 tokens), `MAX_RAG=4096`; `deep`, `vision`,
-   `extract` and `embedding` already run a window that equals their cap. A body
+   `ROUTER_BUDGET_MAX_CHAT=4096`, `MAX_TOOL=4096` (schema room: up to 6
+   schemas), `MAX_SYNTH=2048` on the synthesis turn; `vision` and `embedding`
+   already run a window that equals their cap. A body
    the cap shortens is marked with a latency note, never silently.
 
    What those caps actually cost, measured on the board (7 Dec 2026, cold,
    `cache_prompt: false`): `chat` put **4 724** tokens on the wire and spent
    **131 s** in prefill (27.3 ms/token, two runs 131.1/131.7 s); `tool` put
    **10 096** tokens and spent **511 s** (50.5 ms/token, two runs 510.8/511.0);
-   `rag` put **6 460** and prefills at 7.5-10 tok/s, i.e. **11-14 min**. The
+   the then-`rag` tier put **6 460** and prefilled at 7.5-10 tok/s, i.e. **11-14 min**. The
    uncapped body was 13 209 tokens and 866 s. Two lessons: the cap is a
    3.5-chars/token *estimate*, and each model's tokenizer counts the same
    Italian text differently (LFM3 ~3.0 chars/token, Qwen3 ~2.2), so the wire
-   count is not the target. The `tool` and `rag` rows are the next caps to
+   count is not the target. The `tool` row is the next cap to
    recalibrate; they are not a claim that a capped turn is fast.
 
    That estimate error used to reach the client as a 400. On 7 Dec 2026 a
@@ -571,15 +557,13 @@ and a failure is labelled `X-Json: invalid` instead of being sent as if it were
 JSON. `json_schema` is checked on validity plus its top-level `required` list
 (the router is stdlib-only). `scripts/jsoncheck.py` pins it offline.
 
-The `extract` tier is not part of that path. A short "json con le chiavi …" is a
-JSON **output format**, not an extraction, and the 350M specialist has no world
-knowledge: measured on the board, 7 Dec 2026, "rispondi solo con un oggetto JSON
-con le chiavi capitale e paese per l'Italia" was answered by `extract` (after a
-30 s cold load) with `{"lingua": "Italiano", "periodo": "Renaissance", …}` — the
-asked keys were never produced, while `chat` returned `{"capitale": "Roma",
-"paese": "Italia"}` in 9.6 s. Only a turn that carries the text to read (a last
-user message over 400 chars, or one that points at it: "questo testo", "dal
-testo", "seguente", "this text") goes to the extractor.
+There is no extractor tier any more. A short "json con le chiavi …" is a JSON
+**output format**, not an extraction; measured on the board, 7 Dec 2026, the then
+350M extractor (after a 30 s cold load) answered
+`{"lingua": "Italiano", "periodo": "Renaissance", …}` and never produced the asked
+keys, while `chat` returned `{"capitale": "Roma", "paese": "Italia"}` in 9.6 s. JSON
+is now a contract the router enforces on the answer (`X-Json`), not a model to keep
+warm.
 
 The tool surface follows intent, not availability: Open WebUI attaches its MCP
 schemas to every message, so the router drops them for prompts answered from the
@@ -695,18 +679,18 @@ Board: Orange Pi Zero 3W, kernel 6.18, llama.cpp 1.1.0 (`-fa on`, KV `q8_0`,
 
 | workload | route | result | latency |
 |---|---|---|---|
-| tool calling, 9-case battery | `tools` | **9/9** (one argument warning: collection name typo) | 4.3–23 s/case |
-| MCP end to end, 4-case battery | `tools`→`synth` | **4/4** (`find_tool`→`run_tool`→answer, incl. 128×2 via SymPy) | 25–60 s/case |
-| grounded answers, 7-case battery | `synth` | **7/7** | 4–29 s/call |
-| named entity, no tools | `assistant` | refusal in the question's language (fixed sentence when the model mixes) | 7.3 s median, 12.6 s worst |
-| named entity, tools attached | `tools` | a call, or the same refusal when the tool model declines | 4–13 s (buffered turn) |
+| tool calling, 9-case battery | `tools` | **9/9** (one argument warning: collection name typo) | 11-18 s/case |
+| MCP end to end, 4-case battery | `tools`->`synth` | **4/4** (`find_tool`->`run_tool`->answer, incl. 128x2 via SymPy) | 25-60 s/case |
+| grounded answers, 7-case battery | `synth` | **7/7** | 8-39 s/call, **24 s** average |
+| worst grounded case (`synthweb`, live web ledger) | `synth` | 3 evidence lines, 8-10 claims | 120-264 s (was 320 s before the targeted rewrite) |
+| named entity, no tools | `assistant` | refusal in the question's language | 7-13 s |
+| named entity, tools attached | `tools` | a call, or the same refusal | 4-13 s |
 | capability question | `assistant` | answer built from the connected surface | **0 ms** |
-| calendar question | `assistant` | the board date in it/en (`2026-12-07`), no model call | **0 ms** (3 ms median, 26 ms worst) |
-| research plan, fixtures | `agent` | 4–8 hops, constraints respected, Telegram sent | instant (no model) |
-| general question | `assistant` | correct, cited-less | 4–10 s |
-| long document summary (~4.5 k tokens in) | `assistant` | three points, complete | 146.4 s (was 572.6 s on `reason`) |
+| calendar question | `assistant` | the board date in it/en | **0 ms** |
+| research plan (fixtures) | `agent` | 4-8 hops, constraints respected, Telegram sent | instant (no model) |
+| general question | `assistant` | correct, cited-less | 4-10 s |
 | image + OCR | `vision` | on demand | seconds after load |
-| resident set | — | **8.6 GB committed** (RSS + swap; 3.8 GB of GGUF files) + ~2.4 GB when vision is loaded | — |
+| resident set | — | **9.4 GB RSS** (2.52 chat + 5.50 tool + 1.39 embedding), 60 MB swap | — |
 
 Full 9-case tool battery: `telegram`, `web`, `mem`, `vec`, `wx`, `multi`, `none`,
 `synth`, `synthweb`. The 7-case grounded battery is `gs-grounded`, `gap`,
@@ -843,16 +827,28 @@ not to offer a tool surface to a prompt the text already answers.
 
 ## Limitations (measured, not hypothetical)
 
-- **Role relations are checked by a lexicon, not by entailment.** The verifier now
-  requires the role (*corriere*, *fornitore*, *produttore*…) and the value in the
-  same evidence line, and otherwise appends a deterministic *"not stated"* line; the
-  `gap` case went from a confident wrong name to a correct denial. The line — and the
-  verification note — are written in the language of the question (it/en): an Italian
-  answer that ended in an English "Not stated in the results:" was what still cost
-  `gap` its point on 2 Dec 2026, correct content and all. A relation
-  expressed with a synonym outside that lexicon, or spread over two sentences, is
-  still invisible. A trained entailment checker (MiniCheck / HHEM) remains the next
-  step and needs ONNX + tokenizers on aarch64.
+- **Role relations are checked by a lexicon and a judge, not by a trained NLI
+  model.** The verifier requires the role (*corriere*, *fornitore*, *produttore*…)
+  and the value in the same evidence line, and otherwise appends a deterministic
+  *"not stated"* line; the `gap` case went from a confident wrong name to a correct
+  denial. When the lexicon *does* find role and name together — a compact record that
+  carries both, so the binding could still be wrong — the 4B answers one closed
+  question about that sentence (`ROUTER_VERIFY_JUDGE=1`, ~4 s, no extra RAM). The
+  candidate that was supposed to do this without a model was an ONNX
+  mDeBERTa-v3-xnli sidecar: `scripts/nlicheck.py` scores it 28/31 on the Italian set
+  but it calls **both** role-swap pairs entailment (P=0.915 on
+  *"il corriere del contratto 99 è ACME"*), i.e. it accepts exactly the fabrication
+  it was added to catch, for 750 MB of RSS. The sidecar stays installed and
+  disabled, and `nli_cases.json` is the bar any future candidate — a better NLI
+  model, a reranker used as a judge — has to pass, critical pairs included.
+  A relation expressed with a synonym outside the lexicon still depends on the
+  judge reading it correctly.
+- **A compact record needs the label check.** A one-line record ("Ordine 7TK-4199 …
+  Lotto: B-3. Voci: 4.") embeds as one opaque blob: measured 9 Dec 2026, three exact
+  strings scored 1/3 supported and a correct answer carried *"2 di 3 frasi non sono
+  confermate"*. A number is therefore also supported when it is in the ledger **and**
+  one of the claim's own field words sits within 48 characters of it — an invented
+  figure is still absent from the ledger, so the rescue cannot launder a fabrication.
 - **Arithmetic is computed, but only what the evidence proves.** `128 × 2 = 256` is
   never computed by a model: an explicit calculation goes to `math_eval` on the MCP
   server, and a quantity the evidence states as a relation is evaluated by

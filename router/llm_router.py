@@ -1252,6 +1252,28 @@ def upstream_timings(data: bytes) -> dict:
     return out
 
 
+def machine_state() -> str:
+    """`cpu=1.80GHz temp=57C` - the two numbers that explain a slow turn.
+
+    Measured on the board, 9 Dec 2026: one synth turn decoded at 1.3 tok/s where
+    the same prompt had decoded at 3.2 twenty minutes earlier, and nothing in the
+    log said whether the model was the cause or the SoC had clocked down. Two
+    sysfs reads cost nothing; the alternative is guessing.
+    """
+    freq = temp = 0.0
+    try:
+        with open("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq") as fh:
+            freq = int(fh.read().strip()) / 1e6
+    except Exception:
+        pass
+    try:
+        with open("/sys/class/thermal/thermal_zone0/temp") as fh:
+            temp = int(fh.read().strip()) / 1000.0
+    except Exception:
+        pass
+    return "cpu=%.2fGHz temp=%dC" % (freq, temp)
+
+
 def synth_trace(model: str, timings: dict, wall_ms: float, extra, trace: dict) -> str:
     """One greppable line: `synth trace: prompt=.. prefill=.. decode=..`."""
     parts = ["route=synth model=%s wall=%.1fs" % (model, wall_ms / 1000.0)]
@@ -1273,8 +1295,10 @@ def synth_trace(model: str, timings: dict, wall_ms: float, extra, trace: dict) -
     if trace.get("repair_ms"):
         parts.append("rewrite=%.1fs" % (trace["repair_ms"] / 1000.0))
     parts.append("evidence=%s" % trace.get("evidence", "-"))
+    parts.append("calls=%s" % trace.get("calls", "-"))
     parts.append("verify=%s" % (extra or {}).get("X-Verify", "-"))
     parts.append("claims=%s" % (extra or {}).get("X-Verify-Claims", "-"))
+    parts.append(machine_state())
     return "synth trace: " + " ".join(parts)
 
 
@@ -4218,6 +4242,11 @@ class Handler(BaseHTTPRequestHandler):
         return self.rfile.read(length) if length else b""
 
     def _upstream(self, method: str, path: str):
+        # One request-scoped count of the model calls it took to answer. At
+        # 3 tok/s each call is 10-60 s, and a turn is call -> synth -> verify ->
+        # judge -> rewrite: the number is the first thing to look at when a turn
+        # is slow, and nothing else reports it.
+        self._model_calls = getattr(self, "_model_calls", 0) + 1
         conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=UPSTREAM_TIMEOUT)
         fwd = {"Content-Type": self.headers.get("Content-Type", "application/json")}
         for h in ("Accept", "Authorization"):
@@ -5203,6 +5232,7 @@ class Handler(BaseHTTPRequestHandler):
                 % (extra.get("X-Verify", "-"), extra.get("X-Verify-Ratio", "-"),
                    extra.get("X-Verify-Claims", "-")))
             if route == "synth" and SYNTH_TRACE:
+                trace["calls"] = getattr(self, "_model_calls", -1)
                 log(synth_trace(model, timings, (time.time() - started) * 1000.0,
                                 extra, trace))
 
