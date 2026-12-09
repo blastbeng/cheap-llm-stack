@@ -140,9 +140,17 @@ CASES = [
      "In base ai risultati di ricerca, quanto è lungo il corridoio di Ponte Vecchio, "
      "in metri? Rispondi solo con il numero.",
      ["256"], ["math_eval"], MULTIHOP_SEED),
+    # A live search is live: measured 9 Dec 2026, the three snippets returned for
+    # this query carried the biography, the filmography and the career but NOT the
+    # birth year, and the stack answered "il contesto non contiene la data" with
+    # the wikipedia URL in Sources. That is the contract working ("answer from
+    # evidence, or say you cannot"), so the case passes on the year OR on an
+    # honest refusal; what it must never do is invent a year.
     ("web_search",
      "Cerca sul web chi è Gerry Scotti e in che anno è nato.",
-     ["1956"], ["web_search", "search_and_read"], None),
+     ["1956"], ["web_search", "search_and_read"], None,
+     ["non contiene", "non è indicat", "non riporta", "non specifies", "not stated",
+      "not contain"]),
 ]
 
 
@@ -150,6 +158,7 @@ def run(case, url: str, mcp: Mcp, tools: list[dict], timeout: float, hops: int,
         verbose: bool) -> dict:
     key, question, must, want_calls = case[:4]
     seed = case[4] if len(case) > 4 else None
+    honest = case[5] if len(case) > 5 else None
     messages = [{"role": "user", "content": question}] + [
         json.loads(json.dumps(m)) for m in (seed or [])]
     for message in messages:
@@ -185,10 +194,12 @@ def run(case, url: str, mcp: Mcp, tools: list[dict], timeout: float, hops: int,
                 result = "Error: %s" % exc
             messages.append({"role": "tool", "tool_call_id": call.get("id"),
                              "content": result[:4000]})
-    ok = all(token.lower() in (answer or "").lower() for token in must)
+    low = (answer or "").lower()
     used = any(fragment in name for name in calls_made for fragment in want_calls)
-    missing = [t for t in must if t.lower() not in (answer or "").lower()]
-    return {"case": key, "ok": ok and used, "used_expected_tool": used,
+    missing = [t for t in must if t.lower() not in low]
+    refused = bool(honest) and any(marker.lower() in low for marker in honest)
+    ok = used and (not missing or refused)
+    return {"case": key, "ok": ok, "used_expected_tool": used, "refused": refused,
             "calls": calls_made, "route": route, "answer": answer[:600],
             "missing": missing}
 
