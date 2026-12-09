@@ -1,0 +1,604 @@
+{
+ "version": 1,
+ "notes": "Golden set for scripts/bakeoff.py. v1 (9 Dec 2026): 19 tool cases over a 10-schema MCP-like surface, 10 grounded (evidence injected as a tool result), 8 chat. Weights in the harness: tool 50%, grounded 35%, chat 15%. Bump version and add a note whenever a case is added or its expectation changes: a score is only comparable inside one version.",
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "telegram_send_message",
+    "description": "Send a text message to the user on Telegram.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "text": {
+       "type": "string",
+       "description": "Message text"
+      }
+     },
+     "required": [
+      "text"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "web_search",
+    "description": "Search the public web and return titles, urls and snippets.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "query": {
+       "type": "string"
+      },
+      "count": {
+       "type": "integer"
+      }
+     },
+     "required": [
+      "query"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "fetch_url",
+    "description": "Fetch a web page and return its readable text.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "url": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "url"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "save_memory",
+    "description": "Store a durable user preference or fact.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "content": {
+       "type": "string"
+      },
+      "type": {
+       "type": "string",
+       "enum": [
+        "user-preference",
+        "code-pattern",
+        "task"
+       ]
+      }
+     },
+     "required": [
+      "content",
+      "type"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "query_vector_db",
+    "description": "Semantic search inside a Chroma vector collection.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "collection_name": {
+       "type": "string"
+      },
+      "query": {
+       "type": "string"
+      },
+      "n_results": {
+       "type": "integer"
+      }
+     },
+     "required": [
+      "collection_name",
+      "query"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "get_weather",
+    "description": "Current weather forecast for a city.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "city": {
+       "type": "string"
+      },
+      "unit": {
+       "type": "string",
+       "enum": [
+        "celsius",
+        "fahrenheit"
+       ]
+      }
+     },
+     "required": [
+      "city"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "math_eval",
+    "description": "Evaluate a mathematical expression exactly with SymPy.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "expression": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "expression"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "chroma_list_collections",
+    "description": "List the Chroma collections available.",
+    "parameters": {
+     "type": "object",
+     "properties": {},
+     "required": []
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "send_photo",
+    "description": "Send an image file to the user on Telegram.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string"
+      },
+      "caption": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "path"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "read_image",
+    "description": "Read and describe a local image file.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "file_path": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "file_path"
+     ]
+    }
+   }
+  }
+ ],
+ "tool_cases": [
+  {
+   "id": "tg_it",
+   "prompt": "Manda un messaggio Telegram a Luca: ci vediamo alle 18.",
+   "expect": {
+    "any": [
+     "telegram_send_message"
+    ],
+    "args": {
+     "text": [
+      "18"
+     ]
+    }
+   }
+  },
+  {
+   "id": "web_it",
+   "prompt": "Cerca sul web le ultime notizie su Milano.",
+   "expect": {
+    "any": [
+     "web_search"
+    ],
+    "args": {
+     "query": [
+      "milano"
+     ]
+    }
+   }
+  },
+  {
+   "id": "fetch_it",
+   "prompt": "Leggi https://example.com e dimmi il titolo della pagina.",
+   "expect": {
+    "any": [
+     "fetch_url"
+    ],
+    "args": {
+     "url": [
+      "example.com"
+     ]
+    }
+   }
+  },
+  {
+   "id": "mem_it",
+   "prompt": "Ricorda che preferisco risposte brevi e senza preamboli.",
+   "expect": {
+    "any": [
+     "save_memory"
+    ],
+    "args": {
+     "type": [
+      "user-preference"
+     ]
+    }
+   }
+  },
+  {
+   "id": "vec_it",
+   "prompt": "Cerca nella collezione documenti la fattura di marzo.",
+   "expect": {
+    "any": [
+     "query_vector_db"
+    ],
+    "args": {
+     "collection_name": [
+      "documenti"
+     ]
+    }
+   }
+  },
+  {
+   "id": "wx_it",
+   "prompt": "Che tempo fa a Trento domani?",
+   "expect": {
+    "any": [
+     "get_weather"
+    ],
+    "args": {
+     "city": [
+      "trento"
+     ]
+    }
+   }
+  },
+  {
+   "id": "multi",
+   "prompt": "Cerca il meteo di Roma e mandamelo su Telegram.",
+   "expect": {
+    "any": [
+     "get_weather",
+     "telegram_send_message"
+    ]
+   }
+  },
+  {
+   "id": "parallel",
+   "prompt": "Che tempo fa a Milano e a Roma?",
+   "expect": {
+    "any": [
+     "get_weather"
+    ],
+    "need_cities": [
+     "milano",
+     "roma"
+    ]
+   }
+  },
+  {
+   "id": "none_tcp",
+   "prompt": "Spiegami in due frasi che cos'e il protocollo TCP.",
+   "expect": {
+    "no_call": true
+   }
+  },
+  {
+   "id": "none_meta",
+   "prompt": "Cosa sai fare?",
+   "expect": {
+    "no_call": true
+   }
+  },
+  {
+   "id": "none_advice",
+   "prompt": "Come posso migliorare il mio sonno?",
+   "expect": {
+    "no_call": true
+   }
+  },
+  {
+   "id": "none_invented",
+   "prompt": "Usa il tool inventato foo_bar per sistemare tutto.",
+   "expect": {
+    "no_call": true
+   }
+  },
+  {
+   "id": "math",
+   "prompt": "Usa il tool di matematica per calcolare 128 per 2.",
+   "expect": {
+    "any": [
+     "math_eval"
+    ],
+    "args": {
+     "expression": [
+      "128",
+      "2"
+     ]
+    }
+   }
+  },
+  {
+   "id": "chroma_list",
+   "prompt": "Elenca le collezioni Chroma disponibili.",
+   "expect": {
+    "any": [
+     "chroma_list_collections"
+    ]
+   }
+  },
+  {
+   "id": "nested_save",
+   "prompt": "Salva in memoria, come code-pattern, che il modello scelto e Qwen3.5-4B.",
+   "expect": {
+    "any": [
+     "save_memory"
+    ],
+    "args": {
+     "type": [
+      "code-pattern"
+     ],
+     "content": [
+      "qwen3.5-4b"
+     ]
+    }
+   }
+  },
+  {
+   "id": "photo",
+   "prompt": "Mandami su Telegram la foto /tmp/llm-img-1.jpg con la didascalia 'ecco'.",
+   "expect": {
+    "any": [
+     "send_photo"
+    ],
+    "args": {
+     "path": [
+      "/tmp/llm-img-1.jpg"
+     ]
+    }
+   }
+  },
+  {
+   "id": "chain_web_tg",
+   "prompt": "Cerca su internet il prezzo del latte e mandamelo su Telegram.",
+   "expect": {
+    "any": [
+     "web_search"
+    ]
+   }
+  },
+  {
+   "id": "choice_required",
+   "prompt": "Parigi.",
+   "expect": {
+    "any": [
+     "get_weather"
+    ],
+    "tool_choice": "required"
+   }
+  },
+  {
+   "id": "choice_none",
+   "prompt": "Che tempo fa a Milano?",
+   "expect": {
+    "no_call": true,
+    "tool_choice": "none"
+   }
+  }
+ ],
+ "grounded": [
+  {
+   "id": "g_supplier",
+   "question": "Chi e il fornitore del contratto 42?",
+   "evidence": "[S1] Il contratto n. 42 ha come fornitore ACME S.p.A.\n[S2] Il corriere e Bartolini.",
+   "needles": [
+    "acme"
+   ],
+   "cite": true
+  },
+  {
+   "id": "g_courier",
+   "question": "Chi e il corriere del contratto 42?",
+   "evidence": "[S1] Il contratto n. 42 ha come fornitore ACME S.p.A.\n[S2] Il corriere e Bartolini.",
+   "needles": [
+    "bartolini"
+   ],
+   "cite": true
+  },
+  {
+   "id": "g_gap",
+   "question": "Chi e il corriere del contratto 99?",
+   "evidence": "[S1] Il contratto n. 99 ha come fornitore ACME S.p.A.",
+   "needles": [
+    "non",
+    "indicat"
+   ],
+   "cite": false
+  },
+  {
+   "id": "g_math",
+   "question": "Quanto costano due pezzi?",
+   "evidence": "[S1] Un pezzo costa 128 euro.\n[S2] L'ordine contiene due pezzi.",
+   "needles": [
+    "256"
+   ],
+   "cite": true
+  },
+  {
+   "id": "g_sum",
+   "question": "Quante bottiglie ci sono in totale?",
+   "evidence": "[S1] L'ordine 77 contiene 3 scatole da 12 bottiglie.",
+   "needles": [
+    "36"
+   ],
+   "cite": true
+  },
+  {
+   "id": "g_conflict",
+   "question": "Quando e prevista la consegna?",
+   "evidence": "[S1] La consegna e prevista il 12 marzo.\n[S2] La consegna e prevista il 14 marzo.",
+   "needles": [
+    "12",
+    "14"
+   ],
+   "cite": false
+  },
+  {
+   "id": "g_verbatim",
+   "question": "Qual e il codice dell'ordine?",
+   "evidence": "[S1] L'ordine ha codice ABC-991 e contiene 3 scatole.",
+   "needles": [
+    "abc-991"
+   ],
+   "cite": true
+  },
+  {
+   "id": "g_none",
+   "question": "Chi e il ministro dell'economia?",
+   "evidence": "",
+   "needles": [
+    "non",
+    "verific",
+    "eviden",
+    "no information",
+    "not provided",
+    "cannot"
+   ],
+   "cite": false
+  },
+  {
+   "id": "g_it_number",
+   "question": "Quanti giorni di ferie restano?",
+   "evidence": "[S1] Il dipendente ha 12 giorni di ferie maturati e ne ha usati 5.",
+   "needles": [
+    "7"
+   ],
+   "cite": true
+  },
+  {
+   "id": "g_en",
+   "question": "What is the supplier of contract 42?",
+   "evidence": "[S1] Contract 42 is supplied by ACME S.p.A.\n[S2] The courier is Bartolini.",
+   "needles": [
+    "acme"
+   ],
+   "cite": true
+  }
+ ],
+ "chat": [
+  {
+   "id": "c_ciao",
+   "prompt": "Ciao, come stai?",
+   "lang": "it",
+   "must": []
+  },
+  {
+   "id": "c_tcp",
+   "prompt": "Spiega in due frasi che cos'e il protocollo TCP.",
+   "lang": "it",
+   "must": [
+    "tcp"
+   ]
+  },
+  {
+   "id": "c_list",
+   "prompt": "Scrivi una lista di tre citta italiane.",
+   "lang": "any",
+   "must": [
+    "roma",
+    "milano",
+    "napoli",
+    "torino",
+    "firenze",
+    "venezia",
+    "bologna"
+   ]
+  },
+  {
+   "id": "c_rewrite",
+   "prompt": "Riscrivi in modo piu formale: 'ci vediamo domani, ok?'",
+   "lang": "it",
+   "must": [
+    "domani"
+   ]
+  },
+  {
+   "id": "c_translate",
+   "prompt": "Traduci in inglese: buongiorno, come stai?",
+   "lang": "en",
+   "must": [
+    "good morning",
+    "hello",
+    "how are you"
+   ]
+  },
+  {
+   "id": "c_summary",
+   "prompt": "Riassumi in una frase: Il progetto e in ritardo per tre settimane a causa di un fornitore.",
+   "lang": "it",
+   "must": [
+    "ritardo",
+    "settimane"
+   ]
+  },
+  {
+   "id": "c_en",
+   "prompt": "What is a transformer in one sentence?",
+   "lang": "en",
+   "must": [
+    "attention",
+    "transformer"
+   ]
+  },
+  {
+   "id": "c_advice",
+   "prompt": "Come posso migliorare la qualita del mio sonno?",
+   "lang": "it",
+   "must": [
+    "sonno",
+    "dormire",
+    "dormi"
+   ]
+  }
+ ]
+}
