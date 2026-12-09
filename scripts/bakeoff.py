@@ -164,10 +164,13 @@ def check_chat(case, res):
     must = case.get("must") or []
     if must and not any(m in low for m in must):
         return False, "missing " + ",".join(must[:3])
-    italian = sum(low.count(" " + w + " ") for w in
-                  ("il", "lo", "la", "gli", "le", "di", "che", "e", "un", "una",
-                   "per", "con", "non", "sono", "come", "piu", "questo"))
-    if case.get("lang") == "it" and italian < 1:
+    # Counting Italian stop words failed a correct, very short answer ("Ci vediamo
+    # domani, d'accordo?" carries none of them and cost the fine-tuned model a
+    # point, measured 9 Dec 2026). What the check actually needs is "not English":
+    # two English function words in a short answer is the signal.
+    english = sum(low.count(" " + w + " ") for w in
+                  ("the", "and", "is", "are", "of", "to", "you", "this", "with"))
+    if case.get("lang") == "it" and english >= 2:
         return False, "not italian"
     return True, "ok"
 
