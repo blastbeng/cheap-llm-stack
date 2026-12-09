@@ -338,6 +338,14 @@ def verify(answer: str, items: list[dict], embed_fn, threshold: float = 0.55,
         # The citation marker is not a fact: "[S1]" contributed the number
         # 1 to the check and made a correct sentence look unsupported.
         bare = CITATION_RE.sub(" ", claim)
+        if not ok:
+            # A compact record does not embed: the cosine between "Il numero di
+            # voci è 4." and "Ordine 7TK-4199 ... Voci: 4." is below any sane
+            # threshold, and the answer is still exact. The numbers are bound by
+            # their label instead of by a vector (measured on the `verbatim`
+            # case, 9 Dec 2026: 1/3 -> 3/3, no invented figure passes because the
+            # number still has to be in the ledger).
+            ok = _label_bound_numbers(bare, items, haystack_numbers | question_numbers)
         if ok:
             haystack = (block + " " + " ".join(i["source"] for i in items)).lower()
             missing_numbers = {n for n in _numbers(bare)
@@ -432,6 +440,50 @@ def caveat_text(missing: int, total: int, question: str, language: str = "") -> 
 def roles_of(claim: str) -> set:
     """Relationship words a claim asserts ("corriere", "fornitore", ...)."""
     return {w.lower() for w in ROLE_WORD_RE.findall(claim or "")} & ROLES
+
+
+# Words that carry no field name in a record: "il numero di voci" has to bind on
+# "voci", not on "numero".
+LABEL_STOP = {"the", "and", "for", "with", "from", "that", "this", "sono", "della",
+              "delle", "degli", "nella", "nelle", "come", "anche", "quale", "quali",
+              "numero", "totale", "valore", "quanto", "quanti", "quant", "dell",
+              "sul", "sui", "una", "uno", "gli", "che", "non", "per", "con", "del",
+              "dei", "dal", "alla", "allo", "alle"}
+
+
+def _label_bound_numbers(claim: str, items: list[dict], allowed: set[str]) -> bool:
+    """A numeric claim whose number is bound to its own label in the ledger.
+
+    A compact record ("Ordine 7TK-4199 ... Lotto: B-3. Voci: 4.") embeds as one
+    opaque blob: measured on the board, 9 Dec 2026, the `verbatim` case scored a
+    correct answer 1/3 and the user got "2 di 3 frasi non sono confermate" over
+    three exact strings. The cosine cannot see that "B-3" answers "numero di
+    lotto", but the record can: the label sits next to the number.
+
+    So a claim is supported when every number in it exists in the ledger AND at
+    least one of its field words sits within 48 characters of that number in one
+    item. A wrong figure is still caught (absent from the ledger), and a wrong
+    role is still caught (`_relation_ok` + the judge), which is what keeps this
+    from becoming a licence to invent.
+    """
+    numbers = re.findall(r"\d+(?:[.,]\d+)?", claim)
+    if not numbers:
+        return False
+    if not all(n in allowed or n.replace(",", ".") in allowed for n in numbers):
+        return False
+    labels = [w for w in re.findall(r"[a-zàèéìòù]{4,}", claim.lower())
+              if w not in LABEL_STOP]
+    if not labels:
+        return False
+    for item in items:
+        text = (item.get("text") or "").lower()
+        for label in labels:
+            for lm in re.finditer(r"\b%s\b" % re.escape(label), text):
+                for number in numbers:
+                    for nm in re.finditer(r"(?<!\d)%s(?!\d)" % re.escape(number), text):
+                        if abs(nm.start() - lm.start()) <= 48:
+                            return True
+    return False
 
 
 def _relation_ok(claim: str, items: list[dict]) -> bool:

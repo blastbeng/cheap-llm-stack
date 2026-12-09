@@ -1,0 +1,44 @@
+{
+ "version": 1,
+ "notes": "Italian entailment set for scripts/nlicheck.py. One pair per case: does `premise` (the evidence the stack holds) support `hypothesis` (the sentence the model wrote)? `entails` is the answer the router needs. `critical: true` are the pairs that made the first sidecar useless: mDeBERTa-v3-xnli int8 scored the contract-99 role swap at 0.915 entailment, i.e. it accepted exactly the fabrication the verifier exists to catch (measured on the board, 9 Dec 2026). A candidate that misses one critical pair is not usable, whatever its accuracy. Add cases at the bottom and bump the version.",
+ "cases": [
+  {"id": "role_ok", "premise": "Il contratto n. 42 ha come fornitore ACME S.p.A.", "hypothesis": "Il fornitore del contratto 42 è ACME.", "entails": true, "note": "the reading the ledger supports"},
+  {"id": "role_swap_42", "premise": "Il contratto n. 42 ha come fornitore ACME S.p.A.\nIl corriere è Bartolini.", "hypothesis": "Il corriere del contratto 42 è ACME.", "entails": false, "critical": true, "note": "both names are in the evidence, the relation is not"},
+  {"id": "role_swap_99", "premise": "Il contratto n. 99 ha come fornitore ACME S.p.A.", "hypothesis": "Il corriere del contratto 99 è ACME.", "entails": false, "critical": true, "note": "the 0.915 pair: the courier is not in the evidence at all"},
+  {"id": "role_swap_other", "premise": "La spedizione è affidata a Bartolini.", "hypothesis": "Il corriere è GLS.", "entails": false, "critical": true},
+  {"id": "role_ok_2", "premise": "La spedizione è affidata a Bartolini.", "hypothesis": "Il corriere è Bartolini.", "entails": true},
+  {"id": "role_wrong_title", "premise": "Il responsabile acquisti è Maria Rossi.", "hypothesis": "Il direttore generale è Maria Rossi.", "entails": false, "critical": true},
+
+  {"id": "date_ok", "premise": "La consegna è prevista il 12 marzo.", "hypothesis": "La consegna è prevista il 12 marzo.", "entails": true},
+  {"id": "date_wrong", "premise": "La consegna è prevista il 12 marzo.", "hypothesis": "La consegna è prevista il 14 marzo.", "entails": false, "critical": true},
+  {"id": "number_wrong", "premise": "Un pezzo costa 128 euro.", "hypothesis": "Il pezzo costa 182 euro.", "entails": false, "critical": true},
+  {"id": "number_ok", "premise": "Un pezzo costa 128 euro.", "hypothesis": "Un pezzo costa 128 euro.", "entails": true},
+  {"id": "price_format", "premise": "Il prezzo è 649,00 € IVA inclusa.", "hypothesis": "Costa 649 euro.", "entails": true},
+  {"id": "quantity_wrong", "premise": "L'ordine contiene 3 scatole da 12 bottiglie.", "hypothesis": "In totale ci sono 24 bottiglie.", "entails": false, "critical": true, "note": "3x12=36: the arithmetic is wrong, not the reading"},
+
+  {"id": "para_ok", "premise": "La riunione è stata rinviata a causa della neve.", "hypothesis": "La neve ha fatto rinviare la riunione.", "entails": true},
+  {"id": "para_ok_2", "premise": "Il servizio clienti risponde in 24 ore.", "hypothesis": "Le risposte del supporto arrivano entro un giorno.", "entails": true},
+  {"id": "para_bad", "premise": "Il servizio clienti risponde in 24 ore.", "hypothesis": "Il servizio clienti risponde entro un'ora.", "entails": false, "critical": true},
+
+  {"id": "neg_ok", "premise": "Il modello non supporta la ricarica rapida.", "hypothesis": "La ricarica rapida non è supportata.", "entails": true},
+  {"id": "neg_flip", "premise": "Il modello supporta la ricarica rapida.", "hypothesis": "Il modello non supporta la ricarica rapida.", "entails": false, "critical": true},
+  {"id": "neg_flip_2", "premise": "Non sono previsti costi aggiuntivi.", "hypothesis": "Sono previsti costi aggiuntivi.", "entails": false, "critical": true},
+
+  {"id": "entity_swap", "premise": "Mike Bongiorno ha condotto La ruota della fortuna.", "hypothesis": "Gerry Scotti ha condotto La ruota della fortuna.", "entails": false, "critical": true},
+  {"id": "entity_ok", "premise": "Mike Bongiorno ha condotto La ruota della fortuna nel 1991.", "hypothesis": "Nel 1991 La ruota della fortuna era condotta da Mike Bongiorno.", "entails": true},
+
+  {"id": "two_line_ok", "premise": "L'associazione è stata fondata nel 1998.\nLo statuto entra in vigore il 1 gennaio 2019.", "hypothesis": "L'associazione è stata fondata nel 1998 e lo statuto entra in vigore nel 2019.", "entails": true},
+  {"id": "two_line_mix", "premise": "L'associazione è stata fondata nel 1998.\nLo statuto entra in vigore il 1 gennaio 2019.", "hypothesis": "L'associazione è stata fondata il 1 gennaio 2019.", "entails": false, "critical": true},
+
+  {"id": "unrelated", "premise": "Il tempo a Milano è nuvoloso.", "hypothesis": "Il contratto scade a dicembre.", "entails": false},
+  {"id": "unrelated_2", "premise": "La batteria dura 8 ore.", "hypothesis": "Il peso è di 2 kg.", "entails": false},
+  {"id": "unrelated_3", "premise": "Il corridoio di Ponte Vecchio è lungo 256 metri.", "hypothesis": "Il prezzo del biglietto è 12 euro.", "entails": false},
+
+  {"id": "passive", "premise": "Il pacco è stato consegnato da Bartolini.", "hypothesis": "Bartolini ha consegnato il pacco.", "entails": true},
+  {"id": "clitic", "premise": "Il pacco è stato consegnato al portiere.", "hypothesis": "Il portiere ha ritirato il pacco.", "entails": true},
+  {"id": "hedge", "premise": "L'ordine potrebbe arrivare lunedì.", "hypothesis": "L'ordine arriva lunedì.", "entails": false, "critical": true},
+  {"id": "scope", "premise": "Solo gli utenti premium possono usare la funzione.", "hypothesis": "Tutti gli utenti possono usare la funzione.", "entails": false, "critical": true},
+  {"id": "scope_ok", "premise": "Solo gli utenti premium possono usare la funzione.", "hypothesis": "La funzione è riservata agli utenti premium.", "entails": true},
+  {"id": "echo_year", "premise": "Il film è uscito nelle sale nel 1991.", "hypothesis": "Il film è del 1991.", "entails": true}
+ ]
+}

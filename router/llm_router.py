@@ -423,39 +423,78 @@ VERIFY_MIN = float(os.environ.get("ROUTER_VERIFY_MIN", "0.55"))
 # Multilingual entailment sidecar. The embedding verifier cannot see a wrong
 # relation between two true entities; this one can. Empty URL = disabled, and a
 # sidecar that is down leaves the old verdict untouched.
-NLI_URL = os.environ.get("ROUTER_NLI_URL", "").strip()
-NLI_MIN = float(os.environ.get("ROUTER_NLI_MIN", "0.55"))
-NLI_TIMEOUT = float(os.environ.get("ROUTER_NLI_TIMEOUT", "4"))
-_nli_cache: dict = {}
-_nli_lock = threading.Lock()
-_NLI_CACHE_MAX = 512
+# An entailment judge for the one gap the lexicon cannot close.
+#
+# `_relation_ok` binds a role word and a name inside one evidence line, which
+# catches "il corriere è ACME" when the line says "fornitore: ACME". It cannot
+# catch the same sentence over a compact record that carries both roles on one
+# line ("contratto 42: fornitore ACME, corriere Bartolini"): role and name are
+# both there, the binding is wrong.
+#
+# The first attempt at a second opinion was an ONNX mDeBERTa-xnli sidecar
+# (338 MB int8, 750 MB RSS). Measured on the board, 9 Dec 2026, on
+# scripts/nli_cases.json: 28/31 but it scored the two role-swap pairs as
+# entailment (P=0.915 on the contract-99 one) - it accepts exactly the
+# fabrication it was meant to catch, so it stays off. The 4B that is already
+# loaded, asked the same closed question, gets every applicable pair right
+# (6/6) and costs ~4 s on a claim the lexical check could not settle: no extra
+# RAM, no extra model to keep warm.
+#
+# Default on: it only runs on role claims the lexicon already bound, so a normal
+# answer pays nothing, and a wrong binding is a fabrication that ships. 0
+# disables. ROUTER_VERIFY_JUDGE_MODEL must be a tier id llama-swap serves.
+VERIFY_JUDGE = os.environ.get("ROUTER_VERIFY_JUDGE", "1") == "1"
+JUDGE_MODEL = os.environ.get("ROUTER_VERIFY_JUDGE_MODEL", "tool")
+JUDGE_TIMEOUT = float(os.environ.get("ROUTER_VERIFY_JUDGE_TIMEOUT", "60"))
+JUDGE_MIN = float(os.environ.get("ROUTER_VERIFY_JUDGE_MIN", "0.5"))
+_judge_cache: dict = {}
+_judge_lock = threading.Lock()
+_JUDGE_CACHE_MAX = 512
+JUDGE_SYSTEM = ("Sei un verificatore. Rispondi solo SI se l'evidenza implica "
+                "l'affermazione, NO se non la implica o la contraddice.")
 
 
-def nli_score(premise: str, hypothesis: str):
-    """Entailment probability for (evidence, claim), or None if unavailable."""
-    if not NLI_URL:
+def judge_score(premise: str, hypothesis: str):
+    """1.0 when the 4B says the evidence implies the claim, 0.0 when it does not.
+
+    None means "no opinion" (the judge could not run), and the caller keeps the
+    verdict it already had: a measurement that cannot run must never cost the
+    answer. The question is closed on purpose - an open "is this supported?"
+    invites a paragraph, and this is a 4B under a two-minute budget.
+    """
+    if not VERIFY_JUDGE:
         return None
     key = ((premise or "")[:400], (hypothesis or "")[:400])
-    with _nli_lock:
-        if key in _nli_cache:
-            return _nli_cache[key]
-    body = json.dumps({"premise": (premise or "")[:2000],
-                       "hypothesis": (hypothesis or "")[:1000]}).encode()
-    req = urllib.request.Request(NLI_URL, data=body,
-                                 headers={"Content-Type": "application/json"})
+    with _judge_lock:
+        if key in _judge_cache:
+            return _judge_cache[key]
+    payload = {"model": JUDGE_MODEL,
+               "temperature": 0, "max_tokens": 8, "stream": False,
+               "reasoning_budget_tokens": 0,
+               "chat_template_kwargs": {"enable_thinking": False},
+               "messages": [{"role": "system", "content": JUDGE_SYSTEM},
+                            {"role": "user", "content": "EVIDENZA:\n%s\n\nAFFERMAZIONE:\n%s"
+                             % ((premise or "")[:2000], (hypothesis or "")[:1000])}]}
     score = None
     try:
-        with urllib.request.urlopen(req, timeout=NLI_TIMEOUT) as resp:
-            payload = json.loads(resp.read().decode("utf-8", "replace"))
-        score = float(payload.get("entailment"))
+        answer = upstream_json("/v1/chat/completions", payload, timeout=JUDGE_TIMEOUT)
+        text = ((answer.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        if re.match(r"\s*(si|s\u00ec|yes)\b", text.strip().lower()):
+            score = 1.0
+        elif re.match(r"\s*(no|non)\b", text.strip().lower()):
+            score = 0.0
+        else:
+            log("judge: unreadable answer %r" % text.strip()[:40])
     except Exception as exc:
-        log("nli unavailable: %s" % exc)
+        log("judge unavailable: %s: %s" % (type(exc).__name__, exc))
     if score is not None:
-        with _nli_lock:
-            if len(_nli_cache) >= _NLI_CACHE_MAX:
-                _nli_cache.clear()
-            _nli_cache[key] = score
+        with _judge_lock:
+            if len(_judge_cache) >= _JUDGE_CACHE_MAX:
+                _judge_cache.clear()
+            _judge_cache[key] = score
     return score
+
+
 # Share of claims that must be supported for the answer to pass unchanged.
 VERIFY_MIN_RATIO = float(os.environ.get("ROUTER_VERIFY_MIN_RATIO", "0.9"))
 # One bounded rewrite when the verifier flags claims. 0 disables the retry.
@@ -5363,7 +5402,7 @@ class Handler(BaseHTTPRequestHandler):
             return data
         best, best_key = data, (0, 0.0)
         r = G.verify(first_text, items, embed, VERIFY_MIN,
-                     nli_fn=nli_score, nli_min=NLI_MIN)
+                     nli_fn=judge_score, nli_min=JUDGE_MIN)
         best_key = (r["supported"], r["ratio"])
         for _ in range(SYNTH_SAMPLES - 1):
             conn, headers = self._upstream("POST", path)
@@ -5373,7 +5412,7 @@ class Handler(BaseHTTPRequestHandler):
                 candidate = resp.read()
                 text = json.loads(candidate)["choices"][0]["message"].get("content") or ""
                 r = G.verify(text, items, embed, VERIFY_MIN,
-                             nli_fn=nli_score, nli_min=NLI_MIN)
+                             nli_fn=judge_score, nli_min=JUDGE_MIN)
                 key = (r["supported"], r["ratio"])
                 if key > best_key:
                     best, best_key = candidate, key
@@ -5504,7 +5543,7 @@ class Handler(BaseHTTPRequestHandler):
             """
             try:
                 return G.verify(text, items, embed, VERIFY_MIN, question=question,
-                                nli_fn=nli_score, nli_min=NLI_MIN)
+                                nli_fn=judge_score, nli_min=JUDGE_MIN)
             except Exception as exc:
                 log("verify unavailable: %s: %s" % (type(exc).__name__, exc))
                 return None

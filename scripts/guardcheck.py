@@ -184,6 +184,52 @@ def repair_cannot_make_the_answer_worse():
     return kept.startswith(first) and extra.get("X-Verify-Ratio") == "0.60"
 
 
+def compact_record_binds_numbers_to_labels():
+    """Exact strings in a one-line record are supported; invented ones are not.
+
+    Measured on the board, 9 Dec 2026: the `verbatim` case (three exact strings
+    from "Ordine 7TK-4199 ... Lotto: B-3. Voci: 4.") scored 1/3 and the user read
+    "2 di 3 frasi non sono confermate" over a correct answer.
+    """
+    items = [{"id": "S1", "source": "",
+              "text": "Ordine 7TK-4199, cliente Elvel srl, inserito il 14/10, "
+                      "stato: in preparazione. Lotto: B-3. Voci: 4."}]
+    good = ["Il numero di lotto è B-3.", "Il numero di voci è 4.",
+            "L'ID dell'ordine è 7TK-4199."]
+    bad = ["Il numero di voci è 40.", "Il numero di lotto è B-9."]
+    return (all(R.G._label_bound_numbers(c, items, R.G._numbers(items[0]["text"]))
+                for c in good)
+            and not any(R.G._label_bound_numbers(c, items,
+                                                 R.G._numbers(items[0]["text"]))
+                        for c in bad))
+
+
+def judge_reads_a_closed_answer():
+    """SI -> 1.0, NO -> 0.0, anything else -> None (keep the old verdict).
+
+    The judge is a model call inside the verifier: if its parsing drifts, every
+    verdict silently becomes "no opinion" and the role-swap hole reopens without
+    a single failing test.
+    """
+    saved = R.upstream_json
+    R._judge_cache.clear()
+
+    def fake(answer):
+        R.upstream_json = lambda *a, **k: {
+            "choices": [{"message": {"content": answer}}]}
+        value = R.judge_score("Il contratto 99 ha come fornitore ACME.",
+                             "Il corriere del contratto 99 è ACME.")
+        R._judge_cache.clear()
+        return value
+
+    try:
+        return (fake("SI") == 1.0 and fake("No.") == 0.0
+                and fake("Forse") is None and fake("sì") == 1.0)
+    finally:
+        R.upstream_json = saved
+        R._judge_cache.clear()
+
+
 def sentence_rewrite_touches_only_the_flagged_lines():
     """The targeted rewrite replaces one sentence and leaves the rest alone.
 
@@ -1405,6 +1451,12 @@ CASES = [
     ("verify-repair-not-a-downgrade",
      repair_cannot_make_the_answer_worse,
      True, "3/5 first answer stands when the 32 s rewrite scores 2/5"),
+    ("verify-label-bound-numbers",
+     compact_record_binds_numbers_to_labels,
+     True, "B-3 / 4 / 7TK-4199 supported by label, 40 / B-9 still not"),
+    ("verify-judge-closed-answer",
+     judge_reads_a_closed_answer,
+     True, "SI/NO parse to 1.0/0.0, anything else leaves the verdict alone"),
     ("verify-sentence-rewrite-targeted",
      sentence_rewrite_touches_only_the_flagged_lines,
      True, "one line per flagged sentence, the supported ones untouched"),
