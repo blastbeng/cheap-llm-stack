@@ -279,6 +279,12 @@ def _cosine(a: list[float], b: list[float]) -> float:
     return dot / (na * nb) if na and nb else 0.0
 
 
+# Public alias: the router ranks evidence lines with the same measure the
+# verifier uses, and two cosines would drift.
+def cosine(a: list[float], b: list[float]) -> float:
+    return _cosine(a, b)
+
+
 def verify(answer: str, items: list[dict], embed_fn, threshold: float = 0.55,
            question: str = "", nli_fn=None, nli_min: float = 0.55) -> dict:
     """Check every claim against the ledger.

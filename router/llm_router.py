@@ -497,6 +497,17 @@ SYNTH_TEMPERATURE = float(os.environ.get("ROUTER_SYNTH_TEMPERATURE", "0.2"))
 # the question while cutting the older turns first. `0` falls back to the model
 # cap.
 SYNTH_MAX = int(os.environ.get("ROUTER_BUDGET_MAX_SYNTH", "2048"))
+# How much of the ledger the synthesis turn reads. `evidence_items` caps by
+# characters, not by usefulness: a web ledger of 24 lines carries the answer in
+# three and a page footer in the rest, and every line is prefill on a 4B that
+# reads at ~17 tok/s. The items are ranked against the question with the resident
+# embedder and the top N kept, in their original order (a computed result and a
+# "fits:" decision are always kept — the plan put them there to be read).
+# 0 disables the selection.
+SYNTH_EVIDENCE = int(os.environ.get("ROUTER_SYNTH_EVIDENCE", "8"))
+# A targeted rewrite answers one line per flagged sentence, so its cap is per
+# sentence, not per answer: 40 tokens is a sentence plus its citation.
+REPAIR_SENTENCE_TOKENS = int(os.environ.get("ROUTER_REPAIR_SENTENCE_TOKENS", "200"))
 # A question about a named entity, with no tool surface and no evidence, gets a
 # deterministic "non posso verificarlo" instead of a model call. This is the one
 # place where refusing is the correct answer, and a 1.2-1.7B model asked to
@@ -764,6 +775,58 @@ def refusal_fallback(language: str = "") -> str:
     """
     code = (language or "").strip().lower().split("-")[0].split("_")[0]
     return REFUSAL_FALLBACK.get(code, REFUSAL_FALLBACK["en"])
+
+
+def compact_items(items: list[dict], question: str, keep: int = 0) -> tuple[list[dict], int]:
+    """Keep the `keep` evidence lines that best match the question.
+
+    `evidence_items` caps the ledger by characters, which bounds the prompt but
+    not its usefulness: a web result contributes its title, the line with the
+    answer, and then a page footer, a cookie banner and a price table for another
+    product. Every one of those lines is prefill on a model that reads at ~17
+    tok/s and a distraction for a 4B that is asked to cite one of them.
+
+    Ranking uses the embedder that is already resident, so this costs one extra
+    embedding batch and not a model. A line that came from the plan is always
+    kept ("calculation result" is the answer to a quantity question, "fits:" is a
+    decision the plan made), and a failure to rank returns the ledger untouched:
+    losing the line that carries the answer to save a second is the wrong trade.
+    """
+    keep = keep or SYNTH_EVIDENCE
+    if keep <= 0 or len(items) <= keep:
+        return items, 0
+    pinned = [i for i, item in enumerate(items)
+              if str(item.get("text", "")).startswith(("calculation result", "fits:"))]
+    rest = [i for i in range(len(items)) if i not in pinned]
+    room = keep - len(pinned)
+    if room <= 0:
+        chosen = pinned[:keep]
+    elif len(rest) <= room:
+        chosen = pinned + rest
+    else:
+        try:
+            vectors = embed([question or ""] + [items[i]["text"] for i in rest])
+            scores = {i: G.cosine(vectors[0], vec)
+                      for i, vec in zip(rest, vectors[1:])}
+            chosen = pinned + sorted(rest, key=lambda i: scores[i],
+                                     reverse=True)[:room]
+        except Exception as exc:
+            log("evidence ranking unavailable: %s: %s" % (type(exc).__name__, exc))
+            return items, 0
+    chosen.sort()
+    return [items[i] for i in chosen], len(items) - len(chosen)
+
+
+def _sentence_rx(text: str):
+    """A regex that finds `text` in an answer whatever its whitespace.
+
+    The verifier's claims are whitespace-normalised, the answer is not: an exact
+    substring search misses every sentence the model wrapped or indented.
+    """
+    words = [w for w in text.split() if w]
+    if not words:
+        return None
+    return re.compile(r"\s+".join(re.escape(w) for w in words), re.I)
 
 
 def ledger_prompt(shape: str, question: str, items=None) -> str:
@@ -1121,6 +1184,59 @@ def has_proper_noun(text: str) -> bool:
 def log(msg: str) -> None:
     sys.stderr.write("%s llm-router %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S"), msg))
     sys.stderr.flush()
+
+
+# ------------------------------------------------------------- synth trace ---
+# The synthesis turn is the one place where the wall clock is worth explaining:
+# prefill (reading the ledger), decode (writing the answer), verification
+# (embeddings, one per claim) and the optional rewrite run in series, and "it
+# took 300 s" says nothing about which of the four to fix. llama.cpp already
+# reports the split in the response `timings` block, so the router only reads it:
+# a timer around the socket would charge llama-swap's queueing to generation.
+SYNTH_TRACE = os.environ.get("ROUTER_SYNTH_TRACE", "1") == "1"
+
+
+def upstream_timings(data: bytes) -> dict:
+    """The generation split llama.cpp reports, or {} when the body is not JSON."""
+    try:
+        timings = json.loads(data or b"{}").get("timings") or {}
+    except Exception:
+        return {}
+    out = {}
+    for key, name in (("prompt_n", "prefill_n"), ("prompt_ms", "prefill_ms"),
+                      ("predicted_n", "decode_n"), ("predicted_ms", "decode_ms"),
+                      ("draft_n", "draft_n"),
+                      ("draft_n_accepted", "draft_accepted")):
+        value = timings.get(key)
+        if isinstance(value, (int, float)):
+            out[name] = value
+    return out
+
+
+def synth_trace(model: str, timings: dict, wall_ms: float, extra, trace: dict) -> str:
+    """One greppable line: `synth trace: prompt=.. prefill=.. decode=..`."""
+    parts = ["route=synth model=%s wall=%.1fs" % (model, wall_ms / 1000.0)]
+    if timings.get("prefill_n"):
+        parts.append("prompt=%d tok" % timings["prefill_n"])
+        if timings.get("prefill_ms"):
+            parts.append("prefill=%.1fs (%.1f tok/s)"
+                         % (timings["prefill_ms"] / 1000.0,
+                            timings["prefill_n"] * 1000.0 / timings["prefill_ms"]))
+    if timings.get("decode_n"):
+        parts.append("decode=%d tok" % timings["decode_n"])
+        if timings.get("decode_ms"):
+            parts.append("(%.1f tok/s)" % (timings["decode_n"] * 1000.0
+                                           / timings["decode_ms"]))
+    if timings.get("draft_accepted") is not None and timings.get("draft_n"):
+        parts.append("draft=%d/%d" % (timings["draft_accepted"], timings["draft_n"]))
+    if trace.get("verify_ms") is not None:
+        parts.append("verify=%.1fs" % (trace["verify_ms"] / 1000.0))
+    if trace.get("repair_ms"):
+        parts.append("rewrite=%.1fs" % (trace["repair_ms"] / 1000.0))
+    parts.append("evidence=%s" % trace.get("evidence", "-"))
+    parts.append("verify=%s" % (extra or {}).get("X-Verify", "-"))
+    parts.append("claims=%s" % (extra or {}).get("X-Verify-Claims", "-"))
+    return "synth trace: " + " ".join(parts)
 
 
 # ------------------------------------------------------------------ upstream ---
@@ -4590,6 +4706,15 @@ class Handler(BaseHTTPRequestHandler):
                 # supported). Rebuild a compact turn instead of forwarding the
                 # raw tool JSON — fewer tokens, less context rot, and the shape
                 # the model actually saw during fine-tuning.
+                #
+                # The ledger is ranked before it is rendered: at ~17 tok/s of
+                # prefill a 24-line web ledger is most of the turn, and the
+                # verifier afterwards scores the answer against exactly what the
+                # model was given, so what is cut here is cut from both.
+                items, dropped_items = compact_items(items, question)
+                if dropped_items:
+                    log("synth: kept %d evidence line(s), dropped %d as off-question"
+                        % (len(items), dropped_items))
                 prior = [m for m in (body.get("messages") or [])
                          if m.get("role") == "user" and isinstance(m.get("content"), str)]
                 follow = ""
@@ -4623,7 +4748,9 @@ class Handler(BaseHTTPRequestHandler):
                         "has them, report them all; if the question asks for something "
                         "the context does not contain, say explicitly that it is not "
                         "stated. If a calculation is needed, do it on the numbers in "
-                        "the context. Answer in the language of the question.") + computed_rule},
+                        "the context. One fact per sentence: no preamble, do not "
+                        "restate the question, and do not summarise at the end. "
+                        "Answer in the language of the question.") + computed_rule},
                     {"role": "user", "content": (
                         "Use the following context to answer the question.\n\n"
                         "%s\n\nQuestion: %s%s%s" % (G.evidence_block(items), question,
@@ -4887,6 +5014,7 @@ class Handler(BaseHTTPRequestHandler):
         # `n` is the client asking for several completions in one reply. The
         # deployment has one slot per tier, so the samples are drawn here, one
         # full pipeline run each, and merged (see included_samples).
+        started = time.time()
         samples = included_samples(raw)
         if samples > 1 and not getattr(self, "_collecting", False):
             return self._emit_samples(raw, path, model, route, why, ms, budget,
@@ -4958,6 +5086,11 @@ class Handler(BaseHTTPRequestHandler):
 
             data = self._read_buffered(resp, conn, gone)
             conn.close()
+            # Read the generation split now: every later stage (json repair, the
+            # verifier, the rewrite) replaces `data` with a different body, and
+            # only this one carries the timings of the answer being measured.
+            timings = upstream_timings(data) if (route == "synth"
+                                                 and SYNTH_TRACE) else {}
             if data is None:
                 # The client is gone: the answer has nowhere to go, and the slot
                 # is free again. No status, no body — the socket is already closed.
@@ -5015,16 +5148,24 @@ class Handler(BaseHTTPRequestHandler):
                 % (route, model, why))
 
         extra = {}
+        trace = {}
         if refused:
             extra["X-Verify"] = refused
         if ledger:
             data, extra = self._guard_ledger(data, raw, ledger, path)
         elif verify_items is not None:
             data = self._best_sample(data, raw, path, verify_items)
-            data, extra = self._verify_payload(data, verify_items, question, model, path)
+            trace["evidence"] = len(verify_items)
+            t_verify = time.time()
+            data, extra = self._verify_payload(data, verify_items, question, model,
+                                               path, trace)
+            trace["verify_ms"] = (time.time() - t_verify) * 1000.0
             log("verify=%s ratio=%s claims=%s"
                 % (extra.get("X-Verify", "-"), extra.get("X-Verify-Ratio", "-"),
                    extra.get("X-Verify-Claims", "-")))
+            if route == "synth" and SYNTH_TRACE:
+                log(synth_trace(model, timings, (time.time() - started) * 1000.0,
+                                extra, trace))
 
         # The ledger numbering is machine data and the verifier has already read
         # it, so it goes before either emission path: the JSON body below and the
@@ -5329,7 +5470,8 @@ class Handler(BaseHTTPRequestHandler):
             pass
         return retry, {"X-Verify": "ledger-clean" if changed else "ledger-repaired"}
 
-    def _verify_payload(self, data: bytes, items, question: str, model: str, path: str):
+    def _verify_payload(self, data: bytes, items, question: str, model: str, path: str,
+                        trace: dict | None = None):
         """Check the answer against the ledger, one bounded repair, then a caveat.
 
         This is where the stack stops trusting the prose: `verify` returns the
@@ -5387,8 +5529,32 @@ class Handler(BaseHTTPRequestHandler):
         if (result["ratio"] < VERIFY_MIN_RATIO and result["unsupported"]
                 and (relation_error or (result["total"] - result["supported"]) >= 2)):
             if VERIFY_REPAIR:
-                rewritten = self._repair_answer(question, content, items,
-                                                result["unsupported"], model, path)
+                # A rewrite can rephrase an answer; it cannot invent the evidence.
+                # When the relation the question asks for is in no evidence line,
+                # the truthful output is the denial appended below, and the model
+                # would only spend two minutes writing a different invention
+                # (the `g_gap` case: asked for a courier, the ledger names only a
+                # supplier).
+                absent = [role for role in sorted(G.roles_of(question))
+                          if not any(role in (i.get("text") or "").lower()
+                                     for i in items)]
+                hopeless = bool(absent) and all(
+                    any(role in claim.lower() for role in absent)
+                    for claim in result["unsupported"])
+                t_repair = time.time()
+                rewritten = None
+                if hopeless:
+                    log("rewrite skipped: no evidence states %s" % ", ".join(absent))
+                else:
+                    # Only the flagged sentences: the supported ones are the part
+                    # the model got right.
+                    rewritten = self._repair_sentences(content, items,
+                                                       result["unsupported"], model, path)
+                    if not rewritten:
+                        rewritten = self._repair_answer(question, content, items,
+                                                        result["unsupported"], model, path)
+                if trace is not None:
+                    trace["repair_ms"] = (time.time() - t_repair) * 1000.0
                 second = measure(rewritten) if rewritten else None
                 if second is not None:
                     # One rewrite is allowed, not one downgrade: measured on the
@@ -5447,6 +5613,86 @@ class Handler(BaseHTTPRequestHandler):
         message["content"] = content
         payload["choices"][0]["message"] = message
         return json.dumps(payload, ensure_ascii=False).encode(), extra
+
+    def _repair_sentences(self, answer: str, items, unsupported, model: str, path: str):
+        """Rewrite only the flagged sentences, in place; None if nothing applied.
+
+        Measured on the board, 9 Dec 2026 (`synthweb`): the whole-answer rewrite
+        cost 183 s of a 320 s turn, and the verifier then kept the first answer
+        anyway - the user paid three minutes for a caveat. The same job done per
+        sentence sends the (short) evidence plus two or three sentences and asks
+        for two or three back: prefill stays the ledger, decode drops from ~250
+        tokens to ~40, and the sentences that were already supported are never
+        touched, which is what the "one downgrade is not one rewrite" rule exists
+        to prevent.
+        """
+        numbered = "\n".join("%d. %s" % (i + 1, claim)
+                             for i, claim in enumerate(unsupported))
+        body = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": (
+                    "Correggi SOLO le frasi indicate, usando esclusivamente i dati "
+                    "dell'evidenza. Ogni frase corretta deve finire con la citazione "
+                    "[S#] della riga da cui viene. Se l'evidenza non contiene quel "
+                    "dato scrivi DROP. Rispondi con una riga per frase, nello stesso "
+                    "ordine, numerata come qui, senza altro testo.")},
+                {"role": "user", "content": (
+                    "EVIDENZA:\n%s\n\nFRASI DA CORREGGERE:\n%s"
+                    % (G.evidence_block(items), numbered))},
+            ],
+            "temperature": 0,
+            "max_tokens": min(REPAIR_SENTENCE_TOKENS, 60 + 40 * len(unsupported)),
+            "reasoning_budget_tokens": 0,
+            "chat_template_kwargs": {"enable_thinking": False},
+            "stream": False,
+        }
+        conn = None
+        try:
+            conn, headers = self._upstream("POST", path)
+            conn.request("POST", path, body=json.dumps(body).encode(), headers=headers)
+            resp = conn.getresponse()
+            payload = json.loads(resp.read() or b"{}")
+        except Exception as exc:
+            log("sentence rewrite failed: %s" % exc)
+            return None
+        finally:
+            if conn is not None:
+                conn.close()
+        text = (payload["choices"][0]["message"].get("content") or "") if payload.get(
+            "choices") else ""
+        fixes = {}
+        for line in str(text).splitlines():
+            match = re.match(r"\s*(\d{1,2})\s*[.)]\s*(.+?)\s*$", line)
+            if not match:
+                continue
+            index = int(match.group(1)) - 1
+            if 0 <= index < len(unsupported):
+                fixes[index] = match.group(2)
+        if not fixes:
+            log("sentence rewrite: no numbered line in the reply")
+            return None
+        out, applied = answer, 0
+        for index, replacement in sorted(fixes.items()):
+            rx = _sentence_rx(unsupported[index])
+            if rx is None or not rx.search(out):
+                continue
+            if replacement.strip().rstrip(".").upper() == "DROP":
+                out = rx.sub("", out, count=1)
+            else:
+                out = rx.sub(lambda _m, r=replacement: r, out, count=1)
+            applied += 1
+        if not applied:
+            log("sentence rewrite: none of the %d sentence(s) could be located"
+                % len(fixes))
+            return None
+        # A removed sentence leaves its punctuation and a double space behind.
+        out = re.sub(r"[ \t]{2,}", " ", out)
+        out = re.sub(r"\n{3,}", "\n\n", out)
+        log("sentence rewrite: %d/%d sentence(s), %d dropped"
+            % (applied, len(unsupported),
+               sum(1 for r in fixes.values() if r.strip().rstrip(".").upper() == "DROP")))
+        return out.strip() or None
 
     def _repair_answer(self, question: str, answer: str, items, unsupported, model: str,
                        path: str):

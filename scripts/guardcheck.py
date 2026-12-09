@@ -165,7 +165,11 @@ def repair_cannot_make_the_answer_worse():
         return {"ratio": 0.40, "supported": 2, "total": 5,
                 "unsupported": ["a", "b", "c"], "relations": []}
 
-    saved, handler._repair_answer = R.G.verify, (lambda *a, **k: rewrite)
+    saved = R.G.verify, handler._repair_sentences
+    # The targeted rewrite is the primary path; this case is about the *fallback*
+    # comparison, so the sentence rewriter reports "nothing applied".
+    handler._repair_sentences = lambda *a, **k: None
+    handler._repair_answer = lambda *a, **k: rewrite
     try:
         R.G.verify = fake_verify
         body = {"choices": [{"message": {"role": "assistant", "content": first}}]}
@@ -173,11 +177,56 @@ def repair_cannot_make_the_answer_worse():
             json.dumps(body).encode(), [{"text": "il prezzo"}], "Qual è il prezzo?",
             "rag", "/v1/chat/completions")
     finally:
-        R.G.verify = saved
+        R.G.verify, handler._repair_sentences = saved
     kept = json.loads(out)["choices"][0]["message"]["content"]
     # The first answer stands (the caveat may be appended after it) and the
     # reported ratio is the first one, not the rewrite's.
     return kept.startswith(first) and extra.get("X-Verify-Ratio") == "0.60"
+
+
+def sentence_rewrite_touches_only_the_flagged_lines():
+    """The targeted rewrite replaces one sentence and leaves the rest alone.
+
+    A whole-answer rewrite is what made `synthweb` cost 183 s of a 320 s turn
+    (measured on the board, 9 Dec 2026) and it re-types the sentences that were
+    already supported - the exact way a "repair" turns into a downgrade. This
+    pins the contract: numbered reply, one line per flagged sentence, DROP
+    removes the sentence, everything else is byte-identical.
+    """
+    handler = R.Handler.__new__(R.Handler)
+    first = ("Il fornitore del contratto 42 è ACME [S1].\n"
+             "Il corriere è Bartolini [S2].\n"
+             "La consegna è il 14 marzo [S1].")
+    items = [{"id": "S1", "source": "",
+              "text": "Il contratto n. 42 ha come fornitore ACME S.p.A."},
+             {"id": "S2", "source": "", "text": "La consegna è prevista il 12 marzo."}]
+    reply = json.dumps({"choices": [{"message": {"content":
+             "1. Il corriere non è indicato dall'evidenza.\n"
+             "2. La consegna è il 12 marzo [S1]."}}]}).encode()
+
+    class _Resp:
+        def read(self):
+            return reply
+
+    class _Conn:
+        def request(self, *a, **k):
+            pass
+
+        def getresponse(self):
+            return _Resp()
+
+        def close(self):
+            pass
+
+    handler._upstream = lambda *a, **k: (_Conn(), {})
+    out = handler._repair_sentences(first, items,
+                                    ["Il corriere è Bartolini [S2]",
+                                     "La consegna è il 14 marzo [S1]"],
+                                    "tool", "/v1/chat/completions")
+    return (out is not None
+            and "ACME" in out                      # supported line untouched
+            and "Bartolini" not in out             # flagged line replaced
+            and "14 marzo" not in out and "12 marzo" in out)
 
 
 def ledger_guard_catches_slug():
@@ -1356,6 +1405,9 @@ CASES = [
     ("verify-repair-not-a-downgrade",
      repair_cannot_make_the_answer_worse,
      True, "3/5 first answer stands when the 32 s rewrite scores 2/5"),
+    ("verify-sentence-rewrite-targeted",
+     sentence_rewrite_touches_only_the_flagged_lines,
+     True, "one line per flagged sentence, the supported ones untouched"),
     ("ledger-slug-not-a-fact",
      ledger_guard_catches_slug,
      True, "648 cm / €649 / class A from the slug are inventions"),
