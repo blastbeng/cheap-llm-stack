@@ -2,53 +2,34 @@
 # Target: Orange Pi Zero 3W (Allwinner A733, 2x Cortex-A76 2.0 GHz + 6x Cortex-A55 1.79 GHz, 12 GB LPDDR5)
 #
 # Design rules (measured, see README):
-#   * no single model answers everything. Since 30 Nov 2026 the stack is a
-#     pipeline of small specialists, all resident (3.8 GB of GGUF files, 8.6 GB
-#     committed at the 16 k windows), instead of one 7.5 B dense model at
-#     2.8 tok/s:
-#       chat     LFM3-1.7B          10 tok/s   chitchat, rewrite, one-liners
-#       tool     LFM2-1.2B-Tool     14 tok/s   emits tool calls (non-thinking)
-#       rag      Qwen3-1.7B          7 tok/s   answers ONLY from the evidence pack
-#       extract  LFM2-350M-Extract  42 tok/s   structured extraction
-#       deep     Qwen3-4B-Instruct   3.4 tok/s opt-in precision, on demand
-#       vision   LFM3-VL-2B          on demand  images / OCR
+#   * two text tiers, not five. Since 9 Dec 2026 the stack is a pipeline of two
+#     small models plus a resident embedder (9.4 GB committed, measured with all
+#     three warm: chat 2.52 + tool 5.50 + embedding 1.39, 60 MB swap):
+#       tool   Qwen3.5-4B Q4_0 + MTP  3.0 tok/s  calls, synthesis, reasoning, judge
+#       chat   Qwen3.5-2B Q4_0        7.1 tok/s  chitchat, one-liners, rewrite
+#       vision LFM3-VL-2B            on demand  images / OCR (shares `heavy` with chat)
 #     Decode scales as bandwidth / model size and this board measures ~16 GB/s,
-#     so every model halved is twice as fast: the 1.2B tier prefills at 90 tok/s
-#     against 14 for the retired 7.5B — the difference between a 2 k-token tool
-#     prompt costing 6 s or 42 s.
+#     so every model halved is twice as fast. The 4B replaces five models because
+#     on the bakeoff golden set (19 tool, 10 grounded, 8 chat cases) it scored
+#     33/37 against 30/37 for the stack it replaced; a 9B scored the same 33/37 at
+#     a third of the speed, which is why there is no 9B here.
 #   * accuracy does not come from a bigger model, it comes from the pipeline:
 #     [0] deterministic intent (router), [1] evidence pack with [S#] ids,
-#     [2] the tool model fills arguments, [3] the RAG model writes from evidence,
-#     [4] router/grounding.py verifies every claim against the cited evidence and
-#         triggers one rewrite or an explicit caveat. A model asked a fact with no
-#         evidence is not allowed to answer it any more.
-#   * generation threads = 2 on the big models (one per A76); the 1.2B LFM models
-#     run -t 8 / -tb 8 because their prefill is compute-bound and their decode is
-#     unaffected (measured 14.0 tok/s at t8).
+#     [2] the 4B fills arguments under the template's grammar, [3] the same model
+#     writes from the ledger, [4] router/grounding.py verifies every claim against
+#     the cited evidence, a 4B judge settles the role claims the lexicon cannot
+#     bind, and one targeted rewrite fixes only the flagged sentences. A model
+#     asked a fact with no evidence is not allowed to answer it.
+#   * prefill is the cost that matters: 17-19 tok/s on the 4B means a 4 k-token
+#     body is four minutes before the first token. The router compacts instead of
+#     raising the window: per-route caps, evidence ranked to the top 8 lines, tool
+#     results capped at 1 500 chars, 2 048 tokens on the synthesis turn.
+#   * generation threads = 2 on the 4B (one per Cortex-A76, decode is
+#     bandwidth-bound); 8 batch threads across both clusters for prefill.
 #   * KV cache is quantized to q8_0 (needs --flash-attn on) => half the KV footprint.
-#   * contexts are bounded, and the bound is enforced by the router: 16 k on the
-#     two tiers an agent loop can reach (chat, tool) because 8 k refused a real
-#     Open WebUI automation with HTTP 413, 8 k on the synthesis/deep/vision tiers
-#     where the router rebuilds a compact turn, 4 k on extract/embedding.
-#     A big window is not a licence to send a big prompt: router/budget.py
-#     compacts to min(ctx - reserve - 256, tier cap) before the wire, and
-#     context rot is real on small models (Chroma 2025). The cap is latency,
-#     not capacity (7 Dec 2026): a 13 209-token prompt fit the 16 k window and
-#     spent 866 621 ms in prefill on `chat` (15.2 tok/s — the tri-hybrid cost
-#     per token rises with the context), holding the only slot for 14 minutes.
-#     ROUTER_BUDGET_MAX_CHAT=4096 (measured: 4 724 tokens -> 131 s cold),
-#     MAX_TOOL=8192 (schema room; measured 10 096 tokens -> 511 s),
-#     MAX_RAG=4096 (measured 6 460 tokens, 11-14 min at 7.5-10 tok/s);
-#     deep/vision/extract/embedding already equal their window. The caps are
-#     estimates in 3.5 chars/token: on a window-limited tier the router
-#     measures with the model's tokenizer before the wire (7 Dec 2026: a
-#     fitted extract body left the wire 496 tokens over and answered 400).
-#   * resident set: the five GGUF files are 3.8 GB (embedding 0.64 + fast 1.05
-#     + tool 0.66 + rag 1.22 + extract 0.21), but the *committed* set is a
-#     measured 8.6 GB at the 16 k windows (RSS+swap, 7 Dec 2026: chat 2.2, rag
-#     3.1, tool 1.5, embedding 1.4, extract 0.5); KV cache and compute buffers
-#     are real, not page cache. About 3.5 GB of page cache remain, not >7 GB —
-#     which is why `deep` (another 3.6 GB) does not fit beside core.
+#   * every tier is in `core` (persistent, swap:false) except `chat`, which shares
+#     `heavy` (swap:true) with `vision`: an image turn evicts the 2B, never the 4B,
+#     because core + chat + vision does not fit in 12 GB.
 #   * every text model is in `core` with persistent: true: an eviction costs a
 #     microSD read and throws away the prompt cache holding the tool schemas.
 

@@ -39,6 +39,7 @@ Exit code 0 when every case passes.
 from __future__ import annotations
 
 import os
+import re
 import sys
 
 CONFIG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "config.yaml")
@@ -224,11 +225,16 @@ def cases(models: dict, groups: dict):
         row = [ln for ln in texts[README].splitlines()
                if ln.startswith("| resident set |")]
         assert row, "README has no `resident set` row in the measured table"
-        assert "8.6 GB" in row[0] and "committed" in row[0], (
+        # The measured figure moves when a model changes; the check is that the
+        # README row and the config rules name the SAME one, so a resident-set
+        # number cannot be updated in one file and left stale in the other.
+        figures = re.findall(r"(\d+\.\d+) GB", row[0])
+        assert figures and ("RSS" in row[0] or "committed" in row[0]), (
             "README resident-set row must carry the measured committed figure: %r"
             % row[0])
-        assert "8.6 GB" in texts[CONFIG], (
-            "config design rules lost the 8.6 GB committed figure")
+        assert figures[0] in texts[CONFIG], (
+            "config design rules do not carry the %s GB committed figure the README "
+            "documents" % figures[0])
 
     return [
         ("model_in_at_most_one_group", no_duplicate_membership, ""),
