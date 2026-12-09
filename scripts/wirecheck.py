@@ -240,11 +240,13 @@ def an_unknown_model_is_the_router_404():
     # leak GET /v1/models is not allowed to make. The router now owns the id:
     # a route, a llama-swap model or a synthetic product id is known, and a typo
     # is a 404 built here.
-    for good in ("auto", "router", "orchestrator", "chat", "tool", "rag", "deep",
-                 "extract", "vision", "embedding-model", "synth", "reason",
-                 "assistant", "fast", "tools"):
+    # Since the auto-only contract (ROUTER_TIERS_PUBLIC=0) the public ids are
+    # exactly these; a tier or a route is an operator detail and 404s too.
+    for good in ("auto", "router", "orchestrator", "embedding-model"):
         assert R.is_known_model(good), good
-    for bad in ("does-not-exist", "gpt-4o", "cheap/bogus", ""):
+    for bad in ("does-not-exist", "gpt-4o", "cheap/bogus", "",
+                "chat", "tool", "rag", "deep", "extract", "vision",
+                "synth", "reason", "assistant", "fast", "tools"):
         assert not R.is_known_model(bad), bad
     # A proxy prefix is stripped to a known id, and an unknown tail stays whole
     # so it lands in the 404 rather than becoming a different model.

@@ -23,14 +23,14 @@ Environment=PYTHONUNBUFFERED=1
 # with 413 on a 12 499-token prompt against 8192), and `rag` joined them on
 # 1 Dec 2026 when it became the reasoning tier. deep stays at 8192, vision at
 # 6144, extract/embedding at 4096 — see ROUTER_CTX_* below.
-Environment=ROUTER_CONTEXT_LENGTH=16384
+Environment=ROUTER_CONTEXT_LENGTH=8192
 # Per-tier windows for router/budget.py. Keep in sync with config.yaml; a tier
 # that does not appear here uses ROUTER_CONTEXT_LENGTH. VISION was 8192 while
 # the VLM runs --ctx-size 6144: the budget allowed a prompt the model cannot
 # hold, which is the 413 this whole layer exists to prevent.
-Environment=ROUTER_CTX_CHAT=16384
-Environment=ROUTER_CTX_TOOL=16384
-Environment=ROUTER_CTX_RAG=16384
+Environment=ROUTER_CTX_CHAT=8192
+Environment=ROUTER_CTX_TOOL=8192
+Environment=ROUTER_CTX_RAG=8192
 Environment=ROUTER_CTX_DEEP=8192
 Environment=ROUTER_CTX_VISION=6144
 Environment=ROUTER_CTX_EXTRACT=4096
@@ -73,7 +73,11 @@ Environment=ROUTER_BUDGET_SHRINK_CHARS=400
 # window-sized target cannot overflow (7 Dec 2026: extract answered 400).
 # 0 disables the cap for that tier; the cut is always marked in the text.
 Environment=ROUTER_BUDGET_MAX_CHAT=4096
-Environment=ROUTER_BUDGET_MAX_TOOL=8192
+# The 4B prefills at ~12 tok/s, so 8 k of *new* text is 11 minutes. The window
+# stays 8192; the capsule is the latency policy: 4 k worst case, and the stable
+# tool-schema prefix is usually cached, so a normal turn prefills only the new
+# result.
+Environment=ROUTER_BUDGET_MAX_TOOL=4096
 Environment=ROUTER_BUDGET_MAX_RAG=4096
 # Loop guard: after 10 tool results a turn answers with what it has. The schemas
 # stay in the request — removing them (or tool_choice:"none", same thing) makes
@@ -110,7 +114,7 @@ Environment=ROUTER_SYNTH_TEMPERATURE=0
 # RAG model only compiles the JSON arguments. Nothing is computed here: the
 # tool runs on the MCP server the client is connected to. 0 disables.
 Environment=ROUTER_METATOOLS=1
-Environment=ROUTER_META_ARGS_MODEL=rag
+Environment=ROUTER_META_ARGS_MODEL=tool
 # Arithmetic over tool results (`router/calc.py`). A quantity question whose
 # evidence states a relation in words -- "la galleria è lunga 128 metri; il
 # doppio è la lunghezza della gemella", then "il corridoio è lungo quanto la
@@ -123,7 +127,10 @@ Environment=ROUTER_META_ARGS_MODEL=rag
 # by `chat` otherwise; an operand that is not in the evidence is rejected, so a
 # number can only be reported with a record that proves it. 0 disables.
 Environment=ROUTER_CALC=1
-Environment=ROUTER_CALC_MODEL=chat
+Environment=ROUTER_CALC_MODEL=tool
+# Public surface: `auto` + `embedding-model` only. A client that names a tier
+# (`chat`, `tool`, `vision`, a route name) gets 404; set to 1 to debug a tier.
+Environment=ROUTER_TIERS_PUBLIC=0
 # Unknown tool names the model emits ("research" for web_search) are remapped
 # when the arguments fit a real schema, dropped otherwise; a `Tool X not found`
 # reply is removed from the history instead of being summarised.

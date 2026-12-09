@@ -146,21 +146,25 @@ def cases(models: dict, groups: dict):
                 "persistent" % (model, gid))
 
     def heavy_tiers_share_a_swapping_group():
-        for model in ("deep", "vision"):
+        # The evictable pair is now the fast 2B `chat` and the on-demand VLM:
+        # core (4B 5.5 + embedding 1.4) + chat 2.5 + vision 2.4 does not fit in
+        # 12 GB, so one must evict the other. `chat` has ttl 900, not 0: it is
+        # not a persistent member and must not claim to be one.
+        for model in ("chat", "vision"):
             assert model in models, "%s is missing from models" % model
             assert models[model]["ttl"] != 0, (
                 "%s must unload on its own (ttl: 0 makes it resident)" % model)
-        deep, vision = group_of(groups, "deep"), group_of(groups, "vision")
-        assert deep is not None, (
-            "deep is in no explicit group: llama-swap then puts it in the "
+        chat, vision = group_of(groups, "chat"), group_of(groups, "vision")
+        assert chat is not None, (
+            "chat is in no explicit group: llama-swap then puts it in the "
             "implicit (default) group, which vision's group cannot evict")
         assert vision is not None, "vision is in no group"
-        assert deep == vision, (
-            "deep is in %r and vision in %r: loading one would not evict the "
-            "other, and the pair does not fit in 12 GB" % (deep, vision))
-        assert groups[deep]["swap"], (
-            "group %r holds deep+vision but swap: false, so they can be "
-            "resident together" % deep)
+        assert chat == vision, (
+            "chat is in %r and vision in %r: loading one would not evict the "
+            "other, and the pair does not fit in 12 GB" % (chat, vision))
+        assert groups[chat]["swap"], (
+            "group %r holds chat+vision but swap: false, so they can be "
+            "resident together" % chat)
 
     def persistent_members_never_ttl_out():
         # A group's `persistent: true` stops OTHER groups from evicting a
@@ -230,7 +234,7 @@ def cases(models: dict, groups: dict):
         ("model_in_at_most_one_group", no_duplicate_membership, ""),
         ("resident_models_are_persistent", resident_models_are_persistent, ""),
         ("persistent_members_never_ttl_out", persistent_members_never_ttl_out, ""),
-        ("deep_and_vision_swap_each_other", heavy_tiers_share_a_swapping_group, ""),
+        ("chat_and_vision_swap_each_other", heavy_tiers_share_a_swapping_group, ""),
         ("embedding_group_is_persistent", core_is_persistent_and_not_swapping, ""),
         ("deep_tier_stays_off", unit_does_not_load_a_tier_that_cannot_fit, ""),
         ("documented_resident_set_is_committed",

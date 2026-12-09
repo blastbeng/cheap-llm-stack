@@ -113,10 +113,7 @@ routing:
           persistent: true
           members:
             - embedding-model
-            - chat
             - tool
-            - rag
-            - extract
         # The two heavy on-demand tiers share ONE group with swap:true, so loading
         # either evicts the other. This is not symmetry for its own sake: measured
         # on the board, 6 Dec 2026, `deep` used to sit in llama-swap's implicit
@@ -137,9 +134,14 @@ routing:
           swap: true
           exclusive: false
           persistent: false
+          # `chat` lives here with `vision` (both `swap: true`) so a rare image
+          # turn evicts the 2B instead of pushing the resident core over 12 GB:
+          # measured, core (4B 5.5 + embedding 1.4) + chat 2.5 + vision 2.4
+          # would not fit together. Loading chat back costs a cold 10-15 s and
+          # evicts vision, which is the right trade for a secondary tier.
           members:
+            - chat
             - vision
-            - deep
 
 # No `hooks.on_startup.preload` here, on purpose.
 #
@@ -205,18 +207,21 @@ models:
   # to a target well inside this window (ROUTER_BUDGET_*). Raising this value
   # without the budget would just move the 413 to a slower one.
   chat:
-    name: "LFM3-1.7B · fast tier · chitchat + one-liners"
+    name: "Qwen3.5-2B · fast tier · chitchat + one-liners"
     cmd: >
       ${llama_bin}
-      -m ${models_dir}/LFM3-1.7B-QAD-Q4_0.gguf
+      -m ${models_dir}/Qwen3.5-2B-Q4_0.gguf
       --host 127.0.0.1 --port ${PORT}
-      ${thr_args}
-      --ctx-size 16384 ${kv_args}
+      --threads 8 --threads-batch 8 --parallel 1
+      --ctx-size 8192 ${kv_args}
       ${gen_args}
-      --reasoning on --reasoning-budget 32
       --alias chat
       --load-mode mmap
-    ttl: 0
+    # 900, not 0: `chat` shares the `heavy` swap group with `vision` (a rare
+    # image turn evicts the 2B instead of pushing the resident core over 12 GB).
+    # A ttl of 0 would claim residency it cannot have; 15 idle minutes costs one
+    # cold load (~10 s) and keeps the memory invariant honest.
+    ttl: 900
     checkEndpoint: /health
     capabilities:
       in: [text]
@@ -241,14 +246,15 @@ models:
   # and the router's budget still keeps the *sent* prompt near 8-11 k, so a
   # normal call prefill (87-90 tok/s) is unchanged.
   tool:
-    name: "LFM2-1.2B-Tool · emits tool calls · 14 tok/s"
+    name: "Qwen3.5-4B · brain · tool/synth/reason · MTP"
     cmd: >
       ${llama_bin}
-      -m ${models_dir}/LFM2-1.2B-Tool-Q4_0.gguf
+      -m ${models_dir}/Qwen3.5-4B-Q4_0.gguf
       --host 127.0.0.1 --port ${PORT}
-      --threads 8 --threads-batch 8 --parallel 1
-      --ctx-size 16384 ${kv_args}
+      --threads 2 --threads-batch 8 --parallel 1
+      --ctx-size 8192 --batch-size 1024 --ubatch-size 256 ${kv_args}
       ${gen_args}
+      --spec-type draft-mtp --spec-draft-n-max 2
       --alias tool
       --load-mode mmap
     ttl: 0
@@ -257,101 +263,6 @@ models:
       in: [text]
       out: [text]
       tools: true
-
-  # ---------------------------------------------- grounded answer (1.2B) ---
-  # The synthesis stage: the router strips the tool schemas, injects the [S#]
-  # evidence ledger and asks for a citation per factual sentence.
-  # It was LFM2-1.2B-RAG first (14 tok/s) — fast and honest on single-fact
-  # questions, but on the 7-case grounded battery it put the courier name in the
-  # wrong slot and refused to do "128 x 2". Qwen3-1.7B at 7.3 tok/s answers
-  # 6/7 of the same battery with citations, including the arithmetic hop; the
-  # quality per second is worth 2x the latency here, and it is still 5x faster
-  # than the 7.5B dense it replaces. Thinking is OFF (`--reasoning off`): with
-  # it on, one 400-token budget went entirely into the thought block and the
-  # answer came back empty.
-  # Two router routes land here: `synth` (synthesis, thinking off) and `reason`
-  # (thinking on per request). The id is `rag` and nothing else: the router
-  # resolves its route names itself, so llama-swap needs no alias entries and
-  # `GET /v1/models` advertises exactly the ids this stack runs.
-  # 16384 (was 8192) since this is the reasoning tier too: a long chat that
-  # reaches it must not be the one model with half the window of `chat`. KV only
-  # (+~0.2 GB at q8_0), and router/budget.py still compacts to ctx - reserve -
-  # 256 before the wire.
-  rag:
-    name: "Qwen3-1.7B · grounded synthesis + reasoning · 7.3 tok/s"
-    cmd: >
-      ${llama_bin}
-      -m ${models_dir}/Qwen3-1.7B-Q4_K_M.gguf
-      --host 127.0.0.1 --port ${PORT}
-      --threads 8 --threads-batch 8 --parallel 1
-      --ctx-size 16384 ${kv_args}
-      ${gen_args}
-      --reasoning off
-      --alias rag
-      --load-mode mmap
-    ttl: 0
-    checkEndpoint: /health
-    capabilities:
-      in: [text]
-      out: [text]
-
-  # --------------------------------------------------- deep (opt-in, 4B) ---
-  # Qwen3-4B-Instruct-2507: the "I want the best answer and I will wait" tier.
-  # Not in `core`: it runs at 3.4 tok/s decode and 12 tok/s prefill here, so a
-  # 1.5 kB evidence pack costs ~2 minutes before the first word. It does not fit
-  # beside the resident core set either: measured on the board, 7 Dec 2026, the
-  # 4B tier reached 3.6 GB, drove zram to 100 % (MemAvailable 422 MB, swap free
-  # 25 MB) and earlyoom SIGTERMed it. So ROUTER_DEEP_TIER=0 in systemd: `auto`
-  # never selects it, and `model: deep` is re-homed to `rag`. ttl 600 unloads it
-  # if an operator ever raises the flag, and it has no `tools` capability: a tool
-  # turn never lands here.
-  deep:
-    name: "Qwen3-4B-Instruct-2507 · opt-in precision · 3.4 tok/s"
-    cmd: >
-      ${llama_bin}
-      -m ${models_dir}/Qwen3-4B-Instruct-2507-Q4_K_M.gguf
-      --host 127.0.0.1 --port ${PORT}
-      --threads 8 --threads-batch 8 --parallel 1
-      --ctx-size 8192 ${kv_args}
-      ${gen_args}
-      --reasoning off
-      --alias deep
-      --load-mode mmap
-    ttl: 600
-    checkEndpoint: /health
-    capabilities:
-      in: [text]
-      out: [text]
-
-  # ------------------------------------------------- extraction (350M) ---
-  # LFM2-350M-Extract: schema-shaped extraction from a short text, 42 tok/s
-  # measured. On an Italian invoice it returned the right JSON with the date
-  # normalised; it is the one 350M specialist that survived testing (the 350M
-  # Math model garbles Italian tokens, so arithmetic stays a tool, not a model).
-  # Resident with the rest of `core` (ttl 0, 0.21 GB): it used to run ttl 600
-  # "on demand", and the journal showed `<extract> Unloading model, TTL of 600s
-  # reached` every ten idle minutes — a group's `persistent: true` stops OTHER
-  # groups from evicting a member, it does not keep a member's own TTL from
-  # firing (llama-swap config-schema). The first extraction after the unload
-  # paid 2.6 s against 1.2 s warm, the warm loop loaded it at boot only to have
-  # it evicted, and the documented 3.8 GB resident set was wrong. 0.21 GB of a
-  # 12 GB board buys a stage that is always warm.
-  extract:
-    name: "LFM2-350M-Extract · JSON from text · 42 tok/s"
-    cmd: >
-      ${llama_bin}
-      -m ${models_dir}/LFM2-350M-Extract-Q4_0.gguf
-      --host 127.0.0.1 --port ${PORT}
-      --threads 8 --threads-batch 8 --parallel 1
-      --ctx-size 4096 ${kv_args}
-      ${gen_args}
-      --alias extract
-      --load-mode mmap
-    ttl: 0
-    checkEndpoint: /health
-    capabilities:
-      in: [text]
-      out: [text]
 
   # ------------------------------------------------------- vision (VLM) ---
   # LFM3-VL-2B: one model for descriptions, OCR, tables and screenshots.

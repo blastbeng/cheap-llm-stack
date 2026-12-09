@@ -428,7 +428,9 @@ def proxy_prefix_is_not_an_id():
         "cheap/assistant": "assistant",
         "cheap/vision-docs": "vision-docs",
         "cheap/embedding-model": "embedding-model",
-        "cheap/rag": "rag",
+        # `rag` is no longer a route: the 4B `tool` tier is synth/reason/extract.
+        # A prefixed id whose suffix names nothing stays unknown, not mapped.
+        "cheap/rag": "cheap/rag",
         "team/cheap/auto": "auto",
         "auto": "auto",
         "chat": "chat",

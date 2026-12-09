@@ -753,28 +753,40 @@ DEFAULT_ROUTE = "assistant"
 # `auto` only sends it a long reasoning question that needs no tool, because at
 # 3.4 tok/s it is a decision, not a default.
 ROUTE_MODEL = {
-    "fast": "chat",            # LFM3-1.7B, general chat, 10 tok/s
-    "assistant": "chat",       # general chat: LFM3-1.7B, 10 tok/s
-    "reason": "rag",           # Qwen3-1.7B: the reasoning tier, thinking on
-    "tools": "tool",           # LFM2-1.2B-Tool, 14 tok/s, non-thinking FC
-    "synth": "rag",            # Qwen3-1.7B, answers only from the ledger
-    "extract": "extract",      # LFM2-350M-Extract, 42 tok/s
+    "fast": "chat",            # Qwen3.5-2B, fast tier, ~7 tok/s
+    "assistant": "chat",       # general chat: Qwen3.5-2B
+    "reason": "tool",          # Qwen3.5-4B: the reasoning tier, thinking on
+    "tools": "tool",           # Qwen3.5-4B, native FC + MTP
+    "synth": "tool",           # Qwen3.5-4B, answers only from the ledger
+    "extract": "tool",         # the 4B copies fields; the 350M tier is retired
     "vision": "vision",        # LFM3-VL-2B, on demand
     "vision-docs": "vision",
-    "deep": "deep",            # Qwen3-4B-Instruct, opt-in only
+    "deep": "tool",            # the 4B is the precision tier too
     "embedding": "embedding-model",
 }
 
 # The fast tier, by its llama-swap id. A tool turn addressed to it is redirected to
-# the tools route (see Handler.do_POST): a 1.7B chat model must not be the one that
-# reads a tool result, and `tool` is both faster and trained for the call.
+# the tools route (see Handler.do_POST): the 2B chat model must not be the one that
+# reads a tool result, and the 4B `tool` tier is trained for the call.
 TINY_MODELS = {"chat"}
 
-# Models that declare no `tools` capability in config.yaml, so a tool-schema block
-# sent to one of them is prompt tokens it cannot act on: `rag` (synthesis and
-# reasoning), `deep` (precision) and `extract` (which also has the smallest window,
-# 4 k, where 600+ tokens of schema can push the real prompt out).
-NO_TOOL_MODELS = {"rag", "deep", "extract"}
+# Qwen3.5 templates think by default. `reasoning_budget_tokens=0` alone does not
+# stop them (measured: a 40-token greeting turned into 40 tokens of
+# `reasoning_content` and an empty `content`), so the switch is the template
+# kwarg. These are the model ids that need it, and `normalize_reasoning` must not
+# drop it for them.
+QWEN35_MODELS = {"chat", "tool"}
+
+# `ROUTER_TIERS_PUBLIC=0` keeps the public surface to `auto` + `embedding-model`:
+# every tier id (`chat`, `tool`, `vision`, and the route names) is an operator
+# detail and answers 404 to a client. Set it to 1 to allow pinning a tier when
+# debugging one.
+TIERS_PUBLIC = os.environ.get("ROUTER_TIERS_PUBLIC", "0") == "1"
+
+# Models that declare no `tools` capability in config.yaml. Nothing qualifies now:
+# both resident text models declare tools, and the routes that must not see a
+# schema are stripped by SCHEMA_FREE_ROUTES.
+NO_TOOL_MODELS = set()
 
 # Routes forwarded without a tool surface. Two different reasons, one outcome:
 #   * `fast`/`assistant` land on `chat`, which *does* declare tools: it is stripped
@@ -802,8 +814,11 @@ _KNOWN_IDS_LOWER = {m.lower() for m in MODEL_IDS} | {"auto", "router", "orchestr
 
 
 def is_known_model(name: str) -> bool:
-    """True when `name` is a route, a llama-swap id, or a synthetic product id."""
+    """True when the wire may name it: `auto`, `embedding-model`, or (debug) a tier."""
     low = str(name or "").strip().lower()
+    if not TIERS_PUBLIC and low not in ("auto", "embedding-model",
+                                       "router", "orchestrator"):
+        return False
     return low in ROUTE_MODEL or low in _KNOWN_IDS_LOWER
 
 
@@ -2165,7 +2180,13 @@ def normalize_reasoning(body: dict) -> dict:
     # `get`, not `pop`: popping first deleted `enable_thinking: true` as well,
     # so every route that asks for thinking (the `reason` tier) forwarded an
     # empty kwargs dict and the model answered without thinking.
-    if isinstance(kwargs, dict) and kwargs.get("enable_thinking") is False:
+    #
+    # Qwen3.5 is the exception: its template thinks by default and
+    # `reasoning_budget_tokens=0` does not stop it (measured: the whole budget
+    # went into `reasoning_content`, `content` came back empty). For those ids
+    # the kwarg is the switch, not a hint to be dropped.
+    qwen35 = str(body.get("model", "")).strip().lower() in QWEN35_MODELS
+    if isinstance(kwargs, dict) and kwargs.get("enable_thinking") is False and not qwen35:
         kwargs.pop("enable_thinking", None)
         body["chat_template_kwargs"] = kwargs
         if not kwargs:
@@ -3308,6 +3329,11 @@ def answer_ceiling(body: dict, route: str) -> None:
 def apply_route_knobs(body: dict, route: str, why: str = "") -> dict:
     """Per-route sampling knobs: thinking budget, a token floor, a temperature floor."""
     msgs = body.get("messages") or []
+    # Qwen3.5 thinks by default. Every route except `reason` wants the answer,
+    # not the monologue, so the template switch is set here (before the early
+    # returns) and `normalize_reasoning` is told to preserve it.
+    if route != "reason" and str(body.get("model", "")).strip().lower() in QWEN35_MODELS:
+        body.setdefault("chat_template_kwargs", {})["enable_thinking"] = False
     if wants_json(body):
         # A JSON value shares max_tokens with the thought block; see
         # JSON_MIN_MAX_TOKENS. Applied before the per-route branches because
@@ -3347,11 +3373,10 @@ def apply_route_knobs(body: dict, route: str, why: str = "") -> dict:
         answer_ceiling(body, route)
         return body
     if route == "reason":
-        # `rag` runs with --reasoning off because the synthesis turn must not
-        # think; the reasoning route turns thinking on per request. Without it a
-        # 1.7B asked to prove something guesses, which is the "inventa le cose"
-        # complaint verbatim. Budget 256 stays the measured default.
-        body.setdefault("chat_template_kwargs", {}).setdefault("enable_thinking", True)
+        # The reasoning route turns thinking on per request. Without it a small
+        # model asked to prove something guesses, which is the "inventa le
+        # cose" complaint verbatim. Budget 256 stays the measured default.
+        body.setdefault("chat_template_kwargs", {})["enable_thinking"] = True
         fields = [f for f in ("max_tokens", "max_completion_tokens") if f in body] or ["max_tokens"]
         for field in fields:
             value = body.get(field)

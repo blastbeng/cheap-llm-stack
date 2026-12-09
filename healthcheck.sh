@@ -75,18 +75,18 @@ except Exception as exc:
     print("  [FAIL] cannot list models through the router:", exc); sys.exit(1)
 ' || fail=1
 
-# A tier id is ops-only but still honoured on the wire: that is how an operator
-# debugs one tier without an alias entry in llama-swap. Hiding it from the list
-# must not break an explicit request.
-echo "ops tier id (model: chat still answers)"
+# Since the auto-only contract (ROUTER_TIERS_PUBLIC=0) a tier id is not a
+# public model: it must 404. An operator who needs to pin one sets the flag to 1
+# and the same request answers 200; the regression is a tier answering by default.
+echo "ops tier id (model: chat is 404 by default)"
 code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 120 \
     "${ROUTER}/v1/chat/completions" -H 'Content-Type: application/json' \
     -d '{"model":"chat","max_tokens":4,"messages":[{"role":"user","content":"ping"}]}' \
     2>/dev/null)
-if [ "${code}" = "200" ]; then
-    echo "  [ok]   model=chat answered 200"
+if [ "${code}" = "404" ]; then
+    echo "  [ok]   model=chat -> 404 (auto-only)"
 else
-    echo "  [FAIL] model=chat -> HTTP ${code}"; fail=1
+    echo "  [FAIL] model=chat -> HTTP ${code} (expected 404)"; fail=1
 fi
 
 # A client whose OpenAI connection carries a prefix sends `cheap/auto`, not
@@ -204,7 +204,7 @@ rm -f "${emb_err}"
 
 echo "vision"
 if curl -fsS --max-time 300 "${ROUTER}/v1/chat/completions" -H 'Content-Type: application/json' \
-     -d '{"model":"vision","max_tokens":1,"messages":[{"role":"user","content":[{"type":"text","text":"ok?"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg=="}}]}]}' \
+     -d '{"model":"auto","max_tokens":1,"messages":[{"role":"user","content":[{"type":"text","text":"ok?"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg=="}}]}]}' \
      >/dev/null 2>&1; then
     echo "  [ok]   vision accepts image_url"
 else
@@ -218,7 +218,7 @@ fi
 # surface the battery could not see.
 echo "vision (webp, needs ffmpeg)"
 if curl -fsS --max-time 300 "${ROUTER}/v1/chat/completions" -H 'Content-Type: application/json' \
-     -d '{"model":"vision","max_tokens":1,"messages":[{"role":"user","content":[{"type":"text","text":"ok?"},{"type":"image_url","image_url":{"url":"data:image/webp;base64,UklGRjwAAABXRUJQVlA4IDAAAADQAQCdASoIAAgAAgA0JaACdLoB+AADsAD+8Oj3/yC5YXXI1/8gP+QH/ID/+PIAAAA="}}]}]}' \
+     -d '{"model":"auto","max_tokens":1,"messages":[{"role":"user","content":[{"type":"text","text":"ok?"},{"type":"image_url","image_url":{"url":"data:image/webp;base64,UklGRjwAAABXRUJQVlA4IDAAAADQAQCdASoIAAgAAgA0JaACdLoB+AADsAD+8Oj3/yC5YXXI1/8gP+QH/ID/+PIAAAA="}}]}]}' \
      >/dev/null 2>&1; then
     echo "  [ok]   vision decodes webp"
 else
