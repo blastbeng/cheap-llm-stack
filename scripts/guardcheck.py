@@ -1644,6 +1644,40 @@ CASES = [
     ("refusal-language-keeps-english-english",
      lambda: R.language_code("Which chi-square test should I use?") != "it",
      True, "a borrowed token does not make an English question Italian"),
+
+    # --- the fact gate asks the question, not the first word ------------------
+    # Measured on the board, 9 Dec 2026: anchored at the start of the message,
+    # the gate refused "Qual è il capoluogo della Sardegna?" and let "In che anno
+    # l'Italia è entrata nella Seconda guerra mondiale?" through to the chat tier,
+    # which answered "7 settembre 1940 ... Pacto d'Alliance". The same four
+    # closed-book questions, no tools, temperature 0: chat said 1941 /
+    # D'Annunzio / Courmayeur at 1 538 m, reason said 1941 / Boccaccio /
+    # Courmayeur at 2 450 m in Switzerland.
+    ("fact-in-che-anno-refused",
+     lambda: R.POLICY.refusal_allowed(
+         "In che anno l'Italia è entrata nella Seconda guerra mondiale?"),
+     True, "`in che anno` is the same question as `quando`"),
+    ("fact-after-a-preamble-refused",
+     lambda: R.POLICY.refusal_allowed(
+         "Rispondi in tre righe: quando è nato Gerry Scotti, di quale partito è "
+         "stato parlamentare, e chi conduceva La ruota della fortuna nel 1991?"),
+     True, "a greeting or a `Rispondi in ...:` preamble does not change the question"),
+    ("fact-locative-measure-refused",
+     lambda: R.POLICY.refusal_allowed(
+         "A che altitudine si trova Courmayeur, in metri sul livello del mare?"),
+     True, "a number about a named place is a fact with no source"),
+    ("fact-locative-is-not-an-action",
+     lambda: R.POLICY.is_action("A che altitudine si trova Courmayeur?"),
+     False, "`si trova` is the locative, not the action verb `trova`"),
+    ("fact-lookup-keeps-its-action",
+     lambda: R.POLICY.is_action("Cerca dove si trova il Colosseo"),
+     True, "the same sentence with `cerca` is still a tool turn"),
+    ("fact-in-che-modo-is-a-concept",
+     lambda: R.POLICY.refusal_allowed("In che modo funziona il protocollo TCP?"),
+     False, "an explanation is answered, not refused"),
+    ("fact-inside-a-sentence-keeps-its-route",
+     lambda: R.POLICY.refusal_allowed("Il documento parla di quando è nato Dante?"),
+     False, "a question word inside a sentence is not the question"),
 ]
 
 

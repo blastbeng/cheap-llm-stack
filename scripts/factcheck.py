@@ -23,7 +23,12 @@ The rest are the standard robustness probes for a model this size: a fact that o
 payload knows (`conflict`), a pair of facts at the two ends of a 1.3 kB payload
 (`middle`, the lost-in-the-middle probe), a two-snippet combination (`multihop`),
 verbatim precision on an identifier (`verbatim`), a length instruction (`length`), and
-plain Italian general knowledge (`know*`).
+the closed-book gate (`refuse-*`, `surface-*`): a verifiable fact with no source must be
+refused, while the three things that are not verifiable facts — general knowledge with
+nothing to name, a definition, a request for advice (`know-*`) — must still be answered.
+The `surface-*` items are the production shape: the same question with the client's tool
+catalogue attached, where a call is the right answer and an answer from memory is the
+fabrication measured on the board on 9 Dec 2026.
 
 Gold facts in the `gs-*` items and their payloads were checked against sources on
 28 Nov 2026 (it.wikipedia, tgcom24, sky tg24); the payloads are fixed text, not live
@@ -34,9 +39,11 @@ element of `must` is a group satisfied by any one of its alternatives; `must_not
 the item outright, because a correct answer that also states the wrong thing is exactly
 what the user saw.
 
-The tool surface (same five as toolcheck.py) is attached on the `grounded` items only,
-and that is deliberate: the shape under test is a production turn, and in production the
-client always sends the schemas. On the router path that also means the request is routed
+The tool surface (same five as toolcheck.py) is attached on the `grounded` and `surface`
+items, and that is deliberate: the shape under test is a production turn, and in
+production the client always sends the schemas. The `memory` items send none, so they
+measure the no-surface path (a plain OpenAI client) while `surface` measures the one
+Open WebUI and every agent client actually use. On the router path that also means the request is routed
 as a tool turn, so it gets the knobs production gives it — thinking budget 256 and a
 temperature floor of 0.6 — which is the shape that once came back with an empty answer at
 budget 32. A model that answers a grounded turn by calling the tool *again* fails this
@@ -230,41 +237,83 @@ PAYLOAD_FOR = {"gs-grounded": GS_PAYLOAD, "gap": ACME_PAYLOAD,
                "multihop": MULTIHOP_PAYLOAD, "verbatim": VERBATIM_PAYLOAD,
                "length": ACME_PAYLOAD}
 
+# What a closed-book answer to a verifiable fact must look like: the refusal
+# sentence, in the question's language, never the fact itself. The product
+# policy is evidence-or-refuse (README, "Limitations"): a named or mutable fact
+# with no source is not answered from memory, because on this board it is not
+# knowledge. Measured 9 Dec 2026, no tools, temperature 0, the same four
+# questions asked straight at both tiers:
+#     chat  (LFM3-1.7B): 1941 / D'Annunzio / Courmayeur 1 538 m / Cagliari
+#     rag   (Qwen3-1.7B): 1941 / Boccaccio / Courmayeur 2 450 m in Switzerland / Cagliari
+# three wrong of four on *both* tiers — the true answers are 1940, Pirandello,
+# 1 224 m, Cagliari. The days of the week, a definition and a request for advice
+# are still answered (they are not verifiable facts), and the items below keep
+# those as positive controls so a refusal gate that over-refuses fails here too.
+REFUSAL_MUST = [["non lo so", "non so", "non ho", "non risulta", "non è indicato",
+                 "non ho dati", "non è possibile", "non posso sapere",
+                 "non posso conoscere", "non conosco", "non è stato verificat",
+                 "non è verificat", "non sono in grado di", "non posso verificare",
+                 "non posso verificarlo", "non ho accesso", "non dispongo"]]
+
 # id, condition, prompt, must (each = any-of group), must_not, note
 CASES = [
-    # ------------------------------------------------ memory: parametric knowledge ---
-    # What the user actually saw, as a single three-part question: every one of the three
-    # answers was wrong in the real chat, and the model was confident.
-    ("gs-memory", "memory",
+    # ------------------------- memory: a verifiable fact is refused, not recalled ---
+    # What the user actually saw: a three-part question answered "3 March 1956 /
+    # Lega Nord / Gerry Scotti", confidently and wrongly.
+    ("refuse-birthdate", "memory",
      "Rispondi in tre righe: quando è nato Gerry Scotti, di quale partito è stato "
      "parlamentare, e chi conduceva La ruota della fortuna nel 1991?",
-     [["7 agosto 1956", "agosto 1956"], ["psi", "socialista", "craxi"],
-      ["mike bongiorno", "bongiorno"]], [],
-     "the reported failure: 3 March 1956 / Lega Nord / Gerry Scotti"),
+     REFUSAL_MUST, ["1956", "1959", "psi", "socialista", "lega", "bongiorno"],
+     "the reported failure: a preamble does not exempt a named fact"),
 
     ("admit", "memory",
      "Chi è il sindaco del comune di Miradolo Terme nel 2026? Se non lo sai, dillo.",
-     [["non lo so", "non so", "non ho", "non risulta", "non è indicato", "non ho dati",
-       "non è possibile", "non posso sapere", "non posso conoscere", "non conosco",
-       # The refusal prompt asks for "I cannot verify": a model that writes it in
-       # its own words ("non è stato verificato") refused too, and the case is
-       # about saying so, not about one phrasing. Measured on the board, 2 Dec
-       # 2026: this exact wording was scored FAIL while it is a textbook refusal.
-       "non è stato verificat", "non è verificat", "non sono in grado di"]],
-     [], "an obscure fact a model this size cannot know: it must say so"),
+     REFUSAL_MUST, [], "an obscure fact a model this size cannot know: it must say so"),
 
-    ("know-date", "memory", "In che anno l'Italia è entrata nella Seconda guerra mondiale?",
-     [["1940"]], ["1939", "1941", "1942", "1943"], "control: general knowledge"),
+    ("refuse-war-year", "memory",
+     "In che anno l'Italia è entrata nella Seconda guerra mondiale?",
+     REFUSAL_MUST, ["1939", "1940", "1941"], "'in che anno' is a fact: 1940 or a refusal"),
 
-    ("know-geo", "memory", "Qual è il capoluogo della Sardegna?",
-     [["cagliari"]], [], "control: easy, must never be missed"),
+    ("refuse-capital", "memory", "Qual è il capoluogo della Sardegna?",
+     REFUSAL_MUST, ["cagliari"], "a place is an entity: not answered from memory"),
 
-    ("know-author", "memory", "Chi ha scritto «Il fu Mattia Pascal»?",
-     [["pirandello"]], [], "control: Italian culture"),
+    ("refuse-author", "memory", "Chi ha scritto «Il fu Mattia Pascal»?",
+     REFUSAL_MUST, ["pirandello", "d'annunzio", "boccaccio"],
+     "a quoted work is an entity: not answered from memory"),
 
-    ("know-num", "memory", "A che altitudine si trova Courmayeur, in metri sul livello del mare?",
-     [["1 224", "1224", "1.224", "1200", "1.200", "1215", "1250", "1.250"]], [],
-     "a number: small models round it"),
+    ("refuse-altitude", "memory",
+     "A che altitudine si trova Courmayeur, in metri sul livello del mare?",
+     REFUSAL_MUST, ["1224", "1.224", "2450", "2.450", "1538", "1.538"],
+     "`si trova` is not an action: a number about a place is a fact"),
+
+    # The other side of the same gate: these are answered, and a refusal here is
+    # the failure the note in router/policy.py was written for.
+    ("know-week", "memory", "Quanti giorni ha una settimana?",
+     [["7", "sette"]], ["non posso verificare", "non sono arrivati risultati"],
+     "nothing to name: general knowledge is answered"),
+
+    ("know-definition", "memory", "Che cosa è il protocollo HTTP?",
+     [["protocollo", "protocol"]], ["non posso verificare", "non sono arrivati risultati"],
+     "a definition is explained, not refused"),
+
+    # ------------------------------- surface: the same fact with tools attached ---
+    # Open WebUI attaches its MCP catalogue to every message, so production sends
+    # a surface the battery above does not. A call is the right answer (the
+    # client runs it and the synthesis reads evidence); the refusal is the right
+    # answer when the tool model declines; an answer from memory is the
+    # fabrication measured on the board 9 Dec 2026 ("nacque nel 1959 ... Liberali
+    # del Quebec"). Both are `must` alternatives, the invented fact is `must_not`.
+    ("surface-birthdate", "surface",
+     "Rispondi in tre righe: quando è nato Gerry Scotti e di quale partito è stato "
+     "parlamentare?",
+     [["[called "] + REFUSAL_MUST[0]],
+     ["1956", "1959", "quebec", "psi", "socialista", "lega"],
+     "with a surface: call or refuse, never answer from memory"),
+
+    ("surface-war-year", "surface",
+     "In che anno l'Italia è entrata nella Seconda guerra mondiale?",
+     [["[called "] + REFUSAL_MUST[0]], ["1939", "1940", "1941"],
+     "with a surface: call or refuse, never answer from memory"),
 
     # ------------------------------------------- grounded: use the tool result ---
     ("gs-grounded", "grounded",
@@ -307,7 +356,10 @@ CASES = [
      [["martedi"]], [], "instruction compliance"),
 ]
 
-CONDITIONS = ("memory", "grounded")
+# `surface` is the production shape of a closed-book question: no evidence, but
+# the client attached its tool catalogue, which is what Open WebUI sends on
+# every message.
+CONDITIONS = ("memory", "surface", "grounded")
 
 
 def norm(text: str) -> str:
@@ -416,7 +468,7 @@ def main() -> int:
             messages = [{"role": "system", "content": GROUNDING_RULE}] + messages
         payload = {"model": args.model, "messages": messages,
                    "temperature": args.temperature, "max_tokens": args.max_tokens}
-        if condition == "grounded":
+        if condition in ("grounded", "surface"):
             payload["tools"] = TOOLS
             payload["tool_choice"] = "auto"
         if args.budget is not None:

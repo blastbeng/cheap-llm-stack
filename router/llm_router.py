@@ -2265,6 +2265,53 @@ def refusal_usable(answer: str, question: str, language: str) -> bool:
             and refusal_language_ok(answer, language))
 
 
+def prose_without_a_call(data: bytes) -> bool:
+    """True when a tool-tier body carries an answer where a call was due.
+
+    The closed-book gate refuses a named-entity fact that has no evidence on the
+    chat tiers. A client that attaches a surface (Open WebUI attaches its MCP
+    catalogue to *every* message) sends the same question to the tool tier
+    instead, where the gate never ran: measured on the board, 9 Dec 2026, with
+    one `web_search` schema attached, "Rispondi in tre righe: quando è nato Gerry
+    Scotti e di quale partito è stato parlamentare?" came back `finish_reason:
+    stop`, no call at all, and "nacque nel 1959 ... Liberali del Quebec" — a
+    fabricated named fact on the path production actually uses. A call is the
+    right answer and is left alone; an empty body is an upstream problem, not an
+    invention; prose is the fabrication this returns True for.
+    """
+    try:
+        payload = json.loads(data or b"{}")
+        choice = payload["choices"][0]
+        message = choice["message"]
+    except Exception:
+        return False
+    if message.get("tool_calls") or message.get("function_call"):
+        return False
+    return bool(str(message.get("content") or "").strip())
+
+
+def with_text_answer(data: bytes, text: str) -> bytes:
+    """Replace the text of a buffered completion, keeping id, usage and shape.
+
+    Only the sentence changes: the id, the created stamp and the usage stay, so
+    a client that asked for `stream_options.include_usage` still gets the chunk
+    (the tool tier did run and its tokens were spent — reporting them is honest
+    even though the answer they produced is discarded), and `finish_reason` says
+    `stop` because the refusal is a complete answer.
+    """
+    try:
+        payload = json.loads(data or b"{}")
+        choice = payload["choices"][0]
+        message = choice["message"]
+    except Exception:
+        return data
+    message["content"] = text
+    message.pop("reasoning_content", None)
+    message.pop("tool_calls", None)
+    choice["finish_reason"] = "stop"
+    return json.dumps(payload, ensure_ascii=False).encode()
+
+
 def _norm_number(text: str) -> str:
     text = (text or "").strip().replace(",", ".")
     if "." in text:
@@ -4362,9 +4409,22 @@ class Handler(BaseHTTPRequestHandler):
             # follow-up whose referent is in the thread are answered instead.
             closed_book = (GROUNDING and why != "task" and not items
                            and not has_tools(body) and not has_image(msgs))
+            ask_q = ask_of(question)
+            prior_turns = sum(1 for m in msgs if m.get("role") == "user") - 1
+            # The same question with a surface attached lands on `tools`, where
+            # the gate above cannot see it: the turn is a call, not an answer.
+            # A call is allowed — the client runs the search and the synthesis
+            # reads evidence. What is not allowed is the tool model declining the
+            # call and answering from memory (measured on the board, 9 Dec 2026),
+            # so the turn is decided here and checked after the model answered
+            # (`_forward` below). Only the client's own surface counts: schemas
+            # the router added are not a licence to answer.
+            closed_book_tool = (GROUNDING and why != "task" and not items
+                                and not has_image(msgs) and bool(client_tools)
+                                and not has_tool_history(msgs) and STRICT_FACTS
+                                and POLICY.refusal_allowed(ask_q)
+                                and not POLICY.is_followup(ask_q, prior_turns))
             if closed_book and route in ("assistant", "reason", "fast"):
-                ask_q = ask_of(question)
-                prior_turns = sum(1 for m in msgs if m.get("role") == "user") - 1
                 followup = POLICY.is_followup(ask_q, prior_turns)
                 # No tool surface and no evidence: this is the closed-book case that
                 # produced the Gerry Scotti answers. A prompt note alone was not
@@ -4439,6 +4499,14 @@ class Handler(BaseHTTPRequestHandler):
                 log("synth: %d evidence items, compact turn, verification on"
                     % len(items))
             elif route == "tools" and has_tools(body):
+                # A closed-book fact on a turn the client gave a surface to: the
+                # answer may only be a call. Buffer it so the prose can be
+                # replaced by the refusal when no call comes back — the same
+                # trade a forced call already makes (see CALL_GUARD), and it
+                # costs the client real token streaming on these turns only.
+                if closed_book_tool and body.get("stream"):
+                    body["stream"] = False
+                    client_stream = True
                 # An explicit `tool_choice: {"type": "function", ...}` is the
                 # client's decision and outranks the router's guess; forcing
                 # replaced it, which is the same mistake `none` was.
@@ -4532,14 +4600,14 @@ class Handler(BaseHTTPRequestHandler):
                                  question=question, client_stream=client_stream,
                                  schemas=(schemas_of(body.get("tools") or [])
                                           if CALL_GUARD else None),
-                                 forced=forced_name)
+                                 forced=forced_name,
+                                 closed_fact=closed_book_tool and route == "tools")
 
         # everything else: transparent
         return self._forward(raw, path, "passthrough", "passthrough", "passthrough", 0.0)
 
-    def _refuse(self, path: str, model: str, route: str, why: str, elapsed: float,
-                stream: bool, question: str = "", t0: float | None = None):
-        """No evidence for a verifiable fact: say so, in the user's language.
+    def _refusal_text(self, question: str) -> str:
+        """The refusal sentence for a closed-book question, in its language.
 
         The text used to be a hardcoded Italian sentence. It is a model sentence
         now — but with a guard the fixed string did not need: if the answer names
@@ -4549,7 +4617,6 @@ class Handler(BaseHTTPRequestHandler):
         the user; the fallback is written in the question's language too, so a
         rejected Italian refusal is replaced by an Italian sentence, not English.
         """
-        started = t0 if t0 is not None else time.time()
         language = language_code(question)
         text = ""
         if REFUSAL_MODEL:
@@ -4569,6 +4636,13 @@ class Handler(BaseHTTPRequestHandler):
             # classify() already ran for this question in decide(), so the cache
             # answers: no extra model call on the refusal path.
             text = refusal_fallback(language)
+        return text
+
+    def _refuse(self, path: str, model: str, route: str, why: str, elapsed: float,
+                stream: bool, question: str = "", t0: float | None = None):
+        """No evidence for a verifiable fact: say so, in the user's language."""
+        started = t0 if t0 is not None else time.time()
+        text = self._refusal_text(question)
         log("route=%s model=%s by=%s refused: named entity, no evidence" % (route, model, why))
         return self._emit_text(route, why, text, stream, started,
                                extra={"X-Verify": "refused"})
@@ -4672,7 +4746,8 @@ class Handler(BaseHTTPRequestHandler):
     def _forward(self, raw: bytes, path: str, model: str, route: str, why: str, ms: float,
                  budget=None, allowed: set | None = None, verify_items=None,
                  question: str = "", client_stream: bool = False, schemas=None,
-                 forced: str | None = None, ledger: str = "", post=None):
+                 forced: str | None = None, ledger: str = "", post=None,
+                 closed_fact: bool = False):
         # `n` is the client asking for several completions in one reply. The
         # deployment has one slot per tier, so the samples are drawn here, one
         # full pipeline run each, and merged (see included_samples).
@@ -4787,7 +4862,18 @@ class Handler(BaseHTTPRequestHandler):
         if schemas and forced:
             data = self._ensure_call(data, raw, path, forced, schemas)
 
+        # Last chance for a closed-book fact on the tool tier: a call is the
+        # answer, prose is an invention (see `prose_without_a_call`).
+        refused = ""
+        if closed_fact and resp.status < 400 and prose_without_a_call(data):
+            data = with_text_answer(data, self._refusal_text(question))
+            refused = "refused"
+            log("route=%s model=%s by=%s refused: a tool turn answered in prose"
+                % (route, model, why))
+
         extra = {}
+        if refused:
+            extra["X-Verify"] = refused
         if ledger:
             data, extra = self._guard_ledger(data, raw, ledger, path)
         elif verify_items is not None:

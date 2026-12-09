@@ -684,6 +684,7 @@ Board: Orange Pi Zero 3W, kernel 6.18, llama.cpp 1.1.0 (`-fa on`, KV `q8_0`,
 | MCP end to end, 4-case battery | `tools`→`synth` | **4/4** (`find_tool`→`run_tool`→answer, incl. 128×2 via SymPy) | 25–60 s/case |
 | grounded answers, 7-case battery | `synth` | **7/7** | 4–29 s/call |
 | named entity, no tools | `assistant` | refusal in the question's language (fixed sentence when the model mixes) | 7.3 s median, 12.6 s worst |
+| named entity, tools attached | `tools` | a call, or the same refusal when the tool model declines | 4–13 s (buffered turn) |
 | capability question | `assistant` | answer built from the connected surface | **0 ms** |
 | calendar question | `assistant` | the board date in it/en (`2026-12-07`), no model call | **0 ms** (3 ms median, 26 ms worst) |
 | research plan, fixtures | `agent` | 4–8 hops, constraints respected, Telegram sent | instant (no model) |
@@ -760,7 +761,7 @@ the headers, reading the body or relaying the stream — measured: noticed in
 scripts/toolcheck.py                     # 9 cases through the router
 scripts/toolcheck.py --quick             # tg, wx, none
 scripts/toolcheck.py --url http://127.0.0.1:10001 --model tool   # one tier directly
-scripts/factcheck.py                     # memory + grounded
+scripts/factcheck.py                     # closed-book + surface + grounded
 scripts/factcheck.py --condition grounded
 scripts/factcheck.py --only gap,multihop
 scripts/mcpcheck.py --token "$MCP_GATEWAY_AUTH_TOKEN"   # the whole MCP loop
@@ -860,6 +861,26 @@ not to offer a tool surface to a prompt the text already answers.
   `is_concept` / `is_advice` / `is_followup`, all deterministic and pinned by the
   offline guard battery, so the stack never drifts into refusing a whole
   conversation because one turn asked about a person.
+- **The fact gate reads the ask, not its first word.** Measured on the board,
+  9 Dec 2026: anchored at the start of the message, the gate refused *"Qual è il
+  capoluogo della Sardegna?"* but let *"In che anno l'Italia è entrata nella
+  Seconda guerra mondiale?"* through, and the chat tier answered `7 settembre
+  1940 … Pacto d'Alliance`. The same four closed-book questions, no tools,
+  temperature 0, asked straight at both text tiers: chat `1941` / *D'Annunzio* /
+  Courmayeur `1 538 m`, reason `1941` / *Boccaccio* / Courmayeur `2 450 m` **in
+  Switzerland** — three wrong of four on both, against the true `1940`,
+  *Pirandello* and `1 224 m`. So the question word is recognised at the start of
+  any clause (a greeting or a *"Rispondi in tre righe:"* preamble does not change
+  the question), `in che anno` and `a che altitudine` are the same question as
+  `quando`/`quanto`, and `si trova` is the locative, not the action verb `trova`
+  ("cerca dove si trova X" keeps its tool turn). On a turn where the client
+  attached a surface — every Open WebUI message — the only allowed answers are a
+  call (the client runs it, the synthesis reads evidence) and the refusal: the
+  tool turn is buffered, a call is forwarded, and prose to a closed-book fact is
+  replaced by the refusal (`X-Verify: refused`) instead of the invented sentence
+  a turn without tools would have refused. `factcheck.py` grades both shapes
+  (`refuse-*`, `surface-*`) and keeps three answerable controls (`know-*`: the
+  days of a week, a definition, advice) so a gate that over-refuses fails too.
 - **Research is deterministic, not open-ended.** The agent plan understands a
   shopping/comparison instruction (a product category, numeric constraints, shops,
   brands, "top N"), and it can only report the fields it could extract: price,
@@ -899,7 +920,7 @@ router/clock.py           board clock as evidence (date answer, relative-time co
 router/calc.py            arithmetic: evidence relations -> [S#] record, literal questions answered
 systemd/                  llama-swap, llm-router, update timer, earlyoom args
 scripts/toolcheck.py      9-case tool-calling battery
-scripts/factcheck.py      memory + grounded factuality battery
+scripts/factcheck.py      closed-book, surface and grounded factuality battery
 scripts/mcpcheck.py       end-to-end MCP client battery (finds + runs real tools)
 scripts/researchcheck.py  agent-plan battery (research loop, image chain, policy)
 scripts/filecheck.py      shared-filesystem contract battery

@@ -448,6 +448,44 @@ def a_pasted_document_is_not_refused_as_a_named_entity():
 
 
 @case
+def a_tool_turn_that_answered_in_prose_is_replaced_not_forwarded():
+    # Measured on the board, 9 Dec 2026: with one `web_search` schema attached,
+    # "Rispondi in tre righe: quando è nato Gerry Scotti ..." came back
+    # `finish_reason: stop`, no call, and "nacque nel 1959 ... Liberali del
+    # Quebec" — a fabricated named fact on the tier a client with tools always
+    # reaches. A call is left alone, an empty body is not an invention, prose is
+    # replaced by the refusal.
+    assert R.prose_without_a_call(
+        json.dumps(_completion("Gerry Scotti nacque nel 1959 in Quebec.")).encode())
+    calls = [{"id": "c1", "type": "function",
+              "function": {"name": "web_search", "arguments": "{\"query\":\"x\"}"}}]
+    assert not R.prose_without_a_call(json.dumps(_completion(calls=calls)).encode())
+    assert not R.prose_without_a_call(json.dumps(_completion(content="   ")).encode())
+    assert not R.prose_without_a_call(b"{not json")
+    # The replacement keeps the wire shape: id, usage and the model label that
+    # `_public_payload` relabels later, with a complete answer.
+    body = json.loads(R.with_text_answer(
+        json.dumps(_completion("Gerry Scotti nacque nel 1959.")).encode(),
+        "Non posso verificarlo."))
+    message = body["choices"][0]["message"]
+    assert message["content"] == "Non posso verificarlo.", message
+    assert body["choices"][0]["finish_reason"] == "stop", body["choices"][0]
+    assert body["usage"] == USAGE, body.get("usage")
+    assert body["id"] == "chatcmpl-test", body.get("id")
+
+
+@case
+def a_replace_with_a_tool_call_keeps_the_call():
+    # Defensive: the replacement is never reached when a call is present, but a
+    # body that somehow carries both must not silently lose its call.
+    calls = [{"id": "c1", "type": "function",
+              "function": {"name": "web_search", "arguments": "{}"}}]
+    body = json.loads(R.with_text_answer(
+        json.dumps(_completion(calls=calls)).encode(), "Non posso verificarlo."))
+    assert not body["choices"][0]["message"].get("tool_calls"), body
+
+
+@case
 def an_upstream_error_is_not_an_empty_stream():
     # Measured on the board, 8 Dec 2026: `n: 2` with `stream: true` got HTTP
     # 400 and a body of `data: [DONE]`, because the JSON error was re-emitted

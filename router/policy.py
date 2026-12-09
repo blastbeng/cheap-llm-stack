@@ -103,10 +103,27 @@ LOOKUP_RE = re.compile(
 # cosa è la Divina Commedia?" are one question, and only `is_concept` may exempt
 # it — not the way it was typed. Measured 8 Dec 2026: the first was answered
 # from memory, the second refused.
+#
+# It must not be a property of the *first word* either. Anchored at the start of
+# the message, the same question was refused or answered depending on spelling:
+# "Qual è il capoluogo della Sardegna?" was refused while "In che anno l'Italia è
+# entrata nella Seconda guerra mondiale?" reached the chat tier and came back
+# "7 settembre 1940 ... Pacto d'Alliance" (measured on the board, 9 Dec 2026),
+# and a preamble ("Rispondi in tre righe: quando è nato ...") skipped the gate
+# the same way. Both tiers get this class wrong when asked closed-book: the same
+# four questions, no tools, temperature 0, answered 1941 / D'Annunzio /
+# Courmayeur at 1 538 m on the chat tier and 1941 / Boccaccio / Courmayeur at
+# 2 450 m in Switzerland on the reason tier. The question word is therefore
+# recognised at the start of any clause (a greeting or a "Rispondi in ...:"
+# preamble does not change the question), and the `in che <unit>` / `a che
+# <measure>` spellings are the same question as `quando` / `quanto`.
 FACT_RE = re.compile(
-    r"^\s*(chi|cosa|che cosa|cos['’]?[eè]|che cos['’]?[eè]|quando|dove|quanto|"
-    r"quanti|quante|qual|quale|quali|come si chiama|"
-    r"who|what|when|where|how much|how many|which)\b",
+    r"(?:^|[.!?…:;\n])\s*(?:chi|cosa|che cosa|cos['’]?[eè]|che cos['’]?[eè]|quando|"
+    r"dove|quanto|quanti|quante|qual|quale|quali|come si chiama|"
+    r"in che (?:anno|mese|giorno|data|periodo|epoca|secolo|regione|provincia|"
+    r"comune|citt[àa]|paese|nazione)|"
+    r"a che (?:altitudine|altezza|distanza|profondit[àa]|latitudine|longitudine)|"
+    r"who|what|when|where|how much|how many|which|in what year|what year)\b",
     re.I,
 )
 
@@ -408,8 +425,17 @@ def is_identity(text: str) -> bool:
     return bool(IDENTITY_RE.search(text or ""))
 
 
+# "A che altitudine si trova Courmayeur?" is a fact about a place, not an
+# action: `trova` in ACTION_RE made the closed-book gate skip it and the chat
+# tier answered 1 538 m (true 1 224 m, and the reason tier said 2 450 m in
+# Switzerland — measured on the board, 9 Dec 2026). `si trova` is the locative,
+# so it is removed before the action verbs are read; "cerca dove si trova X"
+# keeps `cerca` and stays a tool turn.
+LOCATIVE_RE = re.compile(r"\bsi\s+trova(?:no)?\b", re.I)
+
+
 def is_action(text: str) -> bool:
-    return bool(ACTION_RE.search(text or ""))
+    return bool(ACTION_RE.search(LOCATIVE_RE.sub(" ", text or "")))
 
 
 def is_advice(text: str) -> bool:
