@@ -49,6 +49,7 @@ VERSION_FILE="${STACK_DIR}/.llama-cpp-version"
 BROKEN_FILE="${STACK_DIR}/.llama-cpp-broken"
 BACKUP_DIR="${STACK_DIR}/.build-backup"
 TOOLCHECK="${SRC_DIR}/scripts/toolcheck.py"
+MTPCHECK="${SRC_DIR}/scripts/mtpcheck.py"
 ROUTER_URL="${ROUTER_URL:-http://127.0.0.1:10000}"
 LLAMA_SWAP_PORT="${LLAMA_SWAP_PORT:-10001}"
 # `vec` is deliberately absent: it exercises an invented identifier inside the
@@ -84,16 +85,22 @@ verify_tools() {
     python3 "${TOOLCHECK}" --url "${ROUTER_URL}" --only "${VERIFY_CASES}"
 }
 
+verify_mtp() {
+    python3 "${MTPCHECK}" --base "http://127.0.0.1:${LLAMA_SWAP_PORT}" \
+        --model tool --wait 300
+}
+
 warm_stack() {
     # Warm the model the battery is about to use. The router does this too when it
     # sees llama-swap come back, and whoever gets there first does the load:
     # llama-swap queues the second request. Without a warm-up the first battery
     # case measures the model load, not the build — measured 93 s for the first tool
-    # case after an update against 17 s for the ones that follow.
+    # case after an update against 17 s for the ones that follow. The MTP gate has
+    # usually loaded `tool` already, so this is a warm 1-token request by then.
     curl -fsS --max-time 900 -X POST -H 'content-type: application/json' \
-        -d '{"model":"rag","messages":[{"role":"user","content":"ok"}],"max_tokens":1,"reasoning_budget_tokens":0}' \
+        -d '{"model":"tool","messages":[{"role":"user","content":"ok"}],"max_tokens":1,"reasoning_budget_tokens":0}' \
         "http://127.0.0.1:${LLAMA_SWAP_PORT}/v1/chat/completions" >/dev/null 2>&1 \
-        || warn "warm-up of rag failed: the battery starts against a cold model"
+        || warn "warm-up of tool failed: the battery starts against a cold model"
 }
 
 backup_build() {
@@ -192,7 +199,35 @@ if ! curl -fsS --max-time 5 "${ROUTER_URL}/health" >/dev/null 2>&1; then
     die "build ${target} is installed but unverified; check systemctl status llm-router"
 fi
 
-log "warming rag for the battery"
+# Speculative decoding is a command-line flag, not a feature the server reports:
+# a build that drops or breaks --spec-type draft-mtp starts, answers and looks
+# correct - just 30-40 % slower, which no other check here would notice. The
+# probe loads `tool` (so it doubles as the warm-up) and reads llama.cpp's own
+# draft counters out of the response. Exit 1 = broken: same rollback as a tool
+# regression. Exit 2 = the counters vanished from the response, which is a
+# report about a changed upstream, not a broken build: warn, do not roll back.
+log "checking that draft-mtp still drafts (${target})"
+mtp_rc=0
+verify_mtp || mtp_rc=$?
+if [ "${mtp_rc}" = 1 ]; then
+    warn "speculative decoding broke on ${target} - retrying once"
+    if verify_mtp; then
+        warn "the retry drafted: keeping ${target}"
+    else
+        warn "still not drafting on ${target}: restoring ${current} from ${BACKUP_DIR}"
+        restore_build || die "no backup in ${BACKUP_DIR}; cannot roll back automatically"
+        printf '%s\n' "${target}" > "${BROKEN_FILE}"
+        systemctl restart llama-swap.service || die "restart failed after rollback"
+        wait_swap 60 || die "llama-swap did not come back after the rollback"
+        die "${target} broke draft-mtp and was rolled back to ${current}"
+    fi
+elif [ "${mtp_rc}" = 2 ]; then
+    warn "MTP is not observable on ${target}: the response carries no draft counters"
+    warn "not rolling back (the build may have renamed them); check by hand:"
+    warn "  python3 ${MTPCHECK} --base http://127.0.0.1:${LLAMA_SWAP_PORT} --model tool"
+fi
+
+log "warming tool for the battery"
 warm_stack
 log "verifying tool calling on ${target} (${VERIFY_CASES}; ~2 min, all models warm)"
 if ! verify_tools; then
