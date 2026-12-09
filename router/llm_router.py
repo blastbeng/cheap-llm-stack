@@ -908,6 +908,13 @@ ROUTE_MODEL = {
     "deep": "tool",            # the 4B is the precision tier too
     "embedding": "embedding-model",
 }
+# Which tier the text routes land on. A fine-tuned candidate is a different file
+# behind llama-swap, and switching it has to be one environment variable - the
+# alternative is editing this table and a restart per experiment, which is how a
+# half-reverted table ends up shipping.
+TOOL_MODEL = os.environ.get("ROUTER_TOOL_MODEL", "tool").strip() or "tool"
+for _route in ("reason", "tools", "synth", "extract", "deep"):
+    ROUTE_MODEL[_route] = TOOL_MODEL
 
 # The fast tier, by its llama-swap id. A tool turn addressed to it is redirected to
 # the tools route (see Handler.do_POST): the 2B chat model must not be the one that
@@ -1893,10 +1900,21 @@ def with_clock_context(body: dict, question: str) -> dict:
     if not CLOCK.ENABLED or not CLOCK.is_time_question(question):
         return body
     msgs = list(body.get("messages") or [])
-    if msgs and isinstance(msgs[0], dict) \
-            and str(msgs[0].get("content") or "").startswith("Current date:"):
+    line = CLOCK.context_line()
+    if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system":
+        # A second system message is not allowed by this template: it raises
+        # "System message must be at the beginning" and the client gets a 500.
+        # Measured on the board, 9 Dec 2026: `route=fast` prepends LANG_HINT,
+        # then "Riscrivi in modo più formale: ci vediamo domani, ok?" is a time
+        # question ("domani") and the date line became system message number two.
+        # One system turn, extended, is the only shape the template accepts.
+        content = str(msgs[0].get("content") or "")
+        if content.startswith("Current date:") or line in content:
+            return body
+        msgs[0] = dict(msgs[0], content=(content.rstrip() + "\n" + line).strip())
+        body["messages"] = msgs
         return body
-    body["messages"] = [{"role": "system", "content": CLOCK.context_line()}] + msgs
+    body["messages"] = [{"role": "system", "content": line}] + msgs
     return body
 
 

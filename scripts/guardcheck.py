@@ -204,6 +204,30 @@ def compact_record_binds_numbers_to_labels():
                         for c in bad))
 
 
+def clock_line_never_becomes_a_second_system_turn():
+    """One system message, always: a second one is a 500 from the template.
+
+    Measured on the board, 9 Dec 2026: `route=fast` prepends LANG_HINT and the
+    date line was then prepended too, so the body carried two system turns and
+    Qwen3.5's template raised "System message must be at the beginning".
+    """
+    saved = R.CLOCK.ENABLED
+    R.CLOCK.ENABLED = True
+    try:
+        hinted = R.keep_language({"messages": [{"role": "user", "content": "ci vediamo domani"}]})
+        out = R.with_clock_context(hinted, "ci vediamo domani")
+        systems = [m for m in out["messages"] if m.get("role") == "system"]
+        plain = R.with_clock_context({"messages": [{"role": "user", "content": "domani"}]},
+                                     "domani")
+        twice = R.with_clock_context(R.with_clock_context(
+            {"messages": [{"role": "user", "content": "domani"}]}, "domani"), "domani")
+        return (len(systems) == 1 and out["messages"][0]["role"] == "system"
+                and len(plain["messages"]) == 2
+                and sum(1 for m in twice["messages"] if m.get("role") == "system") == 1)
+    finally:
+        R.CLOCK.ENABLED = saved
+
+
 def judge_reads_a_closed_answer():
     """SI -> 1.0, NO -> 0.0, anything else -> None (keep the old verdict).
 
@@ -1454,6 +1478,9 @@ CASES = [
     ("verify-label-bound-numbers",
      compact_record_binds_numbers_to_labels,
      True, "B-3 / 4 / 7TK-4199 supported by label, 40 / B-9 still not"),
+    ("clock-single-system-turn",
+     clock_line_never_becomes_a_second_system_turn,
+     True, "the date extends the first system turn instead of adding a second"),
     ("verify-judge-closed-answer",
      judge_reads_a_closed_answer,
      True, "SI/NO parse to 1.0/0.0, anything else leaves the verdict alone"),
