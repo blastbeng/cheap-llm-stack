@@ -1991,6 +1991,75 @@ def has_image(messages: list[dict]) -> bool:
     return False
 
 
+# ---- images the runtime cannot decode --------------------------------------
+# llama.cpp's mtmd decodes a still image with stb_image (PNG, JPEG, BMP, TGA,
+# GIF, PSD, PNM, HDR) and hands every other one — WebP, AVIF, HEIC, TIFF — to an
+# `ffmpeg`/`ffprobe` subprocess: the other codecs are deliberately not linked
+# in. Measured on the board, 9 Dec 2026, an 8x8 PNG and a 30 KB WebP through
+# `auto`: the PNG answered 200 in 4.5 s, the WebP answered 400 in 11 ms with
+# `Failed to load image or audio file`, and the llama-swap log named the cause —
+# `E probe: failed to launch ffprobe` / `video_open: the video decoder failed to
+# open the video`. With ffmpeg installed (install.sh) the same body answered 200
+# in 5.0 s and described the picture.
+#
+# The package is the dependency half of that defect; this is the message half.
+# When a decode still fails — no ffmpeg on a hand-built board, a corrupt upload,
+# a format no codec knows — the client must read which image failed and what to
+# send instead, not an upstream sentence about audio.
+IMAGE_DATA_URI_RE = re.compile(rb"data:(image/[A-Za-z0-9.+-]+);base64,", re.I)
+# stb_image's formats: decoded in-process, no subprocess involved.
+STB_IMAGE_TYPES = frozenset((
+    "image/png", "image/jpeg", "image/jpg", "image/bmp", "image/x-ms-bmp",
+    "image/gif", "image/tga", "image/x-tga", "image/vnd.adobe.photoshop",
+    "image/x-portable-anymap", "image/x-portable-pixmap",
+    "image/x-portable-graymap", "image/x-portable-bitmap",
+    "image/vnd.radiance", "image/hdr", "image/x-hdr",
+))
+# What mtmd writes when no decoder could read the bytes (llama.cpp mtmd-helper).
+IMAGE_DECODE_ERRORS = ("failed to load image", "failed to decode",
+                       "mtmd_helper_bitmap")
+
+
+def image_mimes(raw: bytes) -> list[str]:
+    """The image media types a request body carries, in order, once each."""
+    seen: list[str] = []
+    for hit in IMAGE_DATA_URI_RE.findall(raw or b""):
+        mime = hit.decode("ascii", "ignore").lower()
+        if mime and mime not in seen:
+            seen.append(mime)
+    return seen
+
+
+def image_decode_error(raw: bytes, data: bytes) -> bytes | None:
+    """None, or the client's body for an image the runtime could not decode.
+
+    `data` is the upstream error body, read and never edited: the reply is a new
+    object. Every other upstream error returns None, so llama-server's own
+    wording (a parameter it does not accept, a body it cannot fit) keeps
+    reaching the client unchanged.
+    """
+    try:
+        message = str(((json.loads(data) or {}).get("error") or {}).get("message") or "")
+    except Exception:
+        message = data.decode("utf-8", "replace")[:400]
+    if not any(mark in message.lower() for mark in IMAGE_DECODE_ERRORS):
+        return None
+    mimes = image_mimes(raw)
+    if not mimes:
+        return None
+    which = mimes[0] if len(mimes) == 1 else "%d images (%s)" % (
+        len(mimes), ", ".join(mimes))
+    if mimes[0] in STB_IMAGE_TYPES:
+        advice = "The file may be corrupt or incomplete."
+    else:
+        advice = "Send it as PNG or JPEG."
+    log("vision: no decoder for %s (%s); the client reads the cause"
+        % (which, message[:120]))
+    return json.dumps({"error": {
+        "message": "The vision model could not decode %s. %s" % (which, advice),
+        "type": "invalid_image_error", "param": "messages", "code": 400}}).encode()
+
+
 def tools_disabled(body: dict) -> bool:
     """True when the client explicitly turned the tool surface off.
 
@@ -4843,6 +4912,10 @@ class Handler(BaseHTTPRequestHandler):
             # `data: [DONE]` alone — the client read HTTP 400 and no message
             # (measured on the board, 8 Dec 2026: `n: 2` -> 400 + `data:
             # [DONE]`).
+            # An image the vision encoder could not decode is the one upstream
+            # error worth restating: `Failed to load image or audio file` names
+            # neither the format nor the fix (see `image_decode_error`).
+            data = image_decode_error(raw, data) or data
             data = self._public_payload(data, self._public_model(path))
             self.send_response(resp.status)
             self.send_header("Content-Type", "application/json")

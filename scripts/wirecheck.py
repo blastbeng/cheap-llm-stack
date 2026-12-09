@@ -498,6 +498,39 @@ def an_upstream_error_is_not_an_empty_stream():
 
 
 @case
+def an_undecodable_image_names_the_format_and_the_fix():
+    # Measured on the board, 9 Dec 2026: an 8x8 PNG through `auto` answered 200
+    # in 4.5 s, a 30 KB WebP answered HTTP 400 in 11 ms with `Failed to load
+    # image or audio file` — llama.cpp decodes PNG/JPEG in-process and needs an
+    # ffmpeg subprocess for WebP/AVIF/HEIC (`E probe: failed to launch ffprobe`).
+    # install.sh provisions ffmpeg; a decode that still fails must reach the
+    # client with the format and the fix, never as a sentence about audio.
+    raw = json.dumps({"messages": [{"role": "user", "content": [
+        {"type": "image_url",
+         "image_url": {"url": "data:image/webp;base64,UklGRjwAAABXRUJQ"}}]}]}).encode()
+    upstream = json.dumps({"error": {"message": "Failed to load image or audio file",
+                                     "type": "invalid_request_error"}}).encode()
+    with _log_capture() as logs:
+        out = R.image_decode_error(raw, upstream)
+    assert out is not None, "an undecodable image kept the upstream sentence"
+    body = json.loads(out)
+    assert "image/webp" in body["error"]["message"], body
+    assert "PNG" in body["error"]["message"], body
+    assert body["error"]["type"] == "invalid_image_error", body
+    assert any("image/webp" in line for line in logs.lines), logs.lines
+    # A PNG that fails is a corrupt file, not a format to convert.
+    png = json.loads(R.image_decode_error(raw.replace(b"image/webp", b"image/png"),
+                                          upstream))
+    assert "corrupt" in png["error"]["message"], png
+    # Every other upstream error is forwarded untouched: the rewrite must not
+    # swallow a parameter error, nor a body that carries no image at all.
+    other = json.dumps({"error": {"message":
+                                  "the request exceeds the available context size"}}).encode()
+    assert R.image_decode_error(raw, other) is None
+    assert R.image_decode_error(b'{"messages": []}', upstream) is None
+
+
+@case
 def a_model_is_retrieved_by_its_public_id():
     # OpenAI's models.retrieve (GET /v1/models/{id}) must answer with the same
     # two-object surface the list advertises, and must never confirm an ops id.

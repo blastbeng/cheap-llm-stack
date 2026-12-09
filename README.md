@@ -505,6 +505,18 @@ model is not asked to remember facts; it is asked to read the evidence in front 
    legal; anything else the upstream validates (a numeric `content`, a string
    `max_tokens`) still gets llama-server's own 400, forwarded verbatim.
 
+   An image is decoded for the formats the vision runtime knows in-process —
+   PNG, JPEG, BMP, GIF, TGA, PSD, PNM, HDR — and everything else (WebP, AVIF,
+   HEIC, TIFF) is handed to an `ffmpeg`/`ffprobe` subprocess, which `install.sh`
+   provisions. Measured on the board, 9 Dec 2026: the same 8×8 PNG answered 200
+   in 4.5 s while a 30 KB WebP answered 400 in 11 ms (`Failed to load image or
+   audio file`) because `ffprobe` was not on `PATH`; with ffmpeg 7.1.6 the WebP
+   answered 200 in 5.0 s (median of 3, worst 14.5 s on the first call, decode
+   plus cold prefill) with the right description of the picture, and PNG latency
+   did not move. A decode that still fails — a corrupt upload, a codec no build
+   knows — is answered as `invalid_image_error` with the format named and what
+   to send instead, not as the runtime's sentence about audio.
+
 ### Shared files
 
 Clients and MCP servers run in different containers. Only three host trees are
@@ -594,6 +606,9 @@ sudo systemctl enable --now llama-swap-update.timer   # weekly llama.cpp rebuild
 
 `install.sh` flags: `--skip-build`, `--skip-models`, `--no-apt`, `--tune`,
 `--prune-models`, `--dry-run`. Models download from Hugging Face and resume.
+`install.sh` also installs `ffmpeg`: the image surface needs it for every still
+format the runtime does not decode in-process (WebP, AVIF, HEIC), and without it
+those uploads answer 400 while PNG/JPEG keep working.
 
 Ports: router `:10000`, llama-swap `:10001`, llama-server children `10101+`.
 
@@ -806,8 +821,9 @@ not to offer a tool surface to a prompt the text already answers.
 
 ## Operations
 
-- `healthcheck.sh` — liveness of both services, model lists, embedding dims, vision
-  probe, memory, temperature, OS tuning, routing-group invariants, earlyoom.
+- `healthcheck.sh` — liveness of both services, model lists, embedding dims, two
+  vision probes (PNG decoded in-process, WebP through the ffmpeg fallback), memory,
+  temperature, OS tuning, routing-group invariants, earlyoom.
 - `update-llama.cpp.sh` + `llama-swap-update.timer` — weekly rebuild, backup, warm-up
   and a tool-battery gate before the new build is kept.
 - **early OOM protection** — `systemd/earlyoom.default`, installed by `install.sh`.

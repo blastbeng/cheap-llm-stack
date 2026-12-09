@@ -211,6 +211,20 @@ else
     echo "  [FAIL] vision request"; fail=1
 fi
 
+# PNG is decoded in-process (stb_image); WebP/AVIF/HEIC go through an ffmpeg
+# subprocess that install.sh provisions. Measured on the board, 9 Dec 2026:
+# without ffmpeg this exact request answered 400 in 11 ms with "Failed to load
+# image or audio file" while the PNG probe above stayed green — a broken image
+# surface the battery could not see.
+echo "vision (webp, needs ffmpeg)"
+if curl -fsS --max-time 300 "${ROUTER}/v1/chat/completions" -H 'Content-Type: application/json' \
+     -d '{"model":"vision","max_tokens":1,"messages":[{"role":"user","content":[{"type":"text","text":"ok?"},{"type":"image_url","image_url":{"url":"data:image/webp;base64,UklGRjwAAABXRUJQVlA4IDAAAADQAQCdASoIAAgAAgA0JaACdLoB+AADsAD+8Oj3/yC5YXXI1/8gP+QH/ID/+PIAAAA="}}]}]}' \
+     >/dev/null 2>&1; then
+    echo "  [ok]   vision decodes webp"
+else
+    echo "  [FAIL] vision cannot decode webp - ffmpeg missing (sudo ./install.sh)"; fail=1
+fi
+
 if [ "${1:-}" = "--tools" ]; then
     echo "tool calling (9 cases, via the router)"
     if [ -x "${0%/*}/scripts/toolcheck.py" ]; then

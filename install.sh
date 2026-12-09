@@ -372,6 +372,34 @@ if command -v earlyoom >/dev/null 2>&1 || [ "${DRY_RUN}" = 1 ]; then
     run systemctl restart earlyoom.service
 fi
 
+# ---------------------------------------------------------------------------
+# 5c. Image decoding fallback (ffmpeg)
+# ---------------------------------------------------------------------------
+# llama.cpp's mtmd decodes PNG/JPEG/BMP/GIF/TGA in-process (stb_image) and calls
+# an ffmpeg subprocess for every other still image — WebP, AVIF, HEIC, TIFF —
+# and for video, the codecs being deliberately unlinked. Measured on the board,
+# 9 Dec 2026, through `auto`: the same 8x8 PNG answered 200 in 4.5 s while a
+# 30 KB WebP answered 400 in 11 ms with "Failed to load image or audio file",
+# and llama-swap logged `E probe: failed to launch ffprobe`. With ffmpeg 7.1.6
+# installed the WebP answered 200 in 5.0 s (median of 3; 14.5 s on the first
+# call: decode plus cold prefill) and PNG latency did not move. So the package
+# is a runtime dependency of the image surface, not a build one.
+log "Installing ffmpeg (WebP/AVIF/HEIC decode for the vision tier)..."
+if command -v ffprobe >/dev/null 2>&1; then
+    log "ffmpeg already installed"
+elif [ "${DRY_RUN}" = 1 ]; then
+    printf '  + apt-get install -y --no-install-recommends ffmpeg\n'
+else
+    # Deliberately not in the main dependency list: PNG and JPEG decode without
+    # it, so a distro that lacks the package must still get a working stack
+    # (healthcheck.sh then reports the WebP probe as failed).
+    if apt-get install -y --no-install-recommends ffmpeg; then
+        log "ffmpeg installed"
+    else
+        warn "ffmpeg not available; PNG/JPEG decode, WebP/HEIC uploads answer 400"
+    fi
+fi
+
 run systemctl daemon-reload
 run systemctl enable llama-swap.service llm-router.service
 # enable + start: an enabled timer is not armed until it is started or the board reboots
