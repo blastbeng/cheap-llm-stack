@@ -817,6 +817,17 @@ def refusal_fallback(language: str = "") -> str:
     return REFUSAL_FALLBACK.get(code, REFUSAL_FALLBACK["en"])
 
 
+# A marketplace listing is a product title, not a source: "Nuovo Smartwatch Uomo
+# Salute, ECG/HRV/BMI, 1,96 AMOLED (Nero)" was pinned as the richest line and the
+# answer repeated it instead of naming a watch (measured 10 Dec 2026).
+MARKETPLACES = ("amazon.", "ebay.", "aliexpress.", "temu.", "wish.com", "subito.it")
+
+
+def is_marketplace(source: str) -> bool:
+    low = (source or "").lower()
+    return any(host in low for host in MARKETPLACES)
+
+
 def compact_items(items: list[dict], question: str, keep: int = 0) -> tuple[list[dict], int]:
     """Keep the `keep` evidence lines that best match the question.
 
@@ -833,6 +844,9 @@ def compact_items(items: list[dict], question: str, keep: int = 0) -> tuple[list
     losing the line that carries the answer to save a second is the wrong trade.
     """
     keep = keep or SYNTH_EVIDENCE
+    direct = [i for i, item in enumerate(items) if not is_marketplace(item.get("source"))]
+    if direct and len(direct) < len(items):
+        items = [items[i] for i in direct]
     if keep <= 0 or len(items) <= keep:
         return items, 0
     # The newest reply is pinned: when the user asks again and the router searches

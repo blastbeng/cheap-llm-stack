@@ -1380,7 +1380,18 @@ def web_read_prefers_the_english_list():
     return WR.best_url(msgs).startswith("https://cardilog.app/")
 
 
+def evidence_drops_marketplace_listings():
+    """A product title is not a source: it hijacked a selection answer."""
+    items = [{"id": "S1", "kind": "search", "source": "https://www.amazon.it/dp/X",
+              "text": "Nuovo Smartwatch Uomo Salute, ECG HRV BMI AMOLED Nero Pressione"},
+             {"id": "S2", "kind": "page", "source": "https://cardilog.app/b",
+              "text": "Omron HeartGuide misura la pressione sanguigna."}]
+    kept, _ = R.compact_items(items, "quale smartwatch misura la pressione?", keep=3)
+    return [i["id"] for i in kept] == ["S2"]
+
+
 CASES = [
+    ("evidence-no-shop", evidence_drops_marketplace_listings, True, "no Amazon titles"),
     ("web-read-english", web_read_prefers_the_english_list, True, "brands over junk"),
     ("evidence-names-kept", evidence_keeps_the_line_that_names_things, True,
      "the line with the products"),
