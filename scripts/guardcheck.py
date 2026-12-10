@@ -1336,7 +1336,25 @@ def web_expansion_gives_up_on_one_line():
         R.upstream_json = real
 
 
+def web_expansion_is_bounded():
+    """A cold tool tier must not make the question pay a model load."""
+    real = R.upstream_json
+    seen = {}
+
+    def slow(path, payload=None, timeout=0):
+        seen["timeout"] = timeout
+        raise TimeoutError("timed out")
+
+    R.upstream_json = slow
+    try:
+        got = R.expand_queries("quale smartwatch misura la pressione?")
+    finally:
+        R.upstream_json = real
+    return got == [] and 0 < seen.get("timeout", 0) <= 30
+
+
 CASES = [
+    ("web-expand-bounded", web_expansion_is_bounded, True, "25 s, then fall back"),
     ("web-expand-selection", web_expansion_only_for_selection_questions, True,
      "only a choice question"),
     ("web-expand-parses", web_expansion_parses_the_model_lines, True, "two lines"),

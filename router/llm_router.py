@@ -3104,6 +3104,10 @@ def compact_pages(messages: list[dict], question: str, limit: int = PAGE_EXCERPT
 # names Huawei. The 4B writes the two queries in 12-14 s and the router emits the
 # searches itself, which also removes the tool model's own 24 s tool turn.
 EXPAND = os.environ.get("ROUTER_QUERY_EXPAND", "1") == "1"
+# The expansion runs before any search, so a cold `tool` tier would make the question
+# pay a model load (~40-60 s on the board) to save a query. Past this bound the turn
+# falls back to the model's own tool call, which is what it did before the expansion.
+EXPAND_TIMEOUT = float(os.environ.get("ROUTER_EXPAND_TIMEOUT", "25"))
 EXPAND_PROMPT = (
     "Sei un motore di ricerca. Scrivi 2 query di ricerca brevi e diverse fra loro per "
     "rispondere alla domanda: una in italiano e una in inglese. Scrivi solo le query, "
@@ -3117,10 +3121,11 @@ def expand_queries(question: str, n: int = 2) -> list[str]:
                "messages": [{"role": "user", "content": EXPAND_PROMPT % question[:400]}],
                "chat_template_kwargs": {"enable_thinking": False}}
     try:
-        out = upstream_json("/v1/chat/completions", payload, timeout=120.0)
+        out = upstream_json("/v1/chat/completions", payload, timeout=EXPAND_TIMEOUT)
         text = out["choices"][0]["message"].get("content") or ""
     except Exception as exc:
-        log("expand: query generation failed (%s), using the model's own turn" % exc)
+        log("expand: query generation failed after %.0fs (%s), using the model's own turn"
+            % (EXPAND_TIMEOUT, exc))
         return []
     queries = []
     for line in text.splitlines():
