@@ -4759,6 +4759,16 @@ class Handler(BaseHTTPRequestHandler):
                     return self._emit_text("assistant", "calc", calc_text,
                                            client_stream, t0)
             client_tools = list(body.get("tools") or [])
+            # A new turn after an answer, naming something the evidence never had, is
+            # a request to look again - not a synthesis from the old ledger. This has
+            # to run before routing: with tool history in the thread the turn lands on
+            # `synth`, where no tool block is ever reached (measured 10 Dec 2026).
+            again = WR.followup_search(msgs, ask_of(question), body.get("tools") or [])
+            if again:
+                log("web: the new turn names something the evidence never had")
+                return self._emit_tool_call("tools", again["why"], again["name"],
+                                            again["args"], client_stream, t0,
+                                            client_tools)
             forced_name = None
             # Agent plans run before any model: research over shops ("find the
             # best compact dryers at a price, today") and image requests ("send
@@ -4808,12 +4818,6 @@ class Handler(BaseHTTPRequestHandler):
                                                     client_stream, t0, client_tools)
                     log("meta: no valid arguments for %s, answering without a tool"
                         % ", ".join(i.get("name") or "?" for i in meta["matched"][:2]))
-            again = WR.followup_search(msgs, ask_of(question), body.get("tools") or [])
-            if again:
-                log("web: follow-up names something the evidence never had, searching")
-                return self._emit_tool_call("tools", again["why"], again["name"],
-                                            again["args"], client_stream, t0,
-                                            client_tools)
             hop = WR.state(msgs, question, body.get("tools") or [])
             if hop:
                 log("web: search returned links, reading %s" % hop["url"])

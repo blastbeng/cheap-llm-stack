@@ -138,6 +138,28 @@ def topic_of(msgs: list) -> str:
     return ""
 
 
+def after_an_answer(msgs: list) -> bool:
+    """Is the last turn a fresh question after a completed answer?
+
+    That is the shape the follow-up rule needs: a human turn that arrives *after* the
+    router has already answered. A battery request ends on a tool reply, so nothing
+    there is ever re-searched (and seven factcheck cases proved how expensive a wrong
+    hop is).
+    """
+    if len(msgs) < 3:
+        return False
+    if not (isinstance(msgs[-1], dict) and msgs[-1].get("role") == "user"):
+        return False
+    for msg in reversed(msgs[:-1]):
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("role") == "assistant":
+            return bool(str(msg.get("content") or "").strip())
+        if msg.get("role") == "tool":
+            return False
+    return False
+
+
 def followup_search(msgs: list, question: str, tools: list) -> dict | None:
     """A follow-up that introduces an entity the evidence never mentioned.
 
@@ -148,7 +170,7 @@ def followup_search(msgs: list, question: str, tools: list) -> dict | None:
     Mechanical rule: a proper name in this turn appears in none of the tool replies,
     so the ledger cannot answer it. The query joins the name to the open question.
     """
-    if not msgs or not question:
+    if not msgs or not question or not after_an_answer(msgs):
         return None
     if not any(isinstance(m, dict) and m.get("role") == "tool" for m in msgs):
         return None

@@ -1228,7 +1228,7 @@ def followup_searches_for_a_new_entity():
 def followup_ignores_a_name_buried_in_a_page():
     """A name at character 39 000 is not evidence: the model reads 2500."""
     page = ("intro della guida senza risposta utile. " * 1000) + " Huawei "
-    msgs = _follow_msgs()[:3] + [
+    msgs = _follow_msgs() + [
         {"role": "tool", "tool_call_id": "a", "content": page[:40000]}]
     got = WR.followup_search(msgs + [{"role": "user",
                                       "content": "So che esiste un Huawei che lo fa"}],
