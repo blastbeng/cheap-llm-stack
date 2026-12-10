@@ -1242,6 +1242,25 @@ def followup_ignores_a_name_buried_in_a_page():
     return bool(got and "Huawei" in got["args"]["query"])
 
 
+def followup_ignores_a_name_only_snippets_mention():
+    """A snippet that drops the name is not a page that answers it."""
+    msgs = [{"role": "user", "content": "quale smartwatch nel 2026 misura la pressione?"},
+            {"role": "assistant", "tool_calls": [
+                {"id": "s", "function": {"name": "mcp-tools-lite_web_search",
+                                         "arguments": "{}"}},
+                {"id": "p", "function": {"name": "mcp-tools-lite_web_url_read",
+                                         "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "s",
+             "content": "1. Guida https://x.it - anche Huawei citata di passaggio"},
+            {"role": "tool", "tool_call_id": "p",
+             "content": "# Guida\n\nPopglory P66 e KALINCO P125 misurano la pressione."},
+            {"role": "assistant", "content": "I modelli sono Popglory e KALINCO."}]
+    got = WR.followup_search(msgs + [{"role": "user",
+                                      "content": "So che esiste un Huawei che lo fa"}],
+                             "So che esiste un Huawei che lo fa", WEB_SEARCH_TOOLS)
+    return bool(got and "Huawei" in got["args"]["query"])
+
+
 def followup_stays_quiet_when_the_entity_is_known():
     got = WR.followup_search(_follow_msgs() + [
         {"role": "user", "content": "parlami dei Popglory"}],
@@ -1256,6 +1275,8 @@ CASES = [
      "no search when the ledger has it"),
     ("followup-buried-name", followup_ignores_a_name_buried_in_a_page, True,
      "reads what the model reads"),
+    ("followup-snippet-mention", followup_ignores_a_name_only_snippets_mention, True,
+     "a snippet is not a page"),
     ("evidence-names-win", evidence_ranking_prefers_the_line_that_names_a_model, True,
      "the line with the model name"),
     ("page-excerpt-relevant", page_excerpt_picks_the_relevant_paragraph, True,

@@ -177,12 +177,22 @@ def followup_search(msgs: list, question: str, tools: list) -> dict | None:
     names = [n for n in POLICY.proper_names(question)]
     if not names:
         return None
-    # Only what the model actually reads: the router compacts a page read to a few
-    # thousand characters at admission, so a name buried at character 39 000 of a
-    # guide is not evidence the answer can cite (measured: "Huawei" sat exactly
-    # there and silenced this rule while the answer said the name was missing).
-    seen = " ".join(str(m.get("content") or "")[:4000] for m in msgs
-                    if isinstance(m, dict) and m.get("role") == "tool").lower()
+    # What counts as "the evidence already has it": a page the router read, not a
+    # snippet that drops the name in passing. Measured 10 Dec 2026: "Huawei" appeared
+    # once inside the search snippets of the Aranzulla guide, which silenced this rule
+    # while no page, and therefore no answer, said anything about a Huawei watch.
+    # Only the window the model actually reads counts (the router compacts a page to
+    # ~2500 characters at admission).
+    read_ids = set()
+    for msg in msgs:
+        if isinstance(msg, dict) and msg.get("role") == "assistant":
+            for cid, name in names_of(msg).items():
+                if any(name.endswith(r[0]) for r in READERS):
+                    read_ids.add(cid)
+    tool_msgs = [m for m in msgs if isinstance(m, dict) and m.get("role") == "tool"]
+    pages = [m for m in tool_msgs if str(m.get("tool_call_id")) in read_ids]
+    seen = " ".join(str(m.get("content") or "")[:4000]
+                    for m in (pages or tool_msgs)).lower()
     fresh = [n for n in names if n.lower() not in seen]
     if not fresh:
         return None

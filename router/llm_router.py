@@ -4734,10 +4734,6 @@ class Handler(BaseHTTPRequestHandler):
             # a request to look again - not a synthesis from the old ledger. This has
             # to run before routing: `awaiting_tool_answer` sends the turn straight to
             # `synth` (measured 10 Dec 2026, "So che esiste un Huawei che lo fa").
-            _dbg2 = (WR.after_an_answer(msgs), POLICY.proper_names(ask_of(question)),
-                     [ (m.get("role"), len(str(m.get("content") or ""))) for m in msgs][-4:],
-                     "huawei" in " ".join(str(m.get("content") or "")[:4000] for m in msgs if isinstance(m, dict) and m.get("role")=="tool").lower())
-            log("DEBUG followup: %r" % (_dbg2,))
             again = WR.followup_search(msgs, ask_of(question), body.get("tools") or [])
             if again:
                 log("web: the new turn names something the evidence never had")
