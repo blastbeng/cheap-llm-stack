@@ -241,16 +241,55 @@ def evidence_block(items: list[dict]) -> str:
     return "\n".join("[%s] %s" % (item["id"], item["text"]) for item in items)
 
 
+# Product names in a shopping list have a shape: "Popglory P125", "Watch D2",
+# "KALINCO". `proper_names` is built for people and places and misses both the
+# sentence-initial brand and the all-caps one (measured 10 Dec 2026).
+CODE_RE = re.compile(r"\b[A-Z][A-Za-z]{2,}\s+[A-Z]{1,2}\d{1,4}\b")
+CAPS_RE = re.compile(r"\b[A-Z]{4,}\b")
+
+
+def product_names(text: str) -> list[str]:
+    out = [m.group(0) for m in CODE_RE.finditer(text or "")]
+    out += [m.group(0) for m in CAPS_RE.finditer(text or "")
+            if m.group(0) not in ("HTTP", "HTTPS", "JSON", "AMOLED", "ECG", "HRV")]
+    return out
+
+
+def named_anchor(items: list[dict], limit: int = 8) -> list[str]:
+    """Names the evidence keeps repeating: the products a list question asks for.
+
+    A 4B that is told "if a datum is not in the evidence, say it is unavailable" will
+    hedge on "quale smartwatch" even when the page lists six of them (measured
+    10 Dec 2026, one run in three). The names it keeps repeating are the anchor that
+    makes the hedge unnecessary, and they are read off the ledger, never generated.
+    """
+    counts: dict[str, int] = {}
+    spelling: dict[str, str] = {}
+    for item in items:
+        for name in product_names(str(item.get("text", ""))):
+            low = name.lower().strip(".,;:!?\"'")
+            counts[low] = counts.get(low, 0) + 1
+            spelling.setdefault(low, name.strip(".,;:!?\"'"))
+    repeated = sorted(counts, key=lambda low: -counts[low])
+    return [spelling[low] for low in repeated[:limit]]
+
+
 def grounding_note(items: list[dict]) -> str:
+    anchor = named_anchor(items)
+    line = ("Names the evidence repeats (list them when the question asks which): %s\n\n"
+            % ", ".join(anchor)) if anchor else ""
     return (
         "AVAILABLE EVIDENCE (the only trustworthy material for this answer):\n"
         "%s\n\n"
+        "%s"
         "RULES: every sentence that states a fact, a number, a date or a name must "
         "end with the citation of the evidence it comes from, for example [S2]. Do "
         "not use your own knowledge: if a datum is not in the evidence, write that "
         "it is unavailable. Never invent figures: report only the ones present. "
+        "If the evidence names models, products or places, list them: never open "
+        "with 'the context does not list' while the names are right there. "
         "Answer in the user's language."
-    ) % evidence_block(items)
+    ) % (evidence_block(items), line)
 
 
 def claims(answer: str) -> list[str]:
