@@ -72,8 +72,19 @@ def load_tools():
         return json.load(fh)["tools"]
 
 
+# A local teacher runs with Qwen3.5's template, where thinking is ON by default:
+# every answer came back empty because the whole max_tokens budget went into the
+# reasoning block (measured 10 Dec 2026, the local 35B-A3B teacher). The switch is
+# environment-driven because the cloud teachers ignore unknown fields at best and
+# reject them at worst.
+NO_THINK = os.environ.get("LLM_NO_THINK", "") == "1"
+
+
 def call(model, body, key, timeout=120, retries=4):
     payload = dict(body, model=model, stream=False)
+    if NO_THINK:
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
+        payload["reasoning_budget_tokens"] = 0
     req = urllib.request.Request(
         BASE.rstrip("/") + "/chat/completions", json.dumps(payload).encode(),
         {"Content-Type": "application/json", "Authorization": "Bearer " + key})
