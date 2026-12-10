@@ -106,6 +106,16 @@ def reader_in(tools: list) -> tuple[str, str, dict] | None:
 
 NUM_LINE = re.compile(r"^\s*\d+[.)]\s+\S", re.M)
 
+# The user telling the router that the evidence is incomplete. This outranks the
+# evidence check: the page in hand can mention a brand in passing ("HarmonyOS di
+# Huawei, usato su diversi smartwatch Huawei") without answering which model measures
+# blood pressure, and that passing mention silenced the rule while the answer said
+# the name was missing (measured 10 Dec 2026).
+ASSERT_RE = re.compile(
+    r"\b(so che (?:esiste|ci sono|si può|c'è)|esiste (?:anche )?(?:un[ao]?|il|la)\b|"
+    r"c'è anche|sei sicuro|non è vero|ne sono sicuro|controlla (?:meglio|ancora|di nuovo)|"
+    r"cerca (?:meglio|ancora|di nuovo|bene)|guarda (?:meglio|ancora))\b", re.I)
+
 
 def looks_like_results(text: str) -> bool:
     """Is this a search result list, or a payload that happens to cite a link?
@@ -194,14 +204,9 @@ def followup_search(msgs: list, question: str, tools: list) -> dict | None:
     seen = " ".join(str(m.get("content") or "")[:4000]
                     for m in (pages or tool_msgs)).lower()
     fresh = [n for n in names if n.lower() not in seen]
-    try:
-        import os
-        if os.environ.get("ROUTER_DEBUG_FOLLOWUP"):
-            print("DEBUG followup: after=%s names=%s pages=%d seenlen=%d huawei_in_seen=%s fresh=%s"
-                  % (after_an_answer(msgs), names, len(pages), len(seen),
-                     "huawei" in seen, fresh), flush=True)
-    except Exception:
-        pass
+    if not fresh and not ASSERT_RE.search(question or ""):
+        return None
+    fresh = fresh or names
     if not fresh:
         return None
     target = None
