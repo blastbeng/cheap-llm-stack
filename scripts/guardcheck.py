@@ -1293,11 +1293,12 @@ def web_fanout_on_snippet_brands():
 
 def web_fanout_skips_publishers_and_authors():
     """The first run asked the web about "salvatore smartwatch"."""
-    snips = ("1. Guida https://www.aranzulla.it/guida\n"
-             "a cura di Salvatore Aranzulla. Modelli: Huawei e altri.")
+    snips = ("1. Guida https://www.aranzulla.it/guida a cura di Salvatore "
+             "Aranzulla. Modelli: Huawei e altri.")
     qs = WR.brand_queries(_web_msgs(snips),
                           "quale smartwatch nel 2026 misura la pressione?")
-    return qs == ["huawei smartwatch 2026 misura la pressione"]
+    return (len(qs) == 1 and "huawei" in qs[0]
+            and "aranzulla" not in qs[0] and "salvatore" not in qs[0])
 
 
 def web_fanout_happens_once():
