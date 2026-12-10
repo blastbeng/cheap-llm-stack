@@ -168,11 +168,17 @@ def evidence_items(messages: list[dict], skip_ids: set | None = None) -> list[di
                 name = ((call or {}).get("function") or {}).get("name") or ""
                 if name and call.get("id"):
                     calls[str(call["id"])] = name
-    for message in messages:
+    last_tool = -1
+    for pos, message in enumerate(messages):
+        if isinstance(message, dict) and message.get("role") == "tool" \
+                and str(message.get("tool_call_id")) not in skip_ids:
+            last_tool = pos
+    for pos, message in enumerate(messages):
         if message.get("role") != "tool":
             continue
         if str(message.get("tool_call_id")) in skip_ids:
             continue
+        newest = pos == last_tool
         tool_name = calls.get(str(message.get("tool_call_id")), "")
         kind = ("page" if any(tool_name.endswith(r[0]) for r in _READERS)
                 else "search" if any(tool_name.endswith(t) for t in _SEARCHES)
@@ -186,7 +192,7 @@ def evidence_items(messages: list[dict], skip_ids: set | None = None) -> list[di
         if len(short) <= 24 and RESULT_RE.match(short):
             items.append({"id": "S%d" % (len(items) + 1),
                           "text": "calculation result: " + short, "source": source,
-                          "kind": kind})
+                          "kind": kind, "newest": newest})
             if len(items) >= MAX_EVIDENCE_ITEMS:
                 return items
             continue
@@ -203,7 +209,7 @@ def evidence_items(messages: list[dict], skip_ids: set | None = None) -> list[di
             if len(line) > 1200:
                 line = line[:1200]
             items.append({"id": "S%d" % (len(items) + 1), "text": line,
-                          "source": source, "kind": kind})
+                          "source": source, "kind": kind, "newest": newest})
             if len(items) >= MAX_EVIDENCE_ITEMS:
                 return items
         # A compact structured result has no line of its own: `city: Milano`,
@@ -213,7 +219,8 @@ def evidence_items(messages: list[dict], skip_ids: set | None = None) -> list[di
         # result that did yield lines is untouched.
         if len(items) == before and short and not RESULT_RE.match(short):
             items.append({"id": "S%d" % (len(items) + 1),
-                          "text": short[:1200], "source": source, "kind": kind})
+                          "text": short[:1200], "source": source, "kind": kind,
+                          "newest": newest})
             if len(items) >= MAX_EVIDENCE_ITEMS:
                 return items
     # Budget is counted on the rendered block, not on item count: 24 snippets of

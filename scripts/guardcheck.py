@@ -1268,7 +1268,23 @@ def followup_stays_quiet_when_the_entity_is_known():
     return got is None
 
 
+def evidence_prefers_the_newest_reply():
+    """A follow-up search is the answer: the old page must not crowd it out."""
+    msgs = [{"role": "assistant", "tool_calls": [
+                {"id": "p", "function": {"name": "web_url_read", "arguments": "{}"}},
+                {"id": "s", "function": {"name": "web_search", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "p",
+             "content": "Popglory P66 misura la pressione sanguigna con sensore ottico."},
+            {"role": "tool", "tool_call_id": "s",
+             "content": "Huawei Watch D2 misura la pressione sanguigna con cinturino."}]
+    items = G.evidence_items(msgs)
+    kept, _ = R.compact_items(items, "esiste un Huawei che lo fa?", keep=1)
+    return len(kept) == 1 and "Huawei" in kept[0]["text"]
+
+
 CASES = [
+    ("evidence-newest-wins", evidence_prefers_the_newest_reply, True,
+     "fresh search over the old page"),
     ("followup-new-entity", followup_searches_for_a_new_entity, True,
      "search again with the name"),
     ("followup-known-entity", followup_stays_quiet_when_the_entity_is_known, True,
