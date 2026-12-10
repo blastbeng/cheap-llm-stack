@@ -5465,7 +5465,8 @@ class Handler(BaseHTTPRequestHandler):
         if refused:
             extra["X-Verify"] = refused
         if ledger:
-            data, extra = self._guard_ledger(data, raw, ledger, path, question)
+            data, extra = self._guard_ledger(
+                data, raw, ledger, path, question or getattr(self, "_asked", ""))
         elif verify_items is not None:
             data = self._best_sample(data, raw, path, verify_items)
             trace["evidence"] = len(verify_items)
@@ -6517,6 +6518,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def _synth_ledger(self, items: list, question: str, stream: bool, t0: float,
                       why: str, system: str = "", shape: str = ""):
+        # The forwarded body carries the plan's own placeholder, not the user's
+        # question: the fallback header and the answer language have to come from what
+        # the plan was asked (measured 10 Dec 2026, the dryers-none case).
+        self._asked = question or ""
         """Let the model write the answer from a ledger of verified records.
 
         The plan used to compose the prose itself (Italian templates, one line per
