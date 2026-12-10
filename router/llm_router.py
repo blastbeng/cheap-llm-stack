@@ -3096,6 +3096,48 @@ def compact_pages(messages: list[dict], question: str, limit: int = PAGE_EXCERPT
             done += 1
     return done
 
+
+# --------------------------------------------------------- query expansion (web) ---
+# Measured on the board, 10 Dec 2026: "quale smartwatch nel 2026 misura anche la
+# pressione del sangue?" returns six no-name models from an Italian affiliate guide,
+# while the same question asked in English returns the international coverage that
+# names Huawei. The 4B writes the two queries in 12-14 s and the router emits the
+# searches itself, which also removes the tool model's own 24 s tool turn.
+EXPAND = os.environ.get("ROUTER_QUERY_EXPAND", "1") == "1"
+EXPAND_PROMPT = (
+    "Sei un motore di ricerca. Scrivi 2 query di ricerca brevi e diverse fra loro per "
+    "rispondere alla domanda: una in italiano e una in inglese. Scrivi solo le query, "
+    "una per riga, senza numeri e senza spiegazioni.\n\nDomanda: %s"
+)
+
+
+def expand_queries(question: str, n: int = 2) -> list[str]:
+    """Up to `n` search queries written by the tool tier, or [] when it cannot."""
+    payload = {"model": "tool", "max_tokens": 80, "temperature": 0.3,
+               "messages": [{"role": "user", "content": EXPAND_PROMPT % question[:400]}],
+               "chat_template_kwargs": {"enable_thinking": False}}
+    try:
+        out = upstream_json("/v1/chat/completions", payload, timeout=120.0)
+        text = out["choices"][0]["message"].get("content") or ""
+    except Exception as exc:
+        log("expand: query generation failed (%s), using the model's own turn" % exc)
+        return []
+    queries = []
+    for line in text.splitlines():
+        line = line.strip(" -*\t\"'")
+        if len(line) < 8 or line.lower().startswith(("query", "domanda")):
+            continue
+        if line.lower() in [q.lower() for q in queries]:
+            continue
+        queries.append(line[:120])
+    if len(queries) < n:
+        log("expand: only %d usable query/queries, using the model's own turn"
+            % len(queries))
+        return []
+    log("expand: %r" % (queries[:n],))
+    return queries[:n]
+
+
 def cap_tool_results(messages: list[dict], limit: int = TOOL_RESULT_MAX_CHARS,
                      keep_ids: set | None = None,
                      read_limit: int = 0) -> int:
@@ -4770,6 +4812,23 @@ class Handler(BaseHTTPRequestHandler):
                     return self._emit_text("assistant", "calc", calc_text,
                                            client_stream, t0)
             client_tools = list(body.get("tools") or [])
+            # A selection question ("quale X", "il miglior Y") is exactly where the
+            # Italian result list is affiliate prose and the English one names the
+            # product. Only then, only before the first search, only with a search
+            # tool on the surface.
+            if EXPAND and not has_tool_history(msgs) and not has_image(msgs) \
+                    and not self._json_wants and POLICY.is_selection(ask_of(question)):
+                search_name = force_tool(client_tools, ask_of(question))
+                if search_name and any(
+                        search_name.endswith(suf) or search_name == suf
+                        for suf in ("web_search", "search_web", "search")):
+                    queries = expand_queries(ask_of(question))
+                    if queries:
+                        return self._emit_tool_calls(
+                            "tools", "web-expand",
+                            [{"name": search_name, "args": {"query": q}}
+                             for q in queries],
+                            client_stream, t0, client_tools)
             forced_name = None
             # Agent plans run before any model: research over shops ("find the
             # best compact dryers at a price, today") and image requests ("send

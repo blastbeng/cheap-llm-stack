@@ -55,6 +55,7 @@ import urllib.error
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "router"))
 
 import grounding as G  # noqa: E402  (the two fixed lines live in the ledger module)
+import policy as P  # noqa: E402
 import webread as WR  # noqa: E402
 import llm_router as R  # noqa: E402  (path first, then the module under test)
 
@@ -1295,7 +1296,51 @@ def web_read_picks_the_richest_result_list():
     return bool(hop and "huawei.it" in hop["args"]["url"])
 
 
+def web_expansion_only_for_selection_questions():
+    """"quale X" is a selection; "che tempo fa" and a definition are not."""
+    return (P.is_selection("quale smartwatch misura la pressione?")
+            and P.is_selection("il miglior robot aspirapolvere")
+            and not P.is_selection("che tempo fa a Milano")
+            and not P.is_selection("spiegami come funziona il TCP"))
+
+
+def web_expansion_parses_the_model_lines():
+    """Two usable lines, or nothing: a half-answer falls back to the model's turn."""
+    real = R.upstream_json
+
+    def fake(path, payload=None, timeout=0):
+        two = ("smartwatch 2026 misurazione pressione sangue" + chr(10)
+               + "2026 smartwatch blood pressure monitor" + chr(10))
+        return {"choices": [{"message": {"content": two}}]}
+
+    R.upstream_json = fake
+    try:
+        got = R.expand_queries("quale smartwatch misura la pressione?")
+        ok = len(got) == 2 and "blood pressure" in got[1]
+    finally:
+        R.upstream_json = real
+    return ok
+
+
+def web_expansion_gives_up_on_one_line():
+    real = R.upstream_json
+
+    def fake(path, payload=None, timeout=0):
+        one = "solo una query abbastanza lunga" + chr(10)
+        return {"choices": [{"message": {"content": one}}]}
+
+    R.upstream_json = fake
+    try:
+        return R.expand_queries("quale smartwatch?") == []
+    finally:
+        R.upstream_json = real
+
+
 CASES = [
+    ("web-expand-selection", web_expansion_only_for_selection_questions, True,
+     "only a choice question"),
+    ("web-expand-parses", web_expansion_parses_the_model_lines, True, "two lines"),
+    ("web-expand-half", web_expansion_gives_up_on_one_line, True, "no half answers"),
     ("web-read-richest", web_read_picks_the_richest_result_list, True, "most products"),
     ("evidence-newest-wins", evidence_prefers_the_newest_reply, True,
      "fresh search over the old page"),

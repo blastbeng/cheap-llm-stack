@@ -589,3 +589,19 @@ def refusal_allowed(question: str) -> bool:
     if not is_fact(text):
         return False
     return names_entity(text)
+
+
+# ---------------------------------------------------------------- web expansion ---
+# Questions that ask for a *choice* among products are the ones where the first
+# result list is an affiliate guide and the real answer lives on an international
+# site: "quale smartwatch misura la pressione" returned six no-name models in Italian
+# and named Huawei only in the English variant of the same search (measured 10 Dec
+# 2026). Only a selection question is worth an extra model call.
+SELECTION_RE = re.compile(
+    r"\b(quale|quali|miglior[ei]?|conviene|consigli[oi]?|consigliami|best|which|"
+    r"top)\b", re.I)
+
+
+def is_selection(text: str) -> bool:
+    """Does this question ask to pick one, out of several?"""
+    return bool(SELECTION_RE.search(text or ""))
