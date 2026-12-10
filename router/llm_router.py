@@ -4563,6 +4563,13 @@ class Handler(BaseHTTPRequestHandler):
                                    read_limit=READ_RESULT_MAX_CHARS)
             if cut:
                 log("capped %d tool result(s) at %d chars" % (cut, limit))
+            # A page read is admitted whole and compacted to the paragraphs that
+            # answer the question: doing it at admission means the ledger, the
+            # verifier and the prompt all see the same text.
+            pages = compact_pages(body.get("messages") or [], ask_of(question))
+            if pages:
+                log("page excerpt: %d read page(s) reduced to %d chars"
+                    % (pages, PAGE_EXCERPT_CHARS))
             fixed = sanitize_tool_calls(body.get("messages") or [])
             if fixed:
                 log("sanitized %d tool call argument(s) in the history" % fixed)
@@ -4855,10 +4862,6 @@ class Handler(BaseHTTPRequestHandler):
                 body.setdefault("chat_template_kwargs", {})["enable_thinking"] = False
                 body["temperature"] = 0
             if GROUNDING and route in ("synth", "tools", "assistant", "reason", "rag"):
-                pages = compact_pages(msgs, ask_of(question))
-                if pages:
-                    log("page excerpt: %d read page(s) reduced to %d chars"
-                        % (pages, PAGE_EXCERPT_CHARS))
                 items = G.evidence_items(msgs, skip_ids=meta_ids)[:GROUNDING_MAX_ITEMS]
                 if route == "synth" and items and CALC.ENABLED:
                     items = self._computed_items(question, items)
