@@ -4819,6 +4819,25 @@ class Handler(BaseHTTPRequestHandler):
                                                     client_stream, t0, client_tools)
                     log("meta: no valid arguments for %s, answering without a tool"
                         % ", ".join(i.get("name") or "?" for i in meta["matched"][:2]))
+            # The first search names brands the page it leads to may never mention:
+            # one fan-out with those names, then one page. Bounded by `expanded`.
+            if not WR.expanded(msgs):
+                queries = WR.brand_queries(msgs, ask_of(question))
+                if queries:
+                    search = WR.reader_in(body.get("tools") or [])
+                    name = None
+                    for tool in body.get("tools") or []:
+                        fn = ((tool or {}).get("function") or {})
+                        nm = fn.get("name") or ""
+                        if any(nm.endswith(suf) for suf in WR.SEARCH_TOOLS):
+                            name = nm
+                            break
+                    if name:
+                        log("web: fan-out on %d brand(s) from the snippets" % len(queries))
+                        return self._emit_tool_calls(
+                            "tools", "web-expand",
+                            [{"name": name, "args": {"query": q}} for q in queries],
+                            client_stream, t0, client_tools)
             hop = WR.state(msgs, question, body.get("tools") or [])
             if hop:
                 log("web: search returned links, reading %s" % hop["url"])

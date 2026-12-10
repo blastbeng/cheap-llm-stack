@@ -224,6 +224,83 @@ def followup_search(msgs: list, question: str, tools: list) -> dict | None:
             "url": ""}
 
 
+# A snippet list is where brand names show up even when the page that follows is a
+# comparison of no-name watches: on the smartwatch question the snippets mentioned
+# Huawei once and the page it led to did not (measured 10 Dec 2026). Those names are
+# the only leads a deterministic router has for asking a better question.
+GENERIC = {
+    "guida", "migliori", "migliore", "modelli", "modello", "prezzo",
+    "prezzi", "offerte", "offerta", "amazon", "mediaworld", "unieuro", "euronics",
+    "dicembre", "gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno",
+    "luglio", "agosto", "settembre", "ottobre", "novembre", "vedi", "scopri",
+    "recensione", "recensioni", "confronto", "classifica", "acquisto", "miglior",
+    "italia", "online", "sito", "ufficiale", "serie", "gamma", "prodotto", "test",
+}
+ASK_WORDS = re.compile(r"\b(quale|quali|quanto|quanta|quanti|quante|come|dove|"
+                       r"perch[ée]|cosa|chi|che)\b", re.I)
+
+
+def topic_words(question: str, limit: int = 5) -> list[str]:
+    """The words a search should carry: the question without its grammar."""
+    words = re.findall(r"[A-Za-zÀ-ÿ0-9]{4,}", question or "")
+    stop = {"anche", "della", "delle", "degli", "sulla", "sulle", "questo", "questa",
+            "sono", "essere", "avere", "fare"}
+    picked = []
+    for word in words:
+        low = word.lower()
+        if low in stop or low in GENERIC or ASK_WORDS.fullmatch(low):
+            continue
+        picked.append(low)
+    return picked[:limit]
+
+
+def brand_queries(msgs: list, question: str) -> list[str]:
+    """Up to two targeted searches, built from the brands a snippet list mentioned."""
+    index, name, content = last_tool(msgs)
+    if index < 0 or not any(name.endswith(s) for s in SEARCH_TOOLS):
+        return []
+    counts: dict[str, int] = {}
+    for found in POLICY.proper_names(content or ""):
+        low = found.lower().strip(".,;:!?\"'")
+        if len(low) < 3 or low in GENERIC or low == "smartwatch":
+            continue
+        if low in (question or "").lower():
+            continue
+        counts[low] = counts.get(low, 0) + 1
+    if not counts:
+        return []
+    brands = sorted(counts, key=lambda b: -counts[b])[:2]
+    words = " ".join(topic_words(question))
+    return [("%s %s" % (brand, words)).strip()[:120] for brand in brands]
+
+
+def expanded(msgs: list) -> bool:
+    """Has this request already fanned out? One expansion, then one page."""
+    calls = 0
+    for msg in msgs:
+        if isinstance(msg, dict) and msg.get("role") == "assistant":
+            for fn in names_of(msg).values():
+                if any(fn.endswith(s) for s in SEARCH_TOOLS):
+                    calls += 1
+    return calls > 1
+
+
+def best_url(msgs: list) -> str:
+    """The result whose snippet names the most products, across every search reply."""
+    best, score = "", -1
+    for msg in msgs:
+        if not isinstance(msg, dict) or msg.get("role") != "tool":
+            continue
+        text = str(msg.get("content") or "")
+        if not looks_like_results(text):
+            continue
+        names = len(POLICY.proper_names(text))
+        url = first_url(text)
+        if url and names > score:
+            best, score = url, names
+    return best
+
+
 def state(msgs: list, question: str, tools: list) -> dict | None:
     """The next hop, or None when the request is done with the web.
 
@@ -240,7 +317,7 @@ def state(msgs: list, question: str, tools: list) -> dict | None:
         return None
     if not looks_like_results(content):
         return None
-    url = first_url(content)
+    url = best_url(msgs) or first_url(content)
     if not url:
         return None
     target = reader_in(tools)
