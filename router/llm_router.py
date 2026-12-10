@@ -845,7 +845,13 @@ def compact_items(items: list[dict], question: str, keep: int = 0) -> tuple[list
         chosen = pinned + rest
     else:
         try:
-            vectors = embed([question or ""] + [items[i]["text"] for i in rest])
+            # Same reason as the page excerpt: rank a shortlist, not the whole
+            # ledger. 23 lines of 1.2 kB timed out and left the turn unranked and
+            # unverified (measured 10 Dec 2026).
+            if len(rest) > 3 * keep:
+                short = sorted(rest, key=lambda i: -_overlap(question, items[i]["text"]))
+                rest = short[:3 * keep]
+            vectors = embed([question or ""] + [items[i]["text"][:1200] for i in rest])
             # Cosine alone prefers the line that repeats the question ("9 modelli
             # di smartwatch per la pressione sanguigna") over the line that names
             # one ("Smartwatch Popglory, 1.85\"..."), which is exactly the answer
@@ -3005,6 +3011,19 @@ PAGE_EXCERPT_CHARS = int(os.environ.get("ROUTER_PAGE_EXCERPT_CHARS", "2500"))
 
 
 
+
+_WORD_RE = re.compile(r"[a-zàèéìòùA-ZÀÈÉÌÒÙ0-9]{4,}")
+
+
+def _overlap(question: str, text: str) -> int:
+    """How many content words of `question` appear in `text` (cheap, no model)."""
+    words = {w.lower() for w in _WORD_RE.findall(question or "")}
+    if not words:
+        return 0
+    seen = {w.lower() for w in _WORD_RE.findall(text[:4000] or "")}
+    return len(words & seen)
+
+
 def select_excerpt(text: str, question: str, budget: int = PAGE_EXCERPT_CHARS) -> str:
     """The part of a long page that answers `question`, in page order.
 
@@ -3032,15 +3051,22 @@ def select_excerpt(text: str, question: str, budget: int = PAGE_EXCERPT_CHARS) -
         else:
             chunks.append(paras[i])
             i += 1
+    # Lexical pre-filter: embedding 90 paragraphs of a 39 kB guide on the lane the
+    # verifier also needs timed out twice in a row (measured 10 Dec 2026), so only
+    # the chunks that share words with the question are ranked by the embedder.
+    ranked = sorted(range(len(chunks)), key=lambda k: -_overlap(question, chunks[k]))
+    shortlist = ranked[:12] if len(ranked) > 12 else ranked
+    chunks_for_embed = [chunks[k][:1200] for k in shortlist]
     try:
-        vectors = embed([question or "evidenza"] + chunks)
+        vectors = embed([question or "evidenza"] + chunks_for_embed)
     except Exception as exc:  # no embedder: a head slice still beats nothing
         log("page excerpt: embeddings unavailable (%s), keeping the head" % exc)
         return text[:budget * 2]
     head, rest = vectors[0], vectors[1:]
-    named = [min(3, len(POLICY.proper_names(c))) * 0.02 for c in chunks]
-    order = sorted(range(len(chunks)),
-                   key=lambda k: -(G.cosine(head, rest[k]) + named[k]))
+    named = [min(3, len(POLICY.proper_names(chunks[k]))) * 0.02 for k in shortlist]
+    scored = sorted(range(len(shortlist)),
+                    key=lambda j: -(G.cosine(head, rest[j]) + named[j]))
+    order = [shortlist[j] for j in scored]
     picked, used = [], 0
     for k in order:
         if used + len(chunks[k]) > budget:
