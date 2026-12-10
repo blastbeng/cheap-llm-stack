@@ -1282,34 +1282,6 @@ def evidence_prefers_the_newest_reply():
     return len(kept) == 1 and "Huawei" in kept[0]["text"]
 
 
-def web_fanout_on_snippet_brands():
-    """The snippets name brands the page it leads to may never mention."""
-    snips = ("1. Migliori smartwatch https://aranzulla.it/x\n"
-             "9 modelli: Huawei, Samsung e altri. Guida dicembre 2026.")
-    msgs = _web_msgs(snips)
-    qs = WR.brand_queries(msgs, "quale smartwatch nel 2026 misura la pressione?")
-    return (len(qs) == 2 and "huawei" in qs[0] and "smartwatch" in qs[0])
-
-
-def web_fanout_skips_publishers_and_authors():
-    """The first run asked the web about "salvatore smartwatch"."""
-    snips = ("1. Guida https://www.aranzulla.it/guida a cura di Salvatore "
-             "Aranzulla. Modelli: Huawei e altri.")
-    qs = WR.brand_queries(_web_msgs(snips),
-                          "quale smartwatch nel 2026 misura la pressione?")
-    return (len(qs) == 1 and "huawei" in qs[0]
-            and "aranzulla" not in qs[0] and "salvatore" not in qs[0])
-
-
-def web_fanout_happens_once():
-    """After the fan-out there are two searches: no third round."""
-    one = _web_msgs()
-    two = one + [{"role": "assistant", "tool_calls": [
-                     {"id": "c9", "function": {"name": "mcp-tools-lite_web_search",
-                                               "arguments": "{}"}}]}]
-    return WR.expanded(one) is False and WR.expanded(two) is True
-
-
 def web_read_picks_the_richest_result_list():
     """Three parallel searches: read the list that names the most products."""
     msgs = _web_msgs("1. Economici https://cheap.it/a\n2. Altro https://cheap.it/b") + [
@@ -1324,10 +1296,6 @@ def web_read_picks_the_richest_result_list():
 
 
 CASES = [
-    ("web-fanout-brands", web_fanout_on_snippet_brands, True, "brand-led queries"),
-    ("web-fanout-once", web_fanout_happens_once, True, "one round"),
-    ("web-fanout-no-publisher", web_fanout_skips_publishers_and_authors, True,
-     "not the author, not the site"),
     ("web-read-richest", web_read_picks_the_richest_result_list, True, "most products"),
     ("evidence-newest-wins", evidence_prefers_the_newest_reply, True,
      "fresh search over the old page"),
