@@ -842,6 +842,15 @@ def compact_items(items: list[dict], question: str, keep: int = 0) -> tuple[list
     pinned = [i for i, item in enumerate(items)
               if str(item.get("text", "")).startswith(("calculation result", "fits:"))
               or item.get("newest")]
+    # Always keep the single line that names the most things: on "quale smartwatch"
+    # the ranking kept eight lines of guide prose and dropped the one with the models,
+    # and the answer hedged with "il contesto non elenca i nomi" while the names were
+    # in the ledger (measured 10 Dec 2026, 117 s turn).
+    named = [(len(POLICY.proper_names(str(it.get("text", "")))), i)
+             for i, it in enumerate(items) if i not in pinned]
+    named = [pair for pair in named if pair[0] >= 2]
+    if named and len(pinned) < 24:
+        pinned.append(max(named)[1])
     rest = [i for i in range(len(items)) if i not in pinned]
     room = keep - len(pinned)
     if room <= 0:

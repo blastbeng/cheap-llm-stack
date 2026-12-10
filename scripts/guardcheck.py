@@ -1353,7 +1353,21 @@ def web_expansion_is_bounded():
     return got == [] and 0 < seen.get("timeout", 0) <= 30
 
 
+def evidence_keeps_the_line_that_names_things():
+    """Eight lines of prose and no models: the answer hedges while the names exist."""
+    items = [{"id": "S%d" % i, "text": "guida generica su come scegliere un "
+                                       "dispositivo adatto alle proprie esigenze",
+              "kind": "page"} for i in range(1, 7)]
+    items.append({"id": "S7", "kind": "page",
+                  "text": "Samsung Galaxy Watch 7, Huawei Watch D2 e Omron HeartGuide "
+                          "misurano la pressione sanguigna."})
+    kept, _ = R.compact_items(items, "quale smartwatch misura la pressione?", keep=3)
+    return any("Huawei" in i["text"] for i in kept)
+
+
 CASES = [
+    ("evidence-names-kept", evidence_keeps_the_line_that_names_things, True,
+     "the line with the products"),
     ("web-expand-bounded", web_expansion_is_bounded, True, "25 s, then fall back"),
     ("web-expand-selection", web_expansion_only_for_selection_questions, True,
      "only a choice question"),
