@@ -3212,6 +3212,20 @@ FORCE_RULES = (
     (re.compile(r"\b(cerca|cercami|search|trova (?:sul web|online)|chi è|cos'è|"
                 r"prezzo|quotazione|notizie|ultime|news|attuale)\b", re.I),
      ("web_search", "search_web", "search")),
+    # A buying question without the word "cerca" is still a web question, and the
+    # 4B reads it as one often enough to be unpredictable. Measured on Open WebUI,
+    # 10 Dec 2026: "quale smartwatch nel 2026 misura anche la pressione del sangue?"
+    # called web_search on one run and answered in prose (-> refusal) on the next.
+    # The nouns are listed because "il migliore approccio" is not a purchase.
+    (re.compile(r"\b(?:quale|quali|miglior[ei])\b[^.?!]{0,60}\b(?:nel|per il|del)\s+20[2-9]\d\b", re.I),
+     ("web_search", "search_web", "search")),
+    (re.compile(r"\b(miglior[ei]?\s+(?:smartwatch|telefon\w*|tablet|tv|notebook|"
+                r"frigorifer\w*|lavatric\w*|asciugatric\w*|lavastoviglie|cuffie|auto)|"
+                r"quale\s+(?:smartwatch|modello|telefon\w*|tablet|tv|notebook|"
+                r"frigorifer\w*|lavatric\w*|asciugatric\w*|cuffie)|"
+                r"sul mercato|consigli[oi]?\s+(?:per\s+)?(?:l'acquisto|un[ao]?\s+\w+)|"
+                r"conviene\s+(?:comprare|prendere))\b", re.I),
+     ("web_search", "search_web", "search")),
 )
 
 

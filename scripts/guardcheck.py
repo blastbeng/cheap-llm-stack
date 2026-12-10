@@ -1120,7 +1120,27 @@ def read_result_keeps_more_text_than_a_listing():
 
 
 
+def web_force_buying_question():
+    """A purchase question with no "cerca" in it still belongs to the web.
+
+    Open WebUI, 10 Dec 2026: the smartwatch question called web_search on one run
+    and answered in prose - i.e. the refusal path - on the next.
+    """
+    tools = [{"type": "function", "function": {"name": "mcp-tools-lite_web_search"}}]
+    return R.force_tool(tools, "quale smartwatch nel 2026 misura anche la "
+                               "pressione del sangue?")
+
+
+def web_force_leaves_tech_questions_alone():
+    """"qual e' il miglior approccio" is not a purchase: no search."""
+    tools = [{"type": "function", "function": {"name": "mcp-tools-lite_web_search"}}]
+    return R.force_tool(tools, "qual è il miglior approccio per un router") is None
+
+
 CASES = [
+    ("web-force-buying", web_force_buying_question, "mcp-tools-lite_web_search",
+     "product question -> web"),
+    ("web-force-tech", web_force_leaves_tech_questions_alone, True, "no over-trigger"),
     # --- the hop out of a snippet (see web_hop_* above) ---------------------
     ("web-hop-reads-link", web_hop_reads_the_first_link, True, "first real URL"),
     ("web-hop-whole-page", web_hop_asks_for_the_whole_article, True, "not a 4000-char teaser"),
