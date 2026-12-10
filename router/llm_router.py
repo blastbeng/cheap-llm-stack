@@ -5406,7 +5406,7 @@ class Handler(BaseHTTPRequestHandler):
         if refused:
             extra["X-Verify"] = refused
         if ledger:
-            data, extra = self._guard_ledger(data, raw, ledger, path)
+            data, extra = self._guard_ledger(data, raw, ledger, path, question)
         elif verify_items is not None:
             data = self._best_sample(data, raw, path, verify_items)
             trace["evidence"] = len(verify_items)
@@ -5639,7 +5639,8 @@ class Handler(BaseHTTPRequestHandler):
         log("self-consistency: kept %d/%d supported" % best_key)
         return best
 
-    def _guard_ledger(self, data: bytes, raw: bytes, ledger: str, path: str):
+    def _guard_ledger(self, data: bytes, raw: bytes, ledger: str, path: str,
+                      question: str = ""):
         """An answer written from a ledger may not add a fact of its own.
 
         Measured on this board (1 Dec 2026): asked to report "nothing fits", the
@@ -5716,15 +5717,22 @@ class Handler(BaseHTTPRequestHandler):
             # fallback guessed from an empty string and answered *"The answer
             # could not be verified..."* to an Italian question (measured 10 Dec
             # 2026, the dryers-none research case).
+            # The question the router routed, not the request's last user turn: the
+            # research path forwards its own placeholder there, which is how the
+            # header kept coming out in English on an Italian question.
             try:
-                asked = last_user_text((json.loads(raw or b"{}") or {}).get("messages") or [])
+                asked = question or last_user_text(
+                    (json.loads(raw or b"{}") or {}).get("messages") or [])
             except Exception:
-                asked = ""
-            # The ledger speaks the same language as the question and is always
-            # here; the request's last user turn is not (the research path forwards
-            # a placeholder), which is how the header came out in English again.
+                asked = question or ""
+            lang = ""
+            try:
+                lang = POLICY.language(asked) if asked else ""
+            except Exception:
+                lang = ""
             cleaned = ledger_fallback(
-                ledger, POLICY.language_guess("%s\n%s" % (asked or "", ledger or "")))
+                ledger, lang or POLICY.language_guess(
+                    "%s\n%s" % (asked or "", ledger or "")))
             dropped = 0
         try:
             payload = json.loads(retry or b"{}")
