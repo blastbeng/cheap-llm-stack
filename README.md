@@ -754,6 +754,28 @@ the headers, reading the body or relaying the stream — measured: noticed in
 
 ---
 
+## Vision: one model for text and images (measured, not adopted)
+
+Qwen3.5-4B ships a vision tower, so the obvious move is to drop the separate VLM
+and serve images from the model that is already resident: `--mmproj
+mmproj-Qwen3.5-4B-Q8_0.gguf` (366 MB, from `ggml-org/Qwen3.5-4B-GGUF`) next to
+`tool`, ~1 GB of RAM freed by deleting LFM3-VL, and no swap of `chat` when a
+screenshot arrives.
+
+Measured 10 Dec 2026 on the same 640x260 invoice image, same prompt, both models
+transcribing all three lines exactly (invoice number, total, due date):
+
+| | transcript | wall clock |
+|---|---|---|
+| LFM3-VL-2B (on demand) | exact | **45.5 s** |
+| Qwen3.5-4B + mmproj | exact | **212.3 s** |
+
+Identical quality, 4.7x the latency, for ~1 GB. Not adopted: vision here is a
+screenshot-and-read path, and three and a half minutes per image is worse than
+the memory it saves. The mmproj is documented, not shipped - a future build with
+a faster decoder (or a use case where an image answer must come from the same
+model that read the ledger) would reopen it.
+
 ## Distillation (measured twice, rejected twice)
 
 `scripts/distill_gen.py` + `training/train_qlora.py` + `training/merge_lora.py`
