@@ -24,9 +24,16 @@ Environment=PYTHONUNBUFFERED=1
 # back on 10 Dec 2026 with the two-tier stack, when the window was 8192 and a
 # 17-message, 11-schema agentic turn measured ~13.7 k tokens. The litellm clamp
 # refuses before the router can compact, so an over-window turn is a 413 with
-# `prompt_too_large`, not a shortened prompt. chat/vision/embedding keep the
-# windows their own `--ctx-size` declares - see ROUTER_CTX_* below.
-Environment=ROUTER_CONTEXT_LENGTH=16384
+# `prompt_too_large`, not a shortened prompt.
+#
+# Advertised is deliberately BELOW capacity: the server holds 16384
+# (ROUTER_CTX_TOOL), while clients and the clamp are told 13312. Advertising the
+# real ceiling leaves zero headroom, and the clamp's agentic branch refuses rather
+# than rewrites a tool result - which is how the 413 happened. Two kilobytes of
+# slack turn "over the window" into "over the advertised window": the clamp trims
+# deterministically (it did 13.7 k -> 10.8 k on that exact turn) and the answer
+# arrives, while the router still fits everything to MAX_TOOL before the wire.
+Environment=ROUTER_CONTEXT_LENGTH=13312
 # Per-tier windows for router/budget.py. Keep in sync with config.yaml; a tier
 # that does not appear here uses ROUTER_CONTEXT_LENGTH. VISION was 8192 while
 # the VLM runs --ctx-size 6144: the budget allowed a prompt the model cannot
@@ -115,9 +122,11 @@ Environment=ROUTER_VERIFY_REPAIR=1
 # (P=0.915 on contract 99), i.e. it accepts the fabrication it was added to
 # catch, for 750 MB of RAM. The 4B that is already resident answers the same
 # closed question correctly on every applicable pair (6/6) in ~4 s, and only on
-# claims where `_relation_ok` already bound a role to a name. The sidecar unit
-# and model stay installed and disabled: `llm-nli.service` is the home for any
-# future candidate that passes nlicheck.py, including the critical pairs.
+# claims where `_relation_ok` already bound a role to a name. The sidecar weights
+# (339 MB) and its unit were deleted on 10 Dec 2026 - a disabled service that
+# cannot do the job is a trap for whoever enables it next; `scripts/nlicheck.py`
+# and `nli_cases.json` stay, so a future candidate has a bar to clear before it
+# earns a unit of its own.
 Environment=ROUTER_VERIFY_JUDGE=1
 Environment=ROUTER_VERIFY_JUDGE_MODEL=tool
 Environment=ROUTER_VERIFY_JUDGE_MIN=0.5
