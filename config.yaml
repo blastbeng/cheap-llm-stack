@@ -233,7 +233,7 @@ models:
       -m ${models_dir}/Qwen3.5-4B-Q4_0.gguf
       --host 127.0.0.1 --port ${PORT}
       --threads 2 --threads-batch 8 --parallel 1
-      --ctx-size 8192 --batch-size 1024 --ubatch-size 256 ${kv_args}
+      --ctx-size 16384 --batch-size 1024 --ubatch-size 256 ${kv_args}
       ${gen_args}
       --spec-type draft-mtp --spec-draft-n-max 2
       --alias tool

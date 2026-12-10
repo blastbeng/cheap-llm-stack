@@ -656,7 +656,7 @@ Everything is an environment variable on `llm-router.service` (defaults in
 | `ROUTER_BUDGET_RESERVE` | `1024` | output room reserved (client `max_tokens` wins, capped at ctx/3) |
 | `ROUTER_BUDGET_SAFETY` | `256` | chat-template overhead |
 | `ROUTER_BUDGET_SHRINK_CHARS` | `400` | excerpt size for a tool result the budget cuts |
-| `ROUTER_BUDGET_MAX_TOKENS` | `4096` | latency cap on the prompt, per tier (`ROUTER_BUDGET_MAX_*`; `tool` 8192; 0 = window only) |
+| `ROUTER_BUDGET_MAX_TOKENS` | `4096` | latency cap on the prompt, per tier (`ROUTER_BUDGET_MAX_*`; `tool` 4096 inside a 16384 window; 0 = window only) |
 | `ROUTER_BUDGET_FAST` | `16` | thinking budget on the `fast` route (chitchat, trivial, translate-short) |
 | `ROUTER_BUDGET_CHITCHAT` | `0` | thinking budget for a social turn, keyed by the routing reason |
 | `ROUTER_BUDGET_LOW_COMPLEXITY` | `32` | thinking budget on `reason` when the classifier graded the job `low` |
