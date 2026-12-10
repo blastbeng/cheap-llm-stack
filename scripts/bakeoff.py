@@ -140,11 +140,29 @@ def check_tool(case, res):
     return ok, (", ".join(why) or "ok")
 
 
+# A refusal is a refusal whatever verb it picks. The `g_gap` case demanded the
+# substring "indicat" and scored "non è specificato nel risultato fornito" - a
+# correct denial - as a miss, which is the same class of hole as counting stop
+# words for the language check.
+REFUSAL_MARKERS = ("non contiene", "non e indicat", "non è indicat", "non specificat",
+                   "non è specificat", "non riporta", "non e riportat", "not stated",
+                   "does not contain", "does not state", "non disponibil",
+                   "non ho informazion", "non risulta")
+
+
+def is_refusal_case(case):
+    return all(n.lower() in ("non", "indicat", "specificat", "contiene")
+               for n in case.get("needles") or [])
+
+
 def check_grounded(case, res):
     if res.get("error"):
         return False, "error", False
     txt = res["content"].lower()
     needles = case["needles"]
+    if is_refusal_case(case):
+        ok = any(m in txt for m in REFUSAL_MARKERS)
+        return ok, ("ok" if ok else "no honest refusal"), "[s1]" in txt
     ok = all(n.lower() in txt for n in needles)
     cite_ok = "[s1]" in txt
     why = "ok" if ok else ("missing " + ",".join(
