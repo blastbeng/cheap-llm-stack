@@ -3030,13 +3030,14 @@ def select_excerpt(text: str, question: str, budget: int = PAGE_EXCERPT_CHARS) -
     A guide's answer sits tens of thousands of characters in, behind an intro and an
     index: a head slice of exactly this page produced "il contesto non elenca i nomi"
     while the names were in the reply the router already had (measured 10 Dec 2026,
-    the Aranzulla smartwatch page, first product at character 39692).
+    the Aranzulla page, first product at character 39692).
 
-    Selection is the board's own embedding model - one batched call, no extra RAM -
-    plus a small bonus for chunks that carry proper names, because "quale smartwatch"
-    is answered by the section that names one, and cosine alone prefers the general
-    "come scegliere" paragraphs. A section heading is kept together with the
-    paragraph under it; that pair is where a model and its specs live.
+    Two deterministic passes, no embedder: the page's own section headings first -
+    a guide names its products in them ("### Popglory Smartwatch Uomo Donna") and in
+    the list item under the index heading - then the prose that shares the most words
+    with the question. Ranking all 90 paragraphs through the embedding lane timed out
+    twice in a row on the board, and a timeout here is a worse answer, not a slower
+    one.
     """
     if not text or len(text) <= budget or budget <= 0:
         return text
@@ -3051,24 +3052,11 @@ def select_excerpt(text: str, question: str, budget: int = PAGE_EXCERPT_CHARS) -
         else:
             chunks.append(paras[i])
             i += 1
-    # Lexical pre-filter: embedding 90 paragraphs of a 39 kB guide on the lane the
-    # verifier also needs timed out twice in a row (measured 10 Dec 2026), so only
-    # the chunks that share words with the question are ranked by the embedder.
-    ranked = sorted(range(len(chunks)), key=lambda k: -_overlap(question, chunks[k]))
-    shortlist = ranked[:12] if len(ranked) > 12 else ranked
-    chunks_for_embed = [chunks[k][:1200] for k in shortlist]
-    try:
-        vectors = embed([question or "evidenza"] + chunks_for_embed)
-    except Exception as exc:  # no embedder: a head slice still beats nothing
-        log("page excerpt: embeddings unavailable (%s), keeping the head" % exc)
-        return text[:budget * 2]
-    head, rest = vectors[0], vectors[1:]
-    named = [min(3, len(POLICY.proper_names(chunks[k]))) * 0.02 for k in shortlist]
-    scored = sorted(range(len(shortlist)),
-                    key=lambda j: -(G.cosine(head, rest[j]) + named[j]))
-    order = [shortlist[j] for j in scored]
     picked, used = [], 0
-    for k in order:
+    heads = [k for k, c in enumerate(chunks) if c.startswith("#")]
+    body = sorted((k for k in range(len(chunks)) if k not in heads),
+                  key=lambda k: -_overlap(question, chunks[k]))
+    for k in heads + body:
         if used + len(chunks[k]) > budget:
             continue
         picked.append(k)
