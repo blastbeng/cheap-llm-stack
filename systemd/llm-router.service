@@ -80,7 +80,12 @@ Environment=ROUTER_BUDGET_MAX_CHAT=4096
 # stays 8192; the capsule is the latency policy: 4 k worst case, and the stable
 # tool-schema prefix is usually cached, so a normal turn prefills only the new
 # result.
-Environment=ROUTER_BUDGET_MAX_TOOL=4096
+# 4096 was the cap when the tool window was 8192. With the window at 16384 the
+# cap is what actually bounds a long turn, and 6144 costs nothing measurable on
+# the batteries (measured 10 Dec 2026: toolcheck 9/9, grounded 7/7 at 31 s against
+# 9/9 and 7/7 at 32 s for 4096) while giving an agent loop room to keep one more
+# tool result in front of the model.
+Environment=ROUTER_BUDGET_MAX_TOOL=6144
 Environment=ROUTER_BUDGET_MAX_RAG=4096
 # Synthesis reads the newest ledger and cites it; it does not need the whole
 # thread. 2048 keeps the evidence and cuts the 316 s prefill outlier.

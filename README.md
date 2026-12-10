@@ -793,6 +793,7 @@ Three runs, gated exactly like the shipped model:
 | FT v1, 187 ex, 1e-4 x3, merged with PEFT | 32/37 direct, 31/37 via router | 8/9 | 6/7 | 33.1 s | 1.62 |
 | FT v2, 200 ex, rebalanced | 29/37 | — | — | — | — |
 | FT v3b, 140 ex, 5e-5 x2, tensor merge + MTP | **33/37** | 8/9 | 9/10 | 15.0 s | 2.25 |
+| FT v4, 260 ex, teacher = local 35B-A3B, MTP | 29/37 | — | — | 10.8 s | 2.26 |
 
 None shipped. v1 and v2 lost instruction-following (a tool call on "come posso
 migliorare il mio sonno?", English on the multihop case). v3b is the first one
