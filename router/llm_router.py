@@ -2995,41 +2995,57 @@ READ_RESULT_MAX_CHARS = int(os.environ.get("ROUTER_READ_RESULT_MAX_CHARS", "4000
 # no product in its first 9000 chars (measured 10 Dec 2026). So the reader is asked
 # for the whole article and the model is sent only the paragraphs that answer the
 # question - same rule as the ledger, applied to one page.
-PAGE_EXCERPT_CHARS = int(os.environ.get("ROUTER_PAGE_EXCERPT_CHARS", "3000"))
+PAGE_EXCERPT_CHARS = int(os.environ.get("ROUTER_PAGE_EXCERPT_CHARS", "4000"))
 
 
 
 def select_excerpt(text: str, question: str, budget: int = PAGE_EXCERPT_CHARS) -> str:
-    """The paragraphs of a long page that answer `question`, in page order.
+    """The part of a long page that answers `question`, in page order.
 
-    A guide's answer sits 39 000 characters in, behind an index and an intro; a
-    head slice of the page is what produced "il contesto non elenca i nomi" while
-    the names were in the reply the router had already received. Selection is the
-    board's own embedding model, so it costs one batched call and no RAM.
+    A guide's answer sits tens of thousands of characters in, behind an intro and an
+    index: a head slice of exactly this page produced "il contesto non elenca i nomi"
+    while the names were in the reply the router already had (measured 10 Dec 2026,
+    the Aranzulla smartwatch page, first product at character 39692).
+
+    Selection is the board's own embedding model - one batched call, no extra RAM -
+    plus a small bonus for chunks that carry proper names, because "quale smartwatch"
+    is answered by the section that names one, and cosine alone prefers the general
+    "come scegliere" paragraphs. A section heading is kept together with the
+    paragraph under it; that pair is where a model and its specs live.
     """
     if not text or len(text) <= budget or budget <= 0:
         return text
-    paras = [p.strip() for p in re.split(r"\n{2,}", text) if len(p.strip()) >= 60]
+    paras = [p.strip() for p in re.split(r"\n{2,}", text) if len(p.strip()) >= 40]
     if len(paras) < 3:
         return text[:budget * 2]
+    chunks, i = [], 0
+    while i < len(paras):
+        if paras[i].startswith("#") and i + 1 < len(paras):
+            chunks.append(paras[i] + "\n\n" + paras[i + 1])
+            i += 2
+        else:
+            chunks.append(paras[i])
+            i += 1
     try:
-        vectors = embed([question or "evidenza"] + paras)
+        vectors = embed([question or "evidenza"] + chunks)
     except Exception as exc:  # no embedder: a head slice still beats nothing
         log("page excerpt: embeddings unavailable (%s), keeping the head" % exc)
         return text[:budget * 2]
     head, rest = vectors[0], vectors[1:]
-    order = sorted(range(len(paras)), key=lambda i: -G.cosine(head, rest[i]))
+    named = [min(3, len(POLICY.proper_names(c))) * 0.02 for c in chunks]
+    order = sorted(range(len(chunks)),
+                   key=lambda k: -(G.cosine(head, rest[k]) + named[k]))
     picked, used = [], 0
-    for i in order:
-        if used + len(paras[i]) > budget:
+    for k in order:
+        if used + len(chunks[k]) > budget:
             continue
-        picked.append(i)
-        used += len(paras[i])
+        picked.append(k)
+        used += len(chunks[k])
         if used >= budget * 0.9:
             break
     if not picked:
         return text[:budget]
-    return "\n\n".join(paras[i] for i in sorted(picked))
+    return "\n\n".join(chunks[k] for k in sorted(picked))
 
 
 def compact_pages(messages: list[dict], question: str, limit: int = PAGE_EXCERPT_CHARS) -> int:
