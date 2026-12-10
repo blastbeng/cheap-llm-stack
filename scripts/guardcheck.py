@@ -1283,18 +1283,6 @@ def evidence_prefers_the_newest_reply():
     return len(kept) == 1 and "Huawei" in kept[0]["text"]
 
 
-def web_read_picks_the_richest_result_list():
-    """Three parallel searches: read the list that names the most products."""
-    msgs = _web_msgs("1. Economici https://cheap.it/a\n2. Altro https://cheap.it/b") + [
-        {"role": "assistant", "tool_calls": [
-            {"id": "c2", "function": {"name": "mcp-tools-lite_web_search",
-                                      "arguments": "{}"}}]},
-        {"role": "tool", "tool_call_id": "c2",
-         "content": "1. Huawei Watch D2 https://huawei.it/d2\n"
-                    "2. Samsung Galaxy https://samsung.it/g"}]
-    hop = WR.state(msgs, "quale smartwatch misura la pressione?", WEB_TOOLS)
-    return bool(hop and "huawei.it" in hop["args"]["url"])
-
 
 def web_expansion_only_for_selection_questions():
     """"quale X" is a selection; "che tempo fa" and a definition are not."""
@@ -1365,20 +1353,6 @@ def evidence_keeps_the_line_that_names_things():
     return any("Huawei" in i["text"] for i in kept)
 
 
-def web_read_prefers_the_english_list():
-    """The Italian list names forty no-name products; the English one names the brands."""
-    italian = ("1. Migliori smartwatch https://aranzulla.it/g\n"
-               "2. Offerta https://amazon.it/x\nPopglory, KALINCO, Whraills, FOSMET")
-    english = ("1. Best blood pressure watches https://cardilog.app/b\n"
-               "2. More https://example.org/c\nthe best watches and the withings "
-               "scanwatch, the omron heartguide and the samsung galaxy")
-    msgs = [{"role": "assistant", "tool_calls": [
-                {"id": "i", "function": {"name": "web_search", "arguments": "{}"}},
-                {"id": "e", "function": {"name": "web_search", "arguments": "{}"}}]},
-            {"role": "tool", "tool_call_id": "i", "content": italian},
-            {"role": "tool", "tool_call_id": "e", "content": english}]
-    return WR.best_url(msgs).startswith("https://cardilog.app/")
-
 
 def evidence_drops_marketplace_listings():
     """A product title is not a source: it hijacked a selection answer."""
@@ -1400,11 +1374,43 @@ def evidence_for_a_selection_comes_from_the_page():
     return [i["id"] for i in kept] == ["S2"]
 
 
+def web_reads_a_second_page_when_the_first_names_nothing():
+    """Advancestudy: 23 000 characters, not one product. The next result has them."""
+    msgs = _web_msgs("1. Review https://advancestudy.org/a\nintro e indice\n"
+                     "2. Cardilog https://cardilog.app/b\nOmron HeartGuide e "
+                     "Withings ScanWatch") + [
+        {"role": "assistant", "tool_calls": [
+            {"id": "c2", "function": {"name": "mcp-tools-lite_web_url_read",
+                                      "arguments": "{\"url\": \"https://advancestudy.org/a\"}"}}]},
+        {"role": "tool", "tool_call_id": "c2",
+         "content": "# Guida\n\n## Indice\n\nIntroduzione alla pressione."}]
+    hop = WR.state(msgs, "quale smartwatch misura la pressione?", WEB_TOOLS)
+    return bool(hop and hop["args"]["url"].startswith("https://cardilog.app/"))
+
+
+def web_reads_no_third_page():
+    """Two pages is the budget: after that the answer is built from what there is."""
+    base = _web_msgs("1. Review https://a.org/a\nintro\n2. Cardilog https://b.org/b\n"
+                     "Omron HeartGuide")
+    msgs = base + [
+        {"role": "assistant", "tool_calls": [
+            {"id": "c2", "function": {"name": "mcp-tools-lite_web_url_read",
+                                      "arguments": "{\"url\": \"https://a.org/a\"}"}}]},
+        {"role": "tool", "tool_call_id": "c2", "content": "# Guida\n\nIndice"},
+        {"role": "assistant", "tool_calls": [
+            {"id": "c3", "function": {"name": "mcp-tools-lite_web_url_read",
+                                      "arguments": "{\"url\": \"https://b.org/b\"}"}}]},
+        {"role": "tool", "tool_call_id": "c3", "content": "# Altre\n\nIndice"}]
+    return WR.state(msgs, "quale smartwatch?", WEB_TOOLS) is None
+
+
 CASES = [
+    ("web-read-second-page", web_reads_a_second_page_when_the_first_names_nothing,
+     True, "vocabulary check"),
+    ("web-read-two-pages", web_reads_no_third_page, True, "two pages, no more"),
     ("evidence-page-only", evidence_for_a_selection_comes_from_the_page, True,
      "page over snippet"),
     ("evidence-no-shop", evidence_drops_marketplace_listings, True, "no Amazon titles"),
-    ("web-read-english", web_read_prefers_the_english_list, True, "brands over junk"),
     ("evidence-names-kept", evidence_keeps_the_line_that_names_things, True,
      "the line with the products"),
     ("web-expand-bounded", web_expansion_is_bounded, True, "25 s, then fall back"),
@@ -1412,7 +1418,6 @@ CASES = [
      "only a choice question"),
     ("web-expand-parses", web_expansion_parses_the_model_lines, True, "two lines"),
     ("web-expand-half", web_expansion_gives_up_on_one_line, True, "no half answers"),
-    ("web-read-richest", web_read_picks_the_richest_result_list, True, "most products"),
     ("evidence-newest-wins", evidence_prefers_the_newest_reply, True,
      "fresh search over the old page"),
     ("followup-new-entity", followup_searches_for_a_new_entity, True,

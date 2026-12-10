@@ -18,6 +18,7 @@ actually has a reader.
 
 from __future__ import annotations
 
+import json
 import re
 
 import policy as POLICY
@@ -105,6 +106,15 @@ def reader_in(tools: list) -> tuple[str, str, dict] | None:
 
 
 NUM_LINE = re.compile(r"^\s*\d+[.)]\s+\S", re.M)
+_WORD = re.compile(r"[a-zàèéìòù0-9]{4,}")
+
+
+def _overlap(question: str, text: str) -> int:
+    """Content words the question and this text have in common (no model)."""
+    words = set(_WORD.findall((question or "").lower()))
+    if not words:
+        return 0
+    return len(words & set(_WORD.findall((text or "")[:4000].lower())))
 
 # The user telling the router that the evidence is incomplete. This outranks the
 # evidence check: the page in hand can mention a brand in passing ("HarmonyOS di
@@ -224,31 +234,85 @@ def followup_search(msgs: list, question: str, tools: list) -> dict | None:
             "url": ""}
 
 
-def best_url(msgs: list) -> str:
-    """The result list whose first entry deserves the read.
+def read_urls(msgs: list) -> list[str]:
+    """The pages this request has already read, from the calls it made."""
+    out = []
+    for msg in msgs:
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        for call in (msg.get("tool_calls") or []):
+            fn = ((call or {}).get("function") or {})
+            name = fn.get("name") or ""
+            if not any(name.endswith(r[0]) for r in READERS):
+                continue
+            try:
+                url = (json.loads(fn.get("arguments") or "{}") or {}).get("url") or ""
+            except Exception:
+                url = ""
+            if url:
+                out.append(str(url))
+    return out
 
-    Two searches now run for a selection question - one Italian, one English - and
-    the Italian list is affiliate prose that names dozens of no-name products, so a
-    plain "most proper names" ranking sent the read to the worst page (measured
-    10 Dec 2026: three runs, three different pages). English coverage is what names
-    the real products, so an English-looking list wins the tie.
-    """
-    best, score = "", -1.0
+
+# Words a result list capitalises that are not products: a heading, a price, a month.
+GENERIC = {"guida", "migliori", "migliore", "prezzo", "prezzi", "offerte", "offerta",
+           "recensione", "recensioni", "confronto", "classifica", "acquisto",
+           "dicembre", "gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno",
+           "luglio", "agosto", "settembre", "ottobre", "novembre", "indice",
+           "introduzione", "conclusione", "domande", "risposte", "italia", "online"}
+
+
+def snippet_names(msgs: list) -> set:
+    """The brands the search itself mentioned: the vocabulary the page should share."""
+    names = set()
     for msg in msgs:
         if not isinstance(msg, dict) or msg.get("role") != "tool":
             continue
         text = str(msg.get("content") or "")
         if not looks_like_results(text):
             continue
-        url = first_url(text)
-        if not url:
+        urls = " ".join(URL_RE.findall(text)).lower()
+        for found in POLICY.proper_names(text):
+            low = found.lower().strip(".,;:!?\"'")
+            if len(low) < 3 or low in GENERIC or low == "smartwatch":
+                continue
+            if low in urls:
+                continue
+            names.add(low)
+    return names
+
+
+def candidate_urls(msgs: list, question: str = "") -> list[str]:
+    """Every result entry of every search reply, the one closest to the question first.
+
+    Ordering by the number of capitalised words was tried and dropped: a product title
+    from Amazon ("Nuovo Smartwatch Uomo Salute, ECG/HRV/BMI, AMOLED") counts as five
+    names and beat the review that actually lists the watches.
+    """
+    ranked = []
+    for msg in msgs:
+        if not isinstance(msg, dict) or msg.get("role") != "tool":
             continue
-        low = " %s " % text.lower()
-        english = low.count(" the ") + low.count(" and ") + low.count(" with ")
-        rank = len(POLICY.proper_names(text)) + (3.0 if english >= 2 else 0.0)
-        if rank > score:
-            best, score = url, rank
-    return best
+        text = str(msg.get("content") or "")
+        if not looks_like_results(text):
+            continue
+        for entry in re.split(r"(?m)^\s*\d+[.)]\s+", text):
+            url = first_url(entry)
+            if not url:
+                continue
+            ranked.append((_overlap(question, entry), len(entry), url))
+    ranked.sort(key=lambda row: (-row[0], -row[1]))
+    return [url for _o, _l, url in ranked]
+
+
+def best_url(msgs: list, taken: list | None = None, question: str = "") -> str:
+    """The first candidate that has not been read yet."""
+    taken = [t for t in (taken or []) if t]
+    for url in candidate_urls(msgs, question):
+        if url in taken:
+            continue
+        return url
+    return ""
 
 
 def state(msgs: list, question: str, tools: list) -> dict | None:
@@ -258,16 +322,34 @@ def state(msgs: list, question: str, tools: list) -> dict | None:
     decision is deliberately mechanical: a search answered with links, no page
     read yet, and a reader on the surface.
     """
-    if already_read(msgs):
-        return None
     index, name, content = last_tool(msgs)
     if index < 0:
+        return None
+    # A reader reply is asked the second-page question first: the once-per-request
+    # rule below would otherwise end the turn on the wrong page.
+    if any(name.endswith(r[0]) for r in READERS):
+        # "Does this page speak the search's vocabulary?" is the signal that works:
+        # counting capital letters counted "Guida" and "Indice" as products.
+        names = snippet_names(msgs)
+        low = str(content or "").lower()
+        if not names or any(n in low for n in names):
+            return None
+        done = read_urls(msgs)
+        if len(done) >= 2:
+            return None
+        target = reader_in(tools)
+        next_url = best_url(msgs, taken=done, question=question)
+        if not target or not next_url:
+            return None
+        return {"name": target[0], "args": {"url": next_url, **target[2]},
+                "why": "web-read-again", "url": next_url}
+    if already_read(msgs):
         return None
     if not any(name.endswith(s) for s in SEARCH_TOOLS):
         return None
     if not looks_like_results(content):
         return None
-    url = best_url(msgs) or first_url(content)
+    url = best_url(msgs, question=question) or first_url(content)
     if not url:
         return None
     target = reader_in(tools)
