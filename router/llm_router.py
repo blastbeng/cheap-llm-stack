@@ -2990,8 +2990,70 @@ def compact_browser_result(value: str) -> str | None:
 # A page read is the payload the answer is built from, a search hit is a pointer.
 # Capped at the same 1500 chars a listing needed, the smartwatch answer truncated
 # the very guide it had found and then refused for lack of names.
-READ_RESULT_MAX_CHARS = int(os.environ.get("ROUTER_READ_RESULT_MAX_CHARS", "9000"))
+READ_RESULT_MAX_CHARS = int(os.environ.get("ROUTER_READ_RESULT_MAX_CHARS", "40000"))
+# A guide puts its models 39 000 characters in: the Aranzulla smartwatch page named
+# no product in its first 9000 chars (measured 10 Dec 2026). So the reader is asked
+# for the whole article and the model is sent only the paragraphs that answer the
+# question - same rule as the ledger, applied to one page.
+PAGE_EXCERPT_CHARS = int(os.environ.get("ROUTER_PAGE_EXCERPT_CHARS", "3000"))
 
+
+
+def select_excerpt(text: str, question: str, budget: int = PAGE_EXCERPT_CHARS) -> str:
+    """The paragraphs of a long page that answer `question`, in page order.
+
+    A guide's answer sits 39 000 characters in, behind an index and an intro; a
+    head slice of the page is what produced "il contesto non elenca i nomi" while
+    the names were in the reply the router had already received. Selection is the
+    board's own embedding model, so it costs one batched call and no RAM.
+    """
+    if not text or len(text) <= budget or budget <= 0:
+        return text
+    paras = [p.strip() for p in re.split(r"\n{2,}", text) if len(p.strip()) >= 60]
+    if len(paras) < 3:
+        return text[:budget * 2]
+    try:
+        vectors = embed([question or "evidenza"] + paras)
+    except Exception as exc:  # no embedder: a head slice still beats nothing
+        log("page excerpt: embeddings unavailable (%s), keeping the head" % exc)
+        return text[:budget * 2]
+    head, rest = vectors[0], vectors[1:]
+    order = sorted(range(len(paras)), key=lambda i: -G.cosine(head, rest[i]))
+    picked, used = [], 0
+    for i in order:
+        if used + len(paras[i]) > budget:
+            continue
+        picked.append(i)
+        used += len(paras[i])
+        if used >= budget * 0.9:
+            break
+    if not picked:
+        return text[:budget]
+    return "\n\n".join(paras[i] for i in sorted(picked))
+
+
+def compact_pages(messages: list[dict], question: str, limit: int = PAGE_EXCERPT_CHARS) -> int:
+    """Replace every oversized page read with its relevant excerpt, in place."""
+    ids = set()
+    for m in messages:
+        if isinstance(m, dict) and m.get("role") == "assistant":
+            for cid, name in WR.names_of(m).items():
+                if any(name.endswith(r[0]) for r in WR.READERS):
+                    ids.add(cid)
+    if not ids or limit <= 0:
+        return 0
+    done = 0
+    for m in messages:
+        if not isinstance(m, dict) or str(m.get("tool_call_id")) not in ids:
+            continue
+        content = m.get("content")
+        if not isinstance(content, str) or len(content) <= limit * 2:
+            continue
+        chosen = select_excerpt(content, question, limit)
+        if chosen and len(chosen) < len(content):
+            m["content"] = chosen
+            done += 1
+    return done
 
 def cap_tool_results(messages: list[dict], limit: int = TOOL_RESULT_MAX_CHARS,
                      keep_ids: set | None = None,
@@ -4777,6 +4839,10 @@ class Handler(BaseHTTPRequestHandler):
                 body.setdefault("chat_template_kwargs", {})["enable_thinking"] = False
                 body["temperature"] = 0
             if GROUNDING and route in ("synth", "tools", "assistant", "reason", "rag"):
+                pages = compact_pages(msgs, ask_of(question))
+                if pages:
+                    log("page excerpt: %d read page(s) reduced to %d chars"
+                        % (pages, PAGE_EXCERPT_CHARS))
                 items = G.evidence_items(msgs, skip_ids=meta_ids)[:GROUNDING_MAX_ITEMS]
                 if route == "synth" and items and CALC.ENABLED:
                     items = self._computed_items(question, items)

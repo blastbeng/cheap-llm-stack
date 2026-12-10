@@ -1137,7 +1137,45 @@ def web_force_leaves_tech_questions_alone():
     return R.force_tool(tools, "qual è il miglior approccio per un router") is None
 
 
+def page_excerpt_picks_the_relevant_paragraph():
+    """The models sat 39 000 chars into the guide: a head slice missed them."""
+    real = R.embed
+    R.embed = lambda texts, **kw: [[1.0, 0.0] if "pressione" in t else [0.0, 1.0]
+                                   for t in texts]
+    try:
+        # Paragraphs shorter than MIN_EVIDENCE_CHARS are not candidates, so the
+        # filler has to look like prose for the selection to have anything to pick.
+        filler = ("Questa e' una riga di riempimento della guida che non parla "
+                  "di misurazione e serve solo a occupare spazio.\n\n")
+        txt = (filler * 60) + (
+            "Il Huawei Watch D2 misura la pressione sanguigna con un cinturino.\n\n") + (
+            filler * 60)
+        out = R.select_excerpt(txt, "quale smartwatch misura la pressione?", 400)
+        return "Huawei Watch D2" in out and len(out) <= 800
+    finally:
+        R.embed = real
+
+
+def page_excerpt_survives_a_dead_embedder():
+    """No embedder is a head slice, not an exception in the request path."""
+    real = R.embed
+
+    def boom(*a, **kw):
+        raise RuntimeError("embeddings down")
+
+    R.embed = boom
+    try:
+        out = R.select_excerpt("paragrafo lungo " * 500, "q", 1000)
+        return 0 < len(out) <= 2500
+    finally:
+        R.embed = real
+
+
 CASES = [
+    ("page-excerpt-relevant", page_excerpt_picks_the_relevant_paragraph, True,
+     "the paragraph with the answer"),
+    ("page-excerpt-fallback", page_excerpt_survives_a_dead_embedder, True,
+     "dead embedder -> head slice"),
     ("web-force-buying", web_force_buying_question, "mcp-tools-lite_web_search",
      "product question -> web"),
     ("web-force-tech", web_force_leaves_tech_questions_alone, True, "no over-trigger"),

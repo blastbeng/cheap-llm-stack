@@ -34,7 +34,7 @@ BORING = ("google.com/search", "google.it/search", "bing.com/search",
 # happened, the names still were not in the prompt (measured 10 Dec 2026). Ask for
 # the whole article and keep a bounded slice of it - 9000 chars is ~2200 tokens,
 # which fits MAX_TOOL with the question and the ledger around it.
-READ_CHARS = 9000
+READ_CHARS = 40000
 
 # What the router calls, in order of preference, and the argument shape.
 READERS = (
