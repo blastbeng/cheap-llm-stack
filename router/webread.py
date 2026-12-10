@@ -155,7 +155,11 @@ def followup_search(msgs: list, question: str, tools: list) -> dict | None:
     names = [n for n in POLICY.proper_names(question)]
     if not names:
         return None
-    seen = " ".join(str(m.get("content") or "") for m in msgs
+    # Only what the model actually reads: the router compacts a page read to a few
+    # thousand characters at admission, so a name buried at character 39 000 of a
+    # guide is not evidence the answer can cite (measured: "Huawei" sat exactly
+    # there and silenced this rule while the answer said the name was missing).
+    seen = " ".join(str(m.get("content") or "")[:4000] for m in msgs
                     if isinstance(m, dict) and m.get("role") == "tool").lower()
     fresh = [n for n in names if n.lower() not in seen]
     if not fresh:

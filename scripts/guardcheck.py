@@ -1225,6 +1225,17 @@ def followup_searches_for_a_new_entity():
                 and "pressione" in got["args"]["query"])
 
 
+def followup_ignores_a_name_buried_in_a_page():
+    """A name at character 39 000 is not evidence: the model reads 2500."""
+    page = ("intro della guida senza risposta utile. " * 1000) + " Huawei "
+    msgs = _follow_msgs()[:3] + [
+        {"role": "tool", "tool_call_id": "a", "content": page[:40000]}]
+    got = WR.followup_search(msgs + [{"role": "user",
+                                      "content": "So che esiste un Huawei che lo fa"}],
+                             "So che esiste un Huawei che lo fa", WEB_SEARCH_TOOLS)
+    return bool(got and "Huawei" in got["args"]["query"])
+
+
 def followup_stays_quiet_when_the_entity_is_known():
     got = WR.followup_search(_follow_msgs() + [
         {"role": "user", "content": "parlami dei Popglory"}],
@@ -1237,6 +1248,8 @@ CASES = [
      "search again with the name"),
     ("followup-known-entity", followup_stays_quiet_when_the_entity_is_known, True,
      "no search when the ledger has it"),
+    ("followup-buried-name", followup_ignores_a_name_buried_in_a_page, True,
+     "reads what the model reads"),
     ("evidence-names-win", evidence_ranking_prefers_the_line_that_names_a_model, True,
      "the line with the model name"),
     ("page-excerpt-relevant", page_excerpt_picks_the_relevant_paragraph, True,
