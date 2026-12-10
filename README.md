@@ -754,31 +754,38 @@ the headers, reading the body or relaying the stream — measured: noticed in
 
 ---
 
-## Distillation (measured, rejected once)
+## Distillation (measured twice, rejected twice)
 
-`scripts/distill_gen.py` + `training/train_qlora.py` are the pipeline that turns a
-bigger teacher (`groq/qwen/qwen3.8-27b`, 0.5 s per call) into a fine-tune of the
-4B: tool calls are templated so their labels are exact, prose comes from the
-teacher and passes a mechanical check (a citation, no figure absent from its own
-evidence), and the held-out split is by scenario family so a paraphrase cannot
-leak the answer.
+`scripts/distill_gen.py` + `training/train_qlora.py` + `training/merge_lora.py`
+are the pipeline that turns a bigger teacher into a fine-tune of the 4B. Tool
+calls are templated so their labels are exact, prose comes from the teacher and
+must pass a mechanical check (a citation, no figure absent from its own
+evidence), the no-call family is written down rather than asked, and the
+held-out split is by scenario family so a paraphrase cannot leak an answer.
 
-Two runs (187 and 200 examples, QLoRA r=16, 3 epochs, 1e-4) were gated against
-the same batteries as the shipped model and **rejected**:
+Three runs, gated exactly like the shipped model:
 
 | | bakeoff v1 | toolcheck | grounded | p50 tool | tok/s |
 |---|---|---|---|---|---|
 | published 4B | 32/37 | 9/9 | 7/7 | 15.8 s | 2.15 |
-| FT v1 (through the router) | 31/37 | **8/9** | **6/7** | 33.1 s | 1.62 |
-| FT v1 (tier direct) | 32/37 | — | — | 15.2 s | 2.65 |
+| FT v1, 187 ex, 1e-4 x3, merged with PEFT | 32/37 direct, 31/37 via router | 8/9 | 6/7 | 33.1 s | 1.62 |
+| FT v2, 200 ex, rebalanced | 29/37 | — | — | — | — |
+| FT v3b, 140 ex, 5e-5 x2, tensor merge + MTP | **33/37** | 8/9 | 9/10 | 15.0 s | 2.25 |
 
-It is 23 % faster and fixes one grounding case, and it loses instruction
-following: it calls a tool on "come posso migliorare il mio sonno?" and answers
-the multihop case in English. 200 examples is too small for that trade to come
-out ahead, and the failure is a label ratio, not a data bug. The next attempt is
-lr 5e-5 over 2 epochs on a set where the no-call family is ~40 % of the tool
-turns (`distill_gen.py` v4) - it needs a GPU, and a candidate only earns a route
-by beating the row above.
+None shipped. v1 and v2 lost instruction-following (a tool call on "come posso
+migliorare il mio sonno?", English on the multihop case). v3b is the first one
+that beats the shipped model on the golden set, and it is still not enough: the
+gain is one case inside a 37-case set, the same two behaviours regress, MTP
+acceptance collapses from 86-90 % to 43 % because the draft head never saw the
+shifted distribution, and one toolcheck case died with `proxy error: EOF` — a
+llama-server crash under `draft-mtp` on that model. A candidate that crashes once
+in nine cases does not earn a route.
+
+What would change the verdict: a teacher with real quota (Groq TPD, Cloudflare
+neurons and Gemini RPD were all exhausted mid-run; `openrouter/free` throttled to
+~1.3 answers/minute), a set an order of magnitude larger than 140 rows, and
+either the MTP head trained alongside the adapter or MTP dropped from the
+candidate's command line so the comparison is not confounded by a broken draft.
 
 ## Test batteries
 
