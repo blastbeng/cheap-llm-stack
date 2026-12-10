@@ -263,6 +263,11 @@ ITALIAN_RE = re.compile(
     r"funziona|hai|ho|avete|hanno|strumenti|disposizione|potrei|saprei|chi|sei|"
     r"siamo|siete|chiami|quando|adesso|dopo|prima|ancora|sempre|mai|molto|molta|"
     r"molti|molte|poco|poca|pochi|poche|troppo|quindi|allora|mentre|durante|ogni|"
+    # A short buying question carries almost no function words: "cerco un'asciugatrice
+    # sotto i 55 cm" scored 1 and its fallback header came out in English (measured
+    # 10 Dec 2026, the dryers-none research case).
+    r"sotto|sopra|cerco|cerca|voglio|bisogno|meglio|buon[oa]|costa|prezzo|tra|fra|"
+    r"cos[ìi]|pu[òo]|deve|essere|stato|anno|anni|oggi|ieri|domani|"
     r"tutto|tutta|tutti|tutte|altro|altra|altri|altre|stesso|stessa|cos[ìi]|gi[àa]|"
     r"noi|voi|loro|lui|lei|mio|mia|tuo|tua|suo|sua|per[òo]|invece|giorno|giorni|"
     r"oggi|ieri|domani|settimana|settimane|mese|mesi|anno|anni|ora|ore|minuti|"

@@ -5709,7 +5709,11 @@ class Handler(BaseHTTPRequestHandler):
                 asked = last_user_text((json.loads(raw or b"{}") or {}).get("messages") or [])
             except Exception:
                 asked = ""
-            cleaned = ledger_fallback(ledger, POLICY.language_guess(asked))
+            # The ledger speaks the same language as the question and is always
+            # here; the request's last user turn is not (the research path forwards
+            # a placeholder), which is how the header came out in English again.
+            cleaned = ledger_fallback(
+                ledger, POLICY.language_guess("%s\n%s" % (asked or "", ledger or "")))
             dropped = 0
         try:
             payload = json.loads(retry or b"{}")
