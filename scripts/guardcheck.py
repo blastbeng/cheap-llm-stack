@@ -1062,7 +1062,16 @@ def verify_rejects_invented_number():
 # once per request, never into a search engine's own result page.
 
 WEB_TOOLS = [{"type": "function", "function": {"name": "mcp-tools-lite_web_search"}},
-             {"type": "function", "function": {"name": "mcp-tools-lite_web_url_read"}}]
+             {"type": "function", "function": {
+                 "name": "mcp-tools-lite_web_url_read",
+                 "parameters": {"type": "object",
+                                "properties": {"url": {}, "maxLength": {}}}}}]
+
+
+def web_hop_asks_for_the_whole_article():
+    """The 4000-char default stopped at the heading before the models."""
+    hop = WR.state(_web_msgs(), "q", WEB_TOOLS)
+    return bool(hop and hop["args"].get("maxLength") == WR.READ_CHARS)
 
 
 def _web_msgs(content="1. Guida https://www.aranzulla.it/smartwatch-pressione.html"):
@@ -1114,6 +1123,7 @@ def read_result_keeps_more_text_than_a_listing():
 CASES = [
     # --- the hop out of a snippet (see web_hop_* above) ---------------------
     ("web-hop-reads-link", web_hop_reads_the_first_link, True, "first real URL"),
+    ("web-hop-whole-page", web_hop_asks_for_the_whole_article, True, "not a 4000-char teaser"),
     ("web-hop-once", web_hop_happens_once, True, "one hop, not a crawler"),
     ("web-hop-no-links", web_hop_skips_linkless_results, True, "nothing to read"),
     ("web-hop-no-engine", web_hop_skips_search_engine_pages, True, "engine page = snippets"),

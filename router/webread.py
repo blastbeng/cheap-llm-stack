@@ -29,6 +29,13 @@ BORING = ("google.com/search", "google.it/search", "bing.com/search",
           "duckduckgo.com/?q", "duckduckgo.com/html", "search.html?", "/search?q=",
           "startpage.com", "qwant.com/?q", "searx.be")
 
+# The reader answers 4000 characters unless told otherwise, and a 3908-char read of
+# the smartwatch guide stopped exactly at the heading before the models: the hop
+# happened, the names still were not in the prompt (measured 10 Dec 2026). Ask for
+# the whole article and keep a bounded slice of it - 9000 chars is ~2200 tokens,
+# which fits MAX_TOOL with the question and the ledger around it.
+READ_CHARS = 9000
+
 # What the router calls, in order of preference, and the argument shape.
 READERS = (
     ("web_url_read", "url"),
@@ -75,18 +82,23 @@ def already_read(msgs: list) -> bool:
     return False
 
 
-def reader_in(tools: list) -> tuple[str, str] | None:
-    """The reader the client actually exposes, with its argument key."""
-    offered = []
-    for tool in tools or []:
-        fn = ((tool or {}).get("function") or {})
-        name = fn.get("name") or ""
-        if name:
-            offered.append(name)
+def reader_in(tools: list) -> tuple[str, str, dict] | None:
+    """The reader the client actually exposes: name, argument key, extra arguments.
+
+    `extra` carries `maxLength` when the reader's own schema offers it, because the
+    default 4000 characters is a teaser, not an article.
+    """
     for wanted, arg in READERS:
-        for name in offered:
-            if name == wanted or name.endswith("_" + wanted):
-                return name, arg
+        for tool in tools or []:
+            fn = ((tool or {}).get("function") or {})
+            name = fn.get("name") or ""
+            if not name or not (name == wanted or name.endswith("_" + wanted)):
+                continue
+            props = ((fn.get("parameters") or {}).get("properties") or {})
+            extra = {}
+            if "maxLength" in props:
+                extra["maxLength"] = READ_CHARS
+            return name, arg, extra
     return None
 
 
@@ -118,6 +130,7 @@ def state(msgs: list, question: str, tools: list) -> dict | None:
     target = reader_in(tools)
     if target is None:
         return None
-    tool, arg = target
+    tool, arg, extra = target
     args = {"url": url} if arg == "url" else {"query": (question or "")[:300]}
+    args.update(extra)
     return {"name": tool, "args": args, "why": "web-read", "url": url}

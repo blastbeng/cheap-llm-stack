@@ -2990,7 +2990,7 @@ def compact_browser_result(value: str) -> str | None:
 # A page read is the payload the answer is built from, a search hit is a pointer.
 # Capped at the same 1500 chars a listing needed, the smartwatch answer truncated
 # the very guide it had found and then refused for lack of names.
-READ_RESULT_MAX_CHARS = int(os.environ.get("ROUTER_READ_RESULT_MAX_CHARS", "6000"))
+READ_RESULT_MAX_CHARS = int(os.environ.get("ROUTER_READ_RESULT_MAX_CHARS", "9000"))
 
 
 def cap_tool_results(messages: list[dict], limit: int = TOOL_RESULT_MAX_CHARS,
