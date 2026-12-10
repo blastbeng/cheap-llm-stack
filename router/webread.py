@@ -225,18 +225,29 @@ def followup_search(msgs: list, question: str, tools: list) -> dict | None:
 
 
 def best_url(msgs: list) -> str:
-    """The result whose snippet names the most products, across every search reply."""
-    best, score = "", -1
+    """The result list whose first entry deserves the read.
+
+    Two searches now run for a selection question - one Italian, one English - and
+    the Italian list is affiliate prose that names dozens of no-name products, so a
+    plain "most proper names" ranking sent the read to the worst page (measured
+    10 Dec 2026: three runs, three different pages). English coverage is what names
+    the real products, so an English-looking list wins the tie.
+    """
+    best, score = "", -1.0
     for msg in msgs:
         if not isinstance(msg, dict) or msg.get("role") != "tool":
             continue
         text = str(msg.get("content") or "")
         if not looks_like_results(text):
             continue
-        names = len(POLICY.proper_names(text))
         url = first_url(text)
-        if url and names > score:
-            best, score = url, names
+        if not url:
+            continue
+        low = " %s " % text.lower()
+        english = low.count(" the ") + low.count(" and ") + low.count(" with ")
+        rank = len(POLICY.proper_names(text)) + (3.0 if english >= 2 else 0.0)
+        if rank > score:
+            best, score = url, rank
     return best
 
 

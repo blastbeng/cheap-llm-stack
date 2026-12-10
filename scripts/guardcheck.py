@@ -1365,7 +1365,23 @@ def evidence_keeps_the_line_that_names_things():
     return any("Huawei" in i["text"] for i in kept)
 
 
+def web_read_prefers_the_english_list():
+    """The Italian list names forty no-name products; the English one names the brands."""
+    italian = ("1. Migliori smartwatch https://aranzulla.it/g\n"
+               "2. Offerta https://amazon.it/x\nPopglory, KALINCO, Whraills, FOSMET")
+    english = ("1. Best blood pressure watches https://cardilog.app/b\n"
+               "2. More https://example.org/c\nthe best watches and the withings "
+               "scanwatch, the omron heartguide and the samsung galaxy")
+    msgs = [{"role": "assistant", "tool_calls": [
+                {"id": "i", "function": {"name": "web_search", "arguments": "{}"}},
+                {"id": "e", "function": {"name": "web_search", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "i", "content": italian},
+            {"role": "tool", "tool_call_id": "e", "content": english}]
+    return WR.best_url(msgs).startswith("https://cardilog.app/")
+
+
 CASES = [
+    ("web-read-english", web_read_prefers_the_english_list, True, "brands over junk"),
     ("evidence-names-kept", evidence_keeps_the_line_that_names_things, True,
      "the line with the products"),
     ("web-expand-bounded", web_expansion_is_bounded, True, "25 s, then fall back"),
