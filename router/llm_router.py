@@ -4730,6 +4730,16 @@ class Handler(BaseHTTPRequestHandler):
             msgs = body.get("messages") or []
             question = last_user_text(msgs)
             client_stream = bool(body.get("stream")) or self._json_stream
+            # A new turn after an answer, naming something the evidence never had, is
+            # a request to look again - not a synthesis from the old ledger. This has
+            # to run before routing: `awaiting_tool_answer` sends the turn straight to
+            # `synth` (measured 10 Dec 2026, "So che esiste un Huawei che lo fa").
+            again = WR.followup_search(msgs, ask_of(question), body.get("tools") or [])
+            if again:
+                log("web: the new turn names something the evidence never had")
+                return self._emit_tool_call("tools", again["why"], again["name"],
+                                            again["args"], client_stream, t0,
+                                            body.get("tools") or [])
             # The board clock is evidence, not a model's memory: a calendar
             # question is answered here (it/en, 0 ms) instead of letting a 1.7B
             # recall a date it cannot know. Measured 7 Dec 2026: the chat tier
@@ -4759,16 +4769,6 @@ class Handler(BaseHTTPRequestHandler):
                     return self._emit_text("assistant", "calc", calc_text,
                                            client_stream, t0)
             client_tools = list(body.get("tools") or [])
-            # A new turn after an answer, naming something the evidence never had, is
-            # a request to look again - not a synthesis from the old ledger. This has
-            # to run before routing: with tool history in the thread the turn lands on
-            # `synth`, where no tool block is ever reached (measured 10 Dec 2026).
-            again = WR.followup_search(msgs, ask_of(question), body.get("tools") or [])
-            if again:
-                log("web: the new turn names something the evidence never had")
-                return self._emit_tool_call("tools", again["why"], again["name"],
-                                            again["args"], client_stream, t0,
-                                            client_tools)
             forced_name = None
             # Agent plans run before any model: research over shops ("find the
             # best compact dryers at a price, today") and image requests ("send
