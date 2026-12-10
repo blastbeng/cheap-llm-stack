@@ -1201,7 +1201,42 @@ def evidence_ranking_prefers_the_line_that_names_a_model():
         R.embed = real
 
 
+WEB_SEARCH_TOOLS = [{"type": "function",
+                     "function": {"name": "mcp-tools-lite_web_search"}}]
+
+
+def _follow_msgs():
+    return [{"role": "user", "content": "quale smartwatch nel 2026 misura la pressione?"},
+            {"role": "assistant", "tool_calls": [
+                {"id": "a", "function": {"name": "mcp-tools-lite_web_search",
+                                         "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "a",
+             "content": "1. Guida\nPopglory, KALINCO https://x.it/g"},
+            {"role": "assistant", "content": "I modelli sono Popglory e KALINCO."}]
+
+
+def followup_searches_for_a_new_entity():
+    """'So che esiste un Huawei che lo fa' cannot be answered from the old ledger."""
+    got = WR.followup_search(_follow_msgs() + [
+        {"role": "user", "content": "So che esiste un Huawei che lo fa"}],
+        "So che esiste un Huawei che lo fa", WEB_SEARCH_TOOLS)
+    return bool(got and got["name"].endswith("web_search")
+                and "Huawei" in got["args"]["query"]
+                and "pressione" in got["args"]["query"])
+
+
+def followup_stays_quiet_when_the_entity_is_known():
+    got = WR.followup_search(_follow_msgs() + [
+        {"role": "user", "content": "parlami dei Popglory"}],
+        "parlami dei Popglory", WEB_SEARCH_TOOLS)
+    return got is None
+
+
 CASES = [
+    ("followup-new-entity", followup_searches_for_a_new_entity, True,
+     "search again with the name"),
+    ("followup-known-entity", followup_stays_quiet_when_the_entity_is_known, True,
+     "no search when the ledger has it"),
     ("evidence-names-win", evidence_ranking_prefers_the_line_that_names_a_model, True,
      "the line with the model name"),
     ("page-excerpt-relevant", page_excerpt_picks_the_relevant_paragraph, True,

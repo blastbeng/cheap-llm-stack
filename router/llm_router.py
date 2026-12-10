@@ -4808,6 +4808,12 @@ class Handler(BaseHTTPRequestHandler):
                                                     client_stream, t0, client_tools)
                     log("meta: no valid arguments for %s, answering without a tool"
                         % ", ".join(i.get("name") or "?" for i in meta["matched"][:2]))
+            again = WR.followup_search(msgs, ask_of(question), body.get("tools") or [])
+            if again:
+                log("web: follow-up names something the evidence never had, searching")
+                return self._emit_tool_call("tools", again["why"], again["name"],
+                                            again["args"], client_stream, t0,
+                                            client_tools)
             hop = WR.state(msgs, question, body.get("tools") or [])
             if hop:
                 log("web: search returned links, reading %s" % hop["url"])

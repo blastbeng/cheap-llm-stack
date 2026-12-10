@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import re
 
+import policy as POLICY
+
 URL_RE = re.compile(r"https?://[^\s\)\]\"'<>]+", re.I)
 
 # Search engines answer with their own result pages; reading one gives the model
@@ -124,6 +126,53 @@ def first_url(text: str) -> str:
         if not any(mark in low for mark in BORING):
             return url.rstrip(".,;:")
     return ""
+
+
+def topic_of(msgs: list) -> str:
+    """The last open question, for a follow-up that only names a thing."""
+    for msg in reversed(msgs):
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            text = msg.get("content")
+            if isinstance(text, str) and len(text.strip()) > 12:
+                return text.strip()
+    return ""
+
+
+def followup_search(msgs: list, question: str, tools: list) -> dict | None:
+    """A follow-up that introduces an entity the evidence never mentioned.
+
+    Open WebUI, 10 Dec 2026: after an answer that listed six models, "So che esiste
+    un Huawei che lo fa" was answered from the *same* ledger - "il contesto non
+    menziona un Huawei" - which is true and useless: the user is telling the router
+    that the evidence is incomplete, and the only correct move is another search.
+    Mechanical rule: a proper name in this turn appears in none of the tool replies,
+    so the ledger cannot answer it. The query joins the name to the open question.
+    """
+    if not msgs or not question:
+        return None
+    if not any(isinstance(m, dict) and m.get("role") == "tool" for m in msgs):
+        return None
+    names = [n for n in POLICY.proper_names(question)]
+    if not names:
+        return None
+    seen = " ".join(str(m.get("content") or "") for m in msgs
+                    if isinstance(m, dict) and m.get("role") == "tool").lower()
+    fresh = [n for n in names if n.lower() not in seen]
+    if not fresh:
+        return None
+    target = None
+    for tool in tools or []:
+        name = ((tool or {}).get("function") or {}).get("name") or ""
+        if any(name.endswith(s) for s in SEARCH_TOOLS):
+            target = name
+            break
+    if not target:
+        return None
+    topic = topic_of([m for m in msgs if isinstance(m, dict) and m.get("role") == "user"
+                      and str(m.get("content") or "").strip() != question.strip()])
+    query = ("%s %s" % (fresh[0], topic)).strip()[:200] or fresh[0]
+    return {"name": target, "args": {"query": query}, "why": "web-followup",
+            "url": ""}
 
 
 def state(msgs: list, question: str, tools: list) -> dict | None:
