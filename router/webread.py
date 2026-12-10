@@ -102,6 +102,22 @@ def reader_in(tools: list) -> tuple[str, str, dict] | None:
     return None
 
 
+NUM_LINE = re.compile(r"^\s*\d+[.)]\s+\S", re.M)
+
+
+def looks_like_results(text: str) -> bool:
+    """Is this a search result list, or a payload that happens to cite a link?
+
+    The battery payloads are evidence blobs carrying a URL or two; reading them as a
+    results list sent the router to `web_url_read` instead of answering (measured
+    10 Dec 2026, seven factcheck cases). A result list is a numbered set of entries.
+    """
+    urls = URL_RE.findall(text or "")
+    if len(urls) < 2 or len(text or "") > 6000:
+        return False
+    return len(NUM_LINE.findall(text or "")) >= 2
+
+
 def first_url(text: str) -> str:
     for url in URL_RE.findall(text or ""):
         low = url.lower()
@@ -123,6 +139,8 @@ def state(msgs: list, question: str, tools: list) -> dict | None:
     if index < 0:
         return None
     if not any(name.endswith(s) for s in SEARCH_TOOLS):
+        return None
+    if not looks_like_results(content):
         return None
     url = first_url(content)
     if not url:

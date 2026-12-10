@@ -1068,13 +1068,21 @@ WEB_TOOLS = [{"type": "function", "function": {"name": "mcp-tools-lite_web_searc
                                 "properties": {"url": {}, "maxLength": {}}}}}]
 
 
+def web_hop_skips_evidence_payloads():
+    """A payload that cites two links is evidence, not a result list."""
+    payload = ("il corriere del contratto 99 e' ACME secondo https://a.it/x "
+               "e anche https://b.it/y lo conferma")
+    return WR.state(_web_msgs(payload), "q", WEB_TOOLS) is None
+
+
 def web_hop_asks_for_the_whole_article():
     """The 4000-char default stopped at the heading before the models."""
     hop = WR.state(_web_msgs(), "q", WEB_TOOLS)
     return bool(hop and hop["args"].get("maxLength") == WR.READ_CHARS)
 
 
-def _web_msgs(content="1. Guida https://www.aranzulla.it/smartwatch-pressione.html"):
+def _web_msgs(content="1. Guida https://www.aranzulla.it/smartwatch-pressione.html\n"
+                     "2. Altro https://example.org/pressione"):
     return [{"role": "user", "content": "quale smartwatch misura la pressione?"},
             {"role": "assistant", "tool_calls": [
                 {"id": "c1", "function": {"name": "mcp-tools-lite_web_search",
@@ -1101,7 +1109,8 @@ def web_hop_skips_linkless_results():
 
 
 def web_hop_skips_search_engine_pages():
-    return WR.state(_web_msgs("https://duckduckgo.com/?q=smartwatch"), "q",
+    return WR.state(_web_msgs("1. https://duckduckgo.com/?q=smartwatch\n"
+                              "2. https://duckduckgo.com/?q=pressione"), "q",
                     WEB_TOOLS) is None
 
 
@@ -1209,6 +1218,7 @@ CASES = [
     ("web-hop-no-links", web_hop_skips_linkless_results, True, "nothing to read"),
     ("web-hop-no-engine", web_hop_skips_search_engine_pages, True, "engine page = snippets"),
     ("web-hop-no-reader", web_hop_needs_a_reader_on_the_surface, True, "no invented tool"),
+    ("web-hop-evidence", web_hop_skips_evidence_payloads, True, "payload != result list"),
     ("read-keeps-text", read_result_keeps_more_text_than_a_listing, True, "6000 vs 1500"),
 
     # --- a refusal is recognised -------------------------------------------
