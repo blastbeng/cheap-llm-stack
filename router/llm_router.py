@@ -95,6 +95,7 @@ import clock as CLOCK
 import files as FILES
 import grounding as G
 import metatools as MT
+import webread as WR
 import policy as POLICY
 import research as RESEARCH
 import tables as TABLES
@@ -2986,8 +2987,15 @@ def compact_browser_result(value: str) -> str | None:
     return "### Result\n%s" % json.dumps(small, ensure_ascii=False)
 
 
+# A page read is the payload the answer is built from, a search hit is a pointer.
+# Capped at the same 1500 chars a listing needed, the smartwatch answer truncated
+# the very guide it had found and then refused for lack of names.
+READ_RESULT_MAX_CHARS = int(os.environ.get("ROUTER_READ_RESULT_MAX_CHARS", "6000"))
+
+
 def cap_tool_results(messages: list[dict], limit: int = TOOL_RESULT_MAX_CHARS,
-                     keep_ids: set | None = None) -> int:
+                     keep_ids: set | None = None,
+                     read_limit: int = 0) -> int:
     """Trim `role: tool` payloads in place; returns how many were cut.
 
     Nothing is invented: a head/tail excerpt plus an explicit marker, so the model
@@ -3017,11 +3025,24 @@ def cap_tool_results(messages: list[dict], limit: int = TOOL_RESULT_MAX_CHARS,
                 "narrower query if the missing part matters ...]\n\n%s"
                 % (value[:head], len(value) - limit, value[-tail:]))
 
+    # Which reply came from a reader: tool messages carry only the call id, so the
+    # names come from the assistant turns that requested them.
+    reader_ids = set()
+    if read_limit > 0:
+        for m in messages:
+            if isinstance(m, dict) and m.get("role") == "assistant":
+                for cid, name in WR.names_of(m).items():
+                    if any(name.endswith(r[0]) for r in WR.READERS):
+                        reader_ids.add(cid)
+
+    base = limit
     for m in messages:
         if not isinstance(m, dict) or m.get("role") not in ("tool", "function"):
             continue
         if str(m.get("tool_call_id")) in keep_ids:
             continue
+        if read_limit > 0 and str(m.get("tool_call_id")) in reader_ids:
+            limit = max(limit, read_limit)
         content = m.get("content")
         if isinstance(content, str):
             m["content"] = _cap(content)
@@ -3029,6 +3050,7 @@ def cap_tool_results(messages: list[dict], limit: int = TOOL_RESULT_MAX_CHARS,
             for chunk in content:
                 if isinstance(chunk, dict) and chunk.get("type") == "text":
                     chunk["text"] = _cap(chunk.get("text"))
+        limit = min(limit, base)
     return cut
 
 
@@ -4445,7 +4467,8 @@ class Handler(BaseHTTPRequestHandler):
             agent_plan = RESEARCH.plan_for(body.get("messages") or []) if AGENT else None
             limit = RESEARCH_RESULT_CHARS if agent_plan else TOOL_RESULT_MAX_CHARS
             cut = cap_tool_results(body.get("messages") or [], limit=limit,
-                                   keep_ids=meta_ids)
+                                   keep_ids=meta_ids,
+                                   read_limit=READ_RESULT_MAX_CHARS)
             if cut:
                 log("capped %d tool result(s) at %d chars" % (cut, limit))
             fixed = sanitize_tool_calls(body.get("messages") or [])
@@ -4657,6 +4680,12 @@ class Handler(BaseHTTPRequestHandler):
                                                     client_stream, t0, client_tools)
                     log("meta: no valid arguments for %s, answering without a tool"
                         % ", ".join(i.get("name") or "?" for i in meta["matched"][:2]))
+            hop = WR.state(msgs, question, body.get("tools") or [])
+            if hop:
+                log("web: search returned links, reading %s" % hop["url"])
+                return self._emit_tool_call("tools", hop["why"], hop["name"],
+                                            hop["args"], client_stream, t0,
+                                            client_tools)
             if self._json_wants and not json_needs_tools(question, body, msgs):
                 # See json_needs_tools: a document request is not a tool loop,
                 # and the schemas alone are enough to derail the small tiers.

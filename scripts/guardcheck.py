@@ -55,6 +55,7 @@ import urllib.error
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "router"))
 
 import grounding as G  # noqa: E402  (the two fixed lines live in the ledger module)
+import webread as WR  # noqa: E402
 import llm_router as R  # noqa: E402  (path first, then the module under test)
 
 MAYOR = "Chi è il sindaco del comune di Miradolo Terme nel 2026? Se non lo sai, dillo."
@@ -1055,7 +1056,70 @@ def verify_rejects_invented_number():
     return r["ratio"] < 1.0
 
 
+# --- the second hop a snippet cannot replace (router/webread.py) --------------
+# Open WebUI, 10 Dec 2026: one `web_search` whose snippets named a guide but not a
+# single model, then two honest refusals. These pin the hop and its two limits:
+# once per request, never into a search engine's own result page.
+
+WEB_TOOLS = [{"type": "function", "function": {"name": "mcp-tools-lite_web_search"}},
+             {"type": "function", "function": {"name": "mcp-tools-lite_web_url_read"}}]
+
+
+def _web_msgs(content="1. Guida https://www.aranzulla.it/smartwatch-pressione.html"):
+    return [{"role": "user", "content": "quale smartwatch misura la pressione?"},
+            {"role": "assistant", "tool_calls": [
+                {"id": "c1", "function": {"name": "mcp-tools-lite_web_search",
+                                          "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": content}]
+
+
+def web_hop_reads_the_first_link():
+    hop = WR.state(_web_msgs(), "quale smartwatch?", WEB_TOOLS)
+    return bool(hop and hop["name"].endswith("web_url_read")
+                and hop["args"]["url"].startswith("https://www.aranzulla.it/"))
+
+
+def web_hop_happens_once():
+    msgs = _web_msgs() + [
+        {"role": "assistant", "tool_calls": [{"id": "c2", "function": {
+            "name": "mcp-tools-lite_web_url_read", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c2", "content": "l'articolo"}]
+    return WR.state(msgs, "q", WEB_TOOLS) is None
+
+
+def web_hop_skips_linkless_results():
+    return WR.state(_web_msgs("nessun link, solo snippet"), "q", WEB_TOOLS) is None
+
+
+def web_hop_skips_search_engine_pages():
+    return WR.state(_web_msgs("https://duckduckgo.com/?q=smartwatch"), "q",
+                    WEB_TOOLS) is None
+
+
+def web_hop_needs_a_reader_on_the_surface():
+    return WR.state(_web_msgs(), "q", [WEB_TOOLS[0]]) is None
+
+
+def read_result_keeps_more_text_than_a_listing():
+    msgs = [{"role": "assistant", "tool_calls": [
+                {"id": "r", "function": {"name": "web_url_read", "arguments": "{}"}},
+                {"id": "s", "function": {"name": "web_search", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "r", "content": "x" * 9000},
+            {"role": "tool", "tool_call_id": "s", "content": "y" * 9000}]
+    R.cap_tool_results(msgs, read_limit=R.READ_RESULT_MAX_CHARS)
+    return len(msgs[1]["content"]) > 5000 and len(msgs[2]["content"]) < 2000
+
+
+
 CASES = [
+    # --- the hop out of a snippet (see web_hop_* above) ---------------------
+    ("web-hop-reads-link", web_hop_reads_the_first_link, True, "first real URL"),
+    ("web-hop-once", web_hop_happens_once, True, "one hop, not a crawler"),
+    ("web-hop-no-links", web_hop_skips_linkless_results, True, "nothing to read"),
+    ("web-hop-no-engine", web_hop_skips_search_engine_pages, True, "engine page = snippets"),
+    ("web-hop-no-reader", web_hop_needs_a_reader_on_the_surface, True, "no invented tool"),
+    ("read-keeps-text", read_result_keeps_more_text_than_a_listing, True, "6000 vs 1500"),
+
     # --- a refusal is recognised -------------------------------------------
     ("refuse-production",
      lambda: R._refusal_ok(
@@ -1836,6 +1900,8 @@ CASES = [
      lambda: R.POLICY.refusal_allowed("Il documento parla di quando è nato Dante?"),
      False, "a question word inside a sentence is not the question"),
 ]
+
+
 
 
 def main() -> int:
