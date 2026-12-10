@@ -194,6 +194,14 @@ def followup_search(msgs: list, question: str, tools: list) -> dict | None:
     seen = " ".join(str(m.get("content") or "")[:4000]
                     for m in (pages or tool_msgs)).lower()
     fresh = [n for n in names if n.lower() not in seen]
+    try:
+        import os
+        if os.environ.get("ROUTER_DEBUG_FOLLOWUP"):
+            print("DEBUG followup: after=%s names=%s pages=%d seenlen=%d huawei_in_seen=%s fresh=%s"
+                  % (after_an_answer(msgs), names, len(pages), len(seen),
+                     "huawei" in seen, fresh), flush=True)
+    except Exception:
+        pass
     if not fresh:
         return None
     target = None
