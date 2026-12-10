@@ -5544,7 +5544,15 @@ class Handler(BaseHTTPRequestHandler):
             # Hand the client the records themselves — a data block is worse
             # prose than a sentence and infinitely better than an invented price,
             # a shop or a link.
-            cleaned = ledger_fallback(ledger)
+            # The header follows the question's language: without it the
+            # fallback guessed from an empty string and answered *"The answer
+            # could not be verified..."* to an Italian question (measured 10 Dec
+            # 2026, the dryers-none research case).
+            try:
+                asked = last_user_text((json.loads(raw or b"{}") or {}).get("messages") or [])
+            except Exception:
+                asked = ""
+            cleaned = ledger_fallback(ledger, POLICY.language_guess(asked))
             dropped = 0
         try:
             payload = json.loads(retry or b"{}")

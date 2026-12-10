@@ -204,6 +204,27 @@ def compact_record_binds_numbers_to_labels():
                         for c in bad))
 
 
+def fallback_header_speaks_the_question_language():
+    """A data block in the wrong language is half a refusal.
+
+    Measured 10 Dec 2026 on the dryers-none research case: nothing fit, the
+    ledger fallback fired, and an Italian question was answered with "The answer
+    could not be verified against the data...".
+    """
+    ledger = ("recesso (profondita 63 cm > limite 55 cm): CANDY GD 9N5BX-S, 9 kg\n"
+              "request: depth <= 55\nQUESTION: mi serve un asciugatrice profonda meno di 55 cm")
+    it = R.ledger_fallback(ledger, R.POLICY.language_guess(
+        "mi serve un asciugatrice profonda meno di 55 cm"))
+    # The ledger carries its own QUESTION line, and with no explicit language the
+    # header follows that - so the English case needs an English ledger, not just
+    # an English argument (the first version of this case asserted the wrong thing).
+    en_ledger = ("listing (depth 63 cm > limit 55 cm): CANDY GD 9N5BX-S, 9 kg\n"
+                 "QUESTION: I need a tumble dryer shallower than 55 cm")
+    en = R.ledger_fallback(en_ledger, "")
+    return (it.startswith("Non ho potuto verificare") and "request:" not in it
+            and "[S1]" not in it and en.startswith("The answer could not be verified"))
+
+
 def clock_line_never_becomes_a_second_system_turn():
     """One system message, always: a second one is a 500 from the template.
 
@@ -1478,6 +1499,9 @@ CASES = [
     ("verify-label-bound-numbers",
      compact_record_binds_numbers_to_labels,
      True, "B-3 / 4 / 7TK-4199 supported by label, 40 / B-9 still not"),
+    ("fallback-header-language",
+     fallback_header_speaks_the_question_language,
+     True, "the ledger fallback header follows the question, not an empty guess"),
     ("clock-single-system-turn",
      clock_line_never_becomes_a_second_system_turn,
      True, "the date extends the first system turn instead of adding a second"),
