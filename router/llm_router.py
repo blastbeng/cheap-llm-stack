@@ -835,8 +835,12 @@ def compact_items(items: list[dict], question: str, keep: int = 0) -> tuple[list
     keep = keep or SYNTH_EVIDENCE
     if keep <= 0 or len(items) <= keep:
         return items, 0
+    # A page read outranks the search hits that led to it: the hop exists precisely
+    # because the snippets were not enough, so its lines are pinned and the snippets
+    # compete for what is left.
     pinned = [i for i, item in enumerate(items)
-              if str(item.get("text", "")).startswith(("calculation result", "fits:"))]
+              if str(item.get("text", "")).startswith(("calculation result", "fits:"))
+              or item.get("kind") == "page"]
     rest = [i for i in range(len(items)) if i not in pinned]
     room = keep - len(pinned)
     if room <= 0:

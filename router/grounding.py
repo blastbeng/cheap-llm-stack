@@ -56,6 +56,9 @@ URL_RE = re.compile(r"https?://[^\s\"'<>]+")
 
 # Lines shorter than this are chrome ("Home", "Menu", "3 results"), not evidence.
 MIN_EVIDENCE_CHARS = 40
+_READERS = (("web_url_read", "url"), ("read_url", "url"), ("fetch_url", "url"),
+            ("navigate_page", "url"), ("search_and_read", "query"))
+_SEARCHES = ("web_search", "search_web", "searxng_search", "searxng_web_search")
 MAX_EVIDENCE_ITEMS = 24
 MAX_EVIDENCE_CHARS = 32000
 # A claim shorter than this is a connective ("Ecco cosa ho trovato:"), not a fact.
@@ -156,11 +159,24 @@ def evidence_items(messages: list[dict], skip_ids: set | None = None) -> list[di
     """
     items: list[dict] = []
     skip_ids = skip_ids or set()
+    # Which reply came from a page reader: a page read is the answer, a search hit is
+    # the pointer that led to it, and the ranking has to know the difference.
+    calls: dict = {}
+    for message in messages:
+        if isinstance(message, dict) and message.get("role") == "assistant":
+            for call in (message.get("tool_calls") or []):
+                name = ((call or {}).get("function") or {}).get("name") or ""
+                if name and call.get("id"):
+                    calls[str(call["id"])] = name
     for message in messages:
         if message.get("role") != "tool":
             continue
         if str(message.get("tool_call_id")) in skip_ids:
             continue
+        tool_name = calls.get(str(message.get("tool_call_id")), "")
+        kind = ("page" if any(tool_name.endswith(r[0]) for r in _READERS)
+                else "search" if any(tool_name.endswith(t) for t in _SEARCHES)
+                else "tool")
         text = tool_text(message)
         source = ""
         found = URL_RE.search(text)
@@ -169,7 +185,8 @@ def evidence_items(messages: list[dict], skip_ids: set | None = None) -> list[di
         short = " ".join(text.split())
         if len(short) <= 24 and RESULT_RE.match(short):
             items.append({"id": "S%d" % (len(items) + 1),
-                          "text": "calculation result: " + short, "source": source})
+                          "text": "calculation result: " + short, "source": source,
+                          "kind": kind})
             if len(items) >= MAX_EVIDENCE_ITEMS:
                 return items
             continue
@@ -185,7 +202,8 @@ def evidence_items(messages: list[dict], skip_ids: set | None = None) -> list[di
                 continue
             if len(line) > 1200:
                 line = line[:1200]
-            items.append({"id": "S%d" % (len(items) + 1), "text": line, "source": source})
+            items.append({"id": "S%d" % (len(items) + 1), "text": line,
+                          "source": source, "kind": kind})
             if len(items) >= MAX_EVIDENCE_ITEMS:
                 return items
         # A compact structured result has no line of its own: `city: Milano`,
@@ -195,7 +213,7 @@ def evidence_items(messages: list[dict], skip_ids: set | None = None) -> list[di
         # result that did yield lines is untouched.
         if len(items) == before and short and not RESULT_RE.match(short):
             items.append({"id": "S%d" % (len(items) + 1),
-                          "text": short[:1200], "source": source})
+                          "text": short[:1200], "source": source, "kind": kind})
             if len(items) >= MAX_EVIDENCE_ITEMS:
                 return items
     # Budget is counted on the rendered block, not on item count: 24 snippets of
