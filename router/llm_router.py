@@ -3001,7 +3001,7 @@ READ_RESULT_MAX_CHARS = int(os.environ.get("ROUTER_READ_RESULT_MAX_CHARS", "4000
 # no product in its first 9000 chars (measured 10 Dec 2026). So the reader is asked
 # for the whole article and the model is sent only the paragraphs that answer the
 # question - same rule as the ledger, applied to one page.
-PAGE_EXCERPT_CHARS = int(os.environ.get("ROUTER_PAGE_EXCERPT_CHARS", "4000"))
+PAGE_EXCERPT_CHARS = int(os.environ.get("ROUTER_PAGE_EXCERPT_CHARS", "2500"))
 
 
 
