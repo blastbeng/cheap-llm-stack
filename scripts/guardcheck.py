@@ -1228,8 +1228,14 @@ def followup_searches_for_a_new_entity():
 def followup_ignores_a_name_buried_in_a_page():
     """A name at character 39 000 is not evidence: the model reads 2500."""
     page = ("intro della guida senza risposta utile. " * 1000) + " Huawei "
-    msgs = _follow_msgs() + [
-        {"role": "tool", "tool_call_id": "a", "content": page[:40000]}]
+    # A real follow-up: the page is the evidence the answer was built from, the
+    # answer follows it, and the new turn comes after the answer.
+    msgs = [{"role": "user", "content": "quale smartwatch nel 2026 misura la pressione?"},
+            {"role": "assistant", "tool_calls": [
+                {"id": "a", "function": {"name": "mcp-tools-lite_web_search",
+                                         "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "a", "content": page[:40000]},
+            {"role": "assistant", "content": "I modelli sono Popglory e KALINCO."}]
     got = WR.followup_search(msgs + [{"role": "user",
                                       "content": "So che esiste un Huawei che lo fa"}],
                              "So che esiste un Huawei che lo fa", WEB_SEARCH_TOOLS)
