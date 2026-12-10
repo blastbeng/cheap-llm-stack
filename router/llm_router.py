@@ -846,7 +846,13 @@ def compact_items(items: list[dict], question: str, keep: int = 0) -> tuple[list
     else:
         try:
             vectors = embed([question or ""] + [items[i]["text"] for i in rest])
+            # Cosine alone prefers the line that repeats the question ("9 modelli
+            # di smartwatch per la pressione sanguigna") over the line that names
+            # one ("Smartwatch Popglory, 1.85\"..."), which is exactly the answer
+            # to "quale smartwatch": the page was in the ledger and the names were
+            # dropped as off-question (measured 10 Dec 2026).
             scores = {i: G.cosine(vectors[0], vec)
+                         + 0.02 * min(3, len(POLICY.proper_names(items[i]["text"])))
                       for i, vec in zip(rest, vectors[1:])}
             chosen = pinned + sorted(rest, key=lambda i: scores[i],
                                      reverse=True)[:room]

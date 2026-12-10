@@ -1171,7 +1171,30 @@ def page_excerpt_survives_a_dead_embedder():
         R.embed = real
 
 
+def evidence_ranking_prefers_the_line_that_names_a_model():
+    """The page listed the models; cosine kept the line that repeated the question."""
+    real = R.embed
+
+    def fake(texts, **kw):
+        out = []
+        for t in texts:
+            out.append([1.0, 0.0] if "pressione" in t else [0.0, 1.0])
+        return out
+
+    R.embed = fake
+    try:
+        items = [{"id": "S1", "text": "guida ai migliori smartwatch per la pressione sanguigna"},
+                 {"id": "S2", "text": "### Popglory Smartwatch Uomo Donna: misura la pressione"},
+                 {"id": "S3", "text": "cookie banner e footer del sito"}]
+        kept, _ = R.compact_items(items, "quale smartwatch misura la pressione?", keep=2)
+        return [i["id"] for i in kept] == ["S1", "S2"]
+    finally:
+        R.embed = real
+
+
 CASES = [
+    ("evidence-names-win", evidence_ranking_prefers_the_line_that_names_a_model, True,
+     "the line with the model name"),
     ("page-excerpt-relevant", page_excerpt_picks_the_relevant_paragraph, True,
      "the paragraph with the answer"),
     ("page-excerpt-fallback", page_excerpt_survives_a_dead_embedder, True,
