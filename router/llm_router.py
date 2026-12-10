@@ -4566,7 +4566,12 @@ class Handler(BaseHTTPRequestHandler):
             # A page read is admitted whole and compacted to the paragraphs that
             # answer the question: doing it at admission means the ledger, the
             # verifier and the prompt all see the same text.
-            pages = compact_pages(body.get("messages") or [], ask_of(question))
+            admission_q = ""
+            for _m in reversed(body.get("messages") or []):
+                if isinstance(_m, dict) and _m.get("role") == "user":
+                    admission_q = ask_of(_m.get("content") or "")
+                    break
+            pages = compact_pages(body.get("messages") or [], admission_q)
             if pages:
                 log("page excerpt: %d read page(s) reduced to %d chars"
                     % (pages, PAGE_EXCERPT_CHARS))
