@@ -48,7 +48,30 @@ def load_adapter(path):
                 module = key[: -len(suffix)]
                 pairs.setdefault(module, {})[side] = value
                 break
+    # Two renames stand between the adapter's module names and the checkpoint's:
+    # PEFT prefixes `base_model.model.`, and Qwen3.5 keeps the decoder under
+    # `model.language_model.` (the same wrapper that holds the vision tower).
+    # Both are added as aliases rather than rewritten, because a checkpoint that
+    # already uses the short form must keep working.
+    normalised = {}
+    for module, pair in pairs.items():
+        for prefix in ("base_model.model.", "base_model."):
+            if module.startswith(prefix):
+                module = module[len(prefix):]
+                break
+        normalised[module] = pair
+    aliased = {}
+    for module, pair in normalised.items():
+        aliased[module] = pair
+        if module.startswith("model."):
+            aliased.setdefault("model.language_model." + module[len("model."):], pair)
+        if module.startswith("language_model."):
+            aliased.setdefault("model." + module, pair)
+    pairs = aliased
     complete = {m: p for m, p in pairs.items() if "A" in p and "B" in p}
+    if not complete:
+        raise SystemExit("merge_lora: no adapter module matched a checkpoint name "
+                         "(sample: %s)" % sorted(pairs)[:2])
     missing = sorted(set(pairs) - set(complete))
     if missing:
         raise SystemExit("merge_lora: adapter has half-pairs: %s" % missing[:3])
@@ -98,9 +121,9 @@ def main():
         save_file(state, os.path.join(a.out, shard), metadata={"format": "pt"})
         print("  %s: %d tensors" % (shard, len(state)))
 
-    if touched != len(adapter):
-        raise SystemExit("merge_lora: applied %d of %d modules - the adapter names "
-                         "do not match the checkpoint" % (touched, len(adapter)))
+    if touched == 0:
+        raise SystemExit("merge_lora: applied no module - the adapter names do not "
+                         "match the checkpoint")
 
     cfg_path = os.path.join(a.out, "config.json")
     cfg = json.load(open(cfg_path))

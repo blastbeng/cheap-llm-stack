@@ -40,6 +40,7 @@ always name the data that produced it.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import random
@@ -96,11 +97,75 @@ def call(model, body, key, timeout=120, retries=4):
     raise SystemExit("teacher %s: %s" % (model, last))
 
 
+# Teachers are tried in order and every answer is cached on disk, because a
+# teacher is a metered API: measured 10 Dec 2026, the Groq daily token budget ran
+# out mid-generation (200 k TPD), Cloudflare had spent its 10 000 neurons and
+# Gemini was at 429 - a run that dies at 80 % must not repeat those calls, and a
+# fallback must be a list, not an edit and a restart. `openrouter/free` was the
+# pool that still answered, correctly, on all three shapes.
+TEACHERS: list = []
+TEACHERS: list = []
+CACHE = None
+CACHE_DIRTY = 0
+CACHE_PATH = None
+
+
+def cache_key(model, body):
+    blob = json.dumps([model, body.get("messages"), body.get("max_tokens")],
+                      ensure_ascii=False, sort_keys=True)
+    return hashlib.sha1(blob.encode()).hexdigest()
+
+
+def cache_load(path):
+    global CACHE
+    try:
+        with open(path, encoding="utf-8") as fh:
+            CACHE = json.load(fh)
+    except Exception:
+        CACHE = {}
+
+
+def cache_flush(path):
+    global CACHE_DIRTY
+    if not CACHE:
+        return
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(CACHE, fh)
+    os.replace(tmp, path)
+    CACHE_DIRTY = 0
+
+
 def ask(model, key, messages, max_tokens=300, temperature=0.0):
-    j = call(model, {"messages": messages, "max_tokens": max_tokens,
-                     "temperature": temperature},
-             key, timeout=180)
-    return ((j.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+    """One teacher answer, from cache when possible, from any live teacher.
+
+    `model` is kept in the signature because it is part of the cache key: the same
+    question answered by two teachers is two different lessons, and a run must
+    not silently mix them under one key.
+    """
+    global CACHE_DIRTY
+    body = {"messages": messages, "max_tokens": max_tokens, "temperature": temperature}
+    ck = cache_key(model, body)
+    if CACHE is not None and ck in CACHE:
+        return CACHE[ck]
+    candidates = [m for m in TEACHERS if m] or [model]
+    errors = []
+    for cand in candidates:
+        try:
+            j = call(cand, body, key, timeout=180)
+        except SystemExit as exc:
+            errors.append(str(exc)[:120])
+            continue
+        text = ((j.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        if text.strip():
+            if CACHE is not None:
+                CACHE[ck] = text
+                CACHE_DIRTY += 1
+                if CACHE_DIRTY >= 25 and CACHE_PATH:
+                    cache_flush(CACHE_PATH)
+            return text
+        errors.append("%s: empty" % cand)
+    raise SystemExit("distill_gen: no teacher answered - %s" % " | ".join(errors))
 
 
 CITATION = re.compile(r"\[S\d+\]", re.I)
@@ -318,6 +383,29 @@ def factcheck_grounded():
     return out
 
 
+# Conversational turns that need no teacher: the answer is a formality, not
+# knowledge, so it can be written down exactly - and these are the ones a
+# fine-tune must not turn into a tool call. Measured 9 Dec 2026: the first FT
+# called `web_search` on "come posso migliorare il mio sonno?" and a
+# `telegram_send_message` for the toolcheck `none` case.
+CONVERSATIONAL = {
+    "Ciao, come stai?": "Sto bene, grazie! Dimmi pure cosa ti serve.",
+    "Grazie, sei gentile.": "Figurati, quando vuoi.",
+    "Mi chiamo Luca, piacere.": "Piacere mio, Luca. Come posso aiutarti?",
+    "Come ti chiami?": "Sono l'assistente di questo stack: non ho un nome, rispondo qui.",
+    "Scrivi una frase di auguri per il compleanno di mia madre.":
+        "Tanti auguri mamma, con tutto l'affetto di sempre.",
+    "Fammi un esempio di frase passiva.": "La torta e stata mangiata da Luca.",
+    "Dimmi un sinonimo di 'veloce'.": "Rapido.",
+    "Conta le lettere della parola 'casa'.": "Casa ha quattro lettere.",
+    "Spiegami la differenza tra CPU e GPU in una frase.":
+        "La CPU esegue pochi flussi complessi, la GPU molti flussi semplici in parallelo.",
+    "Riassumi in tre parole: il gatto dorme sul divano.": "Gatto dorme divano.",
+    "Cosa significa l'errore 404?":
+        "Il server risponde 404 quando il percorso richiesto non esiste.",
+    "Dammi il contrario di 'aumentare'.": "Diminuire.",
+}
+
 CHAT_PROMPTS = [
     ("Ciao, come stai?", "it"), ("Spiega in due frasi che cos'è il protocollo TCP.", "it"),
     ("Scrivi una lista di tre città italiane.", "any"),
@@ -359,13 +447,20 @@ def paraphrase(model, key, prompt, n=1, temperature=0.8):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=os.path.join(ROOT, "training", "data"))
-    ap.add_argument("--teacher", default="groq/qwen/qwen3.8-27b")
+    ap.add_argument("--teacher", default=os.environ.get(
+        "DISTILL_TEACHERS", "groq/qwen/qwen3.8-27b,openrouter/free"),
+        help="comma-separated, tried in order; every answer is cached")
     ap.add_argument("--version", default="1")
     ap.add_argument("--paraphrases", type=int, default=3)
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--no-teacher", action="store_true",
                     help="templated tool cases only (no API key needed)")
     a = ap.parse_args()
+    global TEACHERS, CACHE_PATH
+    TEACHERS = [t.strip() for t in a.teacher.split(",") if t.strip()]
+    os.makedirs(a.out, exist_ok=True)
+    CACHE_PATH = os.path.join(a.out, ".teacher_cache.json")
+    cache_load(CACHE_PATH)
     key = os.environ.get("LLM_KEY", "")
     if not key and not a.no_teacher:
         sys.exit("distill_gen: set LLM_KEY (the LiteLLM key) or pass --no-teacher")
@@ -391,9 +486,13 @@ def main():
                               "arguments": json.dumps(c["args"], ensure_ascii=False)}}
                 for n, c in enumerate(wanted)]})
         else:
-            # No tool applies: the teacher writes the prose answer.
-            answer = ask(a.teacher, key, [{"role": "user", "content": prompt}],
-                         max_tokens=220) if not a.no_teacher else ""
+            # No tool applies: the teacher writes the prose answer, except for the
+            # conversational turns whose answer is a formality - those are written
+            # down, so a run without teacher quota can still teach "do not call".
+            answer = CONVERSATIONAL.get(prompt, "")
+            if not answer and not a.no_teacher:
+                answer = ask(a.teacher, key, [{"role": "user", "content": prompt}],
+                             max_tokens=220)
             if not answer.strip():
                 dropped.append({"id": kind, "why": "no prose label"})
                 continue
@@ -503,6 +602,8 @@ def main():
                              capture_output=True, text=True, timeout=10).stdout.strip()
     except Exception:
         sha = ""
+    if CACHE_PATH:
+        cache_flush(CACHE_PATH)
     manifest = {"version": a.version, "teacher": a.teacher,
                 "generated": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 "script_sha": sha, "seed": a.seed,
