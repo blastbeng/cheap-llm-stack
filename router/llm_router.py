@@ -4577,6 +4577,8 @@ class Handler(BaseHTTPRequestHandler):
                 if isinstance(_m, dict) and _m.get("role") == "user":
                     admission_q = ask_of(_m.get("content") or "")
                     break
+            _dbg = [(m.get("role"), m.get("tool_call_id"), len(m.get("content") or "") if isinstance(m.get("content"), str) else type(m.get("content")).__name__, [c.get("function", {}).get("name") for c in (m.get("tool_calls") or [])]) for m in (body.get("messages") or [])]
+            log("DEBUG admission: %r" % (_dbg,))
             pages = compact_pages(body.get("messages") or [], admission_q)
             if pages:
                 log("page excerpt: %d read page(s) reduced to %d chars"
