@@ -1390,7 +1390,19 @@ def evidence_drops_marketplace_listings():
     return [i["id"] for i in kept] == ["S2"]
 
 
+def evidence_for_a_selection_comes_from_the_page():
+    """A snippet that points at a marketplace is a product title, not evidence."""
+    items = [{"id": "S1", "kind": "search", "source": "https://www.amazon.it/dp/X",
+              "text": "Compra Nuovo Smartwatch Uomo Salute AMOLED Nero su Amazon"},
+             {"id": "S2", "kind": "page", "source": "https://cardilog.app/b",
+              "text": "Omron HeartGuide e Withings ScanWatch misurano la pressione."}]
+    kept, _ = R.compact_items(items, "quale smartwatch misura la pressione?", keep=5)
+    return [i["id"] for i in kept] == ["S2"]
+
+
 CASES = [
+    ("evidence-page-only", evidence_for_a_selection_comes_from_the_page, True,
+     "page over snippet"),
     ("evidence-no-shop", evidence_drops_marketplace_listings, True, "no Amazon titles"),
     ("web-read-english", web_read_prefers_the_english_list, True, "brands over junk"),
     ("evidence-names-kept", evidence_keeps_the_line_that_names_things, True,

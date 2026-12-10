@@ -844,6 +844,12 @@ def compact_items(items: list[dict], question: str, keep: int = 0) -> tuple[list
     losing the line that carries the answer to save a second is the wrong trade.
     """
     keep = keep or SYNTH_EVIDENCE
+    # A selection question that has a page read answers from the page: a search
+    # snippet is a pointer, and a pointer to a marketplace listing is a product title
+    # the 4B repeats verbatim (three runs of the selection case, 10 Dec 2026).
+    if POLICY.is_selection(question) and any(it.get("kind") == "page" for it in items):
+        items = [it for it in items if it.get("kind") == "page"
+                 or str(it.get("text", "")).startswith(("calculation result", "fits:"))]
     direct = [i for i, item in enumerate(items) if not is_marketplace(item.get("source"))]
     if direct and len(direct) < len(items):
         items = [items[i] for i in direct]
