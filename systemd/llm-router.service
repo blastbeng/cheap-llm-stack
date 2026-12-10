@@ -127,6 +127,12 @@ Environment=ROUTER_VERIFY_REPAIR=1
 # cannot do the job is a trap for whoever enables it next; `scripts/nlicheck.py`
 # and `nli_cases.json` stay, so a future candidate has a bar to clear before it
 # earns a unit of its own.
+# The web answer chain: expansion for selection questions, the page excerpt budget and
+# the reader cap. Defaults live here so a restart does not silently change behaviour.
+Environment=ROUTER_QUERY_EXPAND=1
+Environment=ROUTER_EXPAND_TIMEOUT=25
+Environment=ROUTER_PAGE_EXCERPT_CHARS=2500
+Environment=ROUTER_READ_RESULT_MAX_CHARS=40000
 Environment=ROUTER_VERIFY_JUDGE=1
 Environment=ROUTER_VERIFY_JUDGE_MODEL=tool
 Environment=ROUTER_VERIFY_JUDGE_MIN=0.5

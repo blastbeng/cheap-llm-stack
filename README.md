@@ -640,6 +640,10 @@ Everything is an environment variable on `llm-router.service` (defaults in
 | `ROUTER_MAX_QUERY_CHARS` | `4000` | selector's working budget for the question (marked cut) |
 | `ROUTER_TOOL_FORCE` | `1` | policy picks the tool for single-intent requests |
 | `ROUTER_METATOOLS` | `1` | drive `find_tool`/`run_tool` from the router |
+| `ROUTER_QUERY_EXPAND` | `1` | for a "quale/il miglior X" question the router has the tool tier write an Italian and an English query and runs both searches itself (12-15 s, replaces the model's own 24 s tool turn) |
+| `ROUTER_EXPAND_TIMEOUT` | `25` | seconds the expansion may take before the turn falls back to the model's own tool call |
+| `ROUTER_PAGE_EXCERPT_CHARS` | `2500` | characters of a read page that reach the prompt, chosen heading-first then by word overlap; a page that never mentions the brands the search named gets one second page |
+| `ROUTER_READ_RESULT_MAX_CHARS` | `40000` | cap for a reader reply in the request (a page is the payload, a search hit is a pointer at 1500) |
 | `ROUTER_META_ARGS_MODEL` | `rag` | model that compiles the tool arguments |
 | `ROUTER_CALL_GUARD` | `1` | validate/remap/drop names the client cannot execute |
 | `ROUTER_AGENT` | `1` | deterministic research/image plans (router emits the calls) |
@@ -875,9 +879,48 @@ not to offer a tool surface to a prompt the text already answers.
   on the next request, so the worst case is one cold load, not a dead board.
   Measured 6 Dec 2026 with a hog pinned at `oom_score_adj=1000`: earlyoom killed the
   hog at the threshold and SSH and all four core models stayed up.
+- `webcheck.py` — the web answer chain (expansion, second hop, excerpt, follow-up) and
+  its negative case; needs `MCP_GATEWAY_AUTH_TOKEN`.
 - `benchmark.sh` — llama-bench for every model, plus end-to-end and embedding latency.
 - Logs: `journalctl -u llm-router -u llama-swap -f`.
 - `--prune-models` deletes GGUFs that are not part of the stack.
+
+---
+
+## Web answers: the chain the router drives
+
+A question that needs the web is not left to the model. Each step is deterministic and
+exists because the previous one failed on a real question (all measured 10 Dec 2026,
+Open WebUI `cheap/auto`):
+
+1. **A selection question is a web question** even without the word *cerca*:
+   `force_tool` knows "quale/il miglior X", "sul mercato", "conviene comprare".
+   Without it the same question searched on one run and answered in prose - i.e. with a
+   refusal - on the next.
+2. **Two queries, one Italian and one English.** The Italian result list is affiliate
+   prose that names six no-name models; the English one names the products that
+   actually exist. The tool tier writes both in 12-15 s and the router emits the
+   searches itself, which also removes the model's 24 s tool turn
+   (`ROUTER_QUERY_EXPAND`, `ROUTER_EXPAND_TIMEOUT`).
+3. **The page is read by the router**, never by the model: one hop, no loops, never a
+   search engine's own result page. The reader is asked for the whole article
+   (`ROUTER_READ_RESULT_MAX_CHARS`) because a guide puts its products at character
+   39 000.
+4. **The prompt gets the part that answers**, not the article: headings first (a guide
+   names its products in them), then the paragraphs that share words with the question
+   (`ROUTER_PAGE_EXCERPT_CHARS`). A page that never mentions the brands the search
+   named is the wrong page: one second candidate, never three.
+5. **The ledger prefers the newest reply** and always keeps the line with the most
+   product names; marketplace listings are dropped (a title is not a source), and the
+   note lists the product names the evidence repeats, because the 4B hedges with
+   *"il contesto non elenca i nomi"* when the names are not in front of it.
+6. **A follow-up that names something new searches again** instead of answering from
+   the old ledger: *"So che esiste un Huawei che lo fa"* must not be met with
+   *"il contesto non menziona un Huawei"*.
+
+The battery for this chain is `scripts/webcheck.py` (needs `MCP_GATEWAY_AUTH_TOKEN`):
+`--only selection`, `followup`, `fact`, `no-tool`. `no-tool` is the negative case: a
+definition must reach the model without touching the web.
 
 ---
 
