@@ -259,12 +259,19 @@ def brand_queries(msgs: list, question: str) -> list[str]:
     index, name, content = last_tool(msgs)
     if index < 0 or not any(name.endswith(s) for s in SEARCH_TOOLS):
         return []
+    # A result list is full of names that are not products: the publisher appears in
+    # the URL ("aranzulla.it") and the author after "di" ("a cura di Salvatore
+    # Aranzulla"). The first run asked the web about "salvatore smartwatch" and got
+    # lucky; a brand filter is cheaper than luck.
+    urls = " ".join(URL_RE.findall(content or "")).lower()
     counts: dict[str, int] = {}
     for found in POLICY.proper_names(content or ""):
         low = found.lower().strip(".,;:!?\"'")
         if len(low) < 3 or low in GENERIC or low == "smartwatch":
             continue
         if low in (question or "").lower():
+            continue
+        if low in urls or re.search(r"\bdi\s+" + re.escape(low) + r"\b", content or "", re.I):
             continue
         counts[low] = counts.get(low, 0) + 1
     if not counts:

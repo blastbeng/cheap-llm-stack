@@ -1291,6 +1291,15 @@ def web_fanout_on_snippet_brands():
     return (len(qs) == 2 and "huawei" in qs[0] and "smartwatch" in qs[0])
 
 
+def web_fanout_skips_publishers_and_authors():
+    """The first run asked the web about "salvatore smartwatch"."""
+    snips = ("1. Guida https://www.aranzulla.it/guida\n"
+             "a cura di Salvatore Aranzulla. Modelli: Huawei e altri.")
+    qs = WR.brand_queries(_web_msgs(snips),
+                          "quale smartwatch nel 2026 misura la pressione?")
+    return qs == ["huawei smartwatch 2026 misura la pressione"]
+
+
 def web_fanout_happens_once():
     """After the fan-out there are two searches: no third round."""
     one = _web_msgs()
@@ -1316,6 +1325,8 @@ def web_read_picks_the_richest_result_list():
 CASES = [
     ("web-fanout-brands", web_fanout_on_snippet_brands, True, "brand-led queries"),
     ("web-fanout-once", web_fanout_happens_once, True, "one round"),
+    ("web-fanout-no-publisher", web_fanout_skips_publishers_and_authors, True,
+     "not the author, not the site"),
     ("web-read-richest", web_read_picks_the_richest_result_list, True, "most products"),
     ("evidence-newest-wins", evidence_prefers_the_newest_reply, True,
      "fresh search over the old page"),
