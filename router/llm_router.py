@@ -5829,6 +5829,15 @@ class Handler(BaseHTTPRequestHandler):
                 lang = POLICY.language(asked) if asked else ""
             except Exception:
                 lang = ""
+            # The records speak the user's language; the plan's own question is
+            # internal and can be English ("dryers under 55 cm"), which is how an
+            # Italian answer got an English header (measured 10 Dec 2026).
+            try:
+                if POLICY.italian_score(ledger or "") >= 3 \
+                        and POLICY.italian_score(asked or "") < 3:
+                    lang = "it"
+            except Exception:
+                pass
             cleaned = ledger_fallback(
                 ledger, lang or POLICY.language_guess(
                     "%s\n%s" % (asked or "", ledger or "")))
