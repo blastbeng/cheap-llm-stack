@@ -5505,7 +5505,7 @@ class Handler(BaseHTTPRequestHandler):
             extra["X-Verify"] = refused
         if ledger:
             data, extra = self._guard_ledger(
-                data, raw, ledger, path, question or getattr(self, "_asked", ""))
+                data, raw, ledger, path, getattr(self, "_asked", "") or question)
         elif verify_items is not None:
             data = self._best_sample(data, raw, path, verify_items)
             trace["evidence"] = len(verify_items)
