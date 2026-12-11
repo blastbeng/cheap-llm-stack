@@ -281,7 +281,9 @@ def grounding_note(items: list[dict], question: str = "") -> str:
     # dryers case).
     import policy as POLICY
     anchor = named_anchor(items) if POLICY.is_selection(question) else []
-    line = ("Names the evidence repeats (list them when the question asks which): %s\n\n"
+    line = ("Names the evidence repeats (list them when the question asks which): %s\n"
+            "List the products the evidence has: never open with 'the context does not "
+            "list' while the names are right there.\n\n"
             % ", ".join(anchor)) if anchor else ""
     return (
         "AVAILABLE EVIDENCE (the only trustworthy material for this answer):\n"
