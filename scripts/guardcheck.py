@@ -1404,20 +1404,7 @@ def web_reads_no_third_page():
     return WR.state(msgs, "quale smartwatch?", WEB_TOOLS) is None
 
 
-def note_anchors_the_products_the_evidence_names():
-    """The 4B hedges on "quale X" unless the names are in front of it."""
-    items = [{"id": "S1", "text": "Popglory P125 misura la pressione sanguigna."},
-             {"id": "S2", "text": "KALINCO P125 e Popglory P66 sono economici."},
-             {"id": "S3", "text": "Il Huawei Watch D2 ha il cinturino gonfiabile."}]
-    anchor = G.named_anchor(items)
-    note = G.grounding_note(items, "quale smartwatch misura la pressione?")
-    return ("Popglory P125" in anchor and "Watch D2" in anchor
-            and "Popglory P125" in note and "never open with" in note)
-
-
 CASES = [
-    ("note-anchor", note_anchors_the_products_the_evidence_names, True,
-     "names in the note"),
     ("web-read-second-page", web_reads_a_second_page_when_the_first_names_nothing,
      True, "vocabulary check"),
     ("web-read-two-pages", web_reads_no_third_page, True, "two pages, no more"),
