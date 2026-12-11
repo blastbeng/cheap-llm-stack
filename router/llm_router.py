@@ -822,6 +822,11 @@ def refusal_fallback(language: str = "") -> str:
 # answer repeated it instead of naming a watch (measured 10 Dec 2026).
 MARKETPLACES = ("amazon.", "ebay.", "aliexpress.", "temu.", "wish.com", "subito.it")
 
+# A decision the plan already made is never dropped by ranking. The dash matters: the
+# plan's line arrives as "- fits: AEG TR8BGH38YA ..." and a bare startswith("fits:")
+# missed it, which is how a finished plan got reported with another product.
+PLAN_LINE = re.compile(r"^\s*[-•*]?\s*(calculation result|fits:)")
+
 
 def is_marketplace(source: str) -> bool:
     low = (source or "").lower()
@@ -849,7 +854,7 @@ def compact_items(items: list[dict], question: str, keep: int = 0) -> tuple[list
     # the 4B repeats verbatim (three runs of the selection case, 10 Dec 2026).
     if POLICY.is_selection(question) and any(it.get("kind") == "page" for it in items):
         items = [it for it in items if it.get("kind") == "page"
-                 or str(it.get("text", "")).startswith(("calculation result", "fits:"))]
+                 or PLAN_LINE.match(str(it.get("text", "")))]
     direct = [i for i, item in enumerate(items) if not is_marketplace(item.get("source"))]
     if direct and len(direct) < len(items):
         items = [items[i] for i in direct]
@@ -860,7 +865,7 @@ def compact_items(items: list[dict], question: str, keep: int = 0) -> tuple[list
     # seven Popglory snippets and dropped the Huawei ones the new search had just
     # found (measured 10 Dec 2026).
     pinned = [i for i, item in enumerate(items)
-              if str(item.get("text", "")).startswith(("calculation result", "fits:"))
+              if PLAN_LINE.match(str(item.get("text", "")))
               or item.get("newest")]
     # Always keep the single line that names the most things: on "quale smartwatch"
     # the ranking kept eight lines of guide prose and dropped the one with the models,
