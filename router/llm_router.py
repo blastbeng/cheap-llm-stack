@@ -4884,8 +4884,11 @@ class Handler(BaseHTTPRequestHandler):
                     # The plan hands over a ledger, not a sentence: the model
                     # writes the answer from the data, in the question's language.
                     if step.get("items"):
+                        # The plan's own question is internal and may be English; the
+                        # user's words are what the answer must be written in.
                         return self._synth_ledger(
-                            step["items"], question, client_stream, t0,
+                            step["items"], agent_plan.question or question,
+                            client_stream, t0,
                             "%s-%s" % (agent_plan.mode, step.get("why") or "final"),
                             shape=step.get("shape") or agent_plan.mode)
                     return self._emit_text("agent", "%s-%s" % (
