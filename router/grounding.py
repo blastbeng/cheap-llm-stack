@@ -291,8 +291,6 @@ def grounding_note(items: list[dict], question: str = "") -> str:
         "end with the citation of the evidence it comes from, for example [S2]. Do "
         "not use your own knowledge: if a datum is not in the evidence, write that "
         "it is unavailable. Never invent figures: report only the ones present. "
-        "If the evidence names models, products or places, list them: never open "
-        "with 'the context does not list' while the names are right there. "
         "Answer in the user's language."
     ) % (evidence_block(items), line)
 
