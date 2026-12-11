@@ -274,8 +274,13 @@ def named_anchor(items: list[dict], limit: int = 8) -> list[str]:
     return [spelling[low] for low in repeated[:limit]]
 
 
-def grounding_note(items: list[dict]) -> str:
-    anchor = named_anchor(items)
+def grounding_note(items: list[dict], question: str = "") -> str:
+    # Only a "which X" question needs the anchor: on a plan that has already decided
+    # ("fits: AEG ...") telling the model to list the repeated names made it list the
+    # only repeated one and drop the fitting product (measured 10 Dec 2026, the
+    # dryers case).
+    import policy as POLICY
+    anchor = named_anchor(items) if POLICY.is_selection(question) else []
     line = ("Names the evidence repeats (list them when the question asks which): %s\n\n"
             % ", ".join(anchor)) if anchor else ""
     return (

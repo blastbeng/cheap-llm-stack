@@ -1410,7 +1410,7 @@ def note_anchors_the_products_the_evidence_names():
              {"id": "S2", "text": "KALINCO P125 e Popglory P66 sono economici."},
              {"id": "S3", "text": "Il Huawei Watch D2 ha il cinturino gonfiabile."}]
     anchor = G.named_anchor(items)
-    note = G.grounding_note(items)
+    note = G.grounding_note(items, "quale smartwatch misura la pressione?")
     return ("Popglory P125" in anchor and "Watch D2" in anchor
             and "Popglory P125" in note and "never open with" in note)
 

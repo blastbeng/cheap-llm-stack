@@ -6068,7 +6068,7 @@ class Handler(BaseHTTPRequestHandler):
         body = {
             "model": model,
             "messages": [
-                {"role": "system", "content": G.grounding_note(items)},
+                {"role": "system", "content": G.grounding_note(items, question)},
                 {"role": "user", "content": question or "Answer using only the evidence."},
                 {"role": "assistant", "content": answer},
                 {"role": "user", "content": G.repair_note(unsupported, items)},
