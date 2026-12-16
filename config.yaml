@@ -3,8 +3,8 @@
 #
 # Design rules (measured, see README):
 #   * two text tiers, not five. Since 9 Dec 2026 the stack is a pipeline of two
-#     small models plus a resident embedder (9.4 GB committed, measured with all
-#     three warm: chat 2.52 + tool 5.50 + embedding 1.39, 60 MB swap):
+#     small models plus a resident embedder (9.5 GB committed, measured with all
+#     three warm: chat 2.49 + tool 5.61 + embedding 1.36, 42 MB swap, 16 Dec 2026):
 #       tool   Qwen3.5-4B Q4_0 + MTP  3.0 tok/s  calls, synthesis, reasoning, judge
 #       chat   Qwen3.5-2B Q4_0        7.1 tok/s  chitchat, one-liners, rewrite
 #       vision LFM3-VL-2B            on demand  images / OCR (shares `heavy` with chat)
@@ -77,6 +77,19 @@ macros:
   # does not suffer (measured 6.67 tok/s at -t 8 vs 6.29 at -t 2).
   vis_args: --threads 8 --threads-batch 8 --parallel 1
   kv_args: --cache-type-k q8_0 --cache-type-v q8_0
+  # The prompt cache is bounded (1 GiB) on every tier. llama-server defaults to
+  # 8192 MiB, and on a hybrid model that cache is filled by context checkpoints
+  # of ~55 MiB each (upstream: ggml-org/llama.cpp#31392, maintainer answer of
+  # 5 Dec 2026, "2 checkpoints per turn, 55.5 MiB each for Qwen3.5-4B, capped by
+  # --ctx-checkpoints ... count against --cache-ram"). Measured on the board,
+  # 16 Dec 2026: the 4B's committed set (RSS+swap) reached 8.1 GB - 4.7 GB
+  # resident plus 3.4 GB in zram, MemAvailable 1.7 GB, the healthcheck's own
+  # "swap 99 % used" warning - against 5.5 GB documented on 9 Dec, and it grew
+  # ~110 MiB (two checkpoints) per completed turn, never giving it back. 1 GiB
+  # still holds ~18 checkpoints, i.e. a whole conversation, and costs nothing on
+  # a short turn; the alternative (the 8 GiB default) is what pushed the tool
+  # tier's KV into zram and made the next text turn pay 375 MB of swap-in.
+  cache_args: --cache-ram 1024
 
 routing:
   router:
@@ -156,6 +169,7 @@ models:
       ${thr_args}
       --ctx-size 4096 --batch-size 1024 --ubatch-size 512
       ${kv_args}
+      ${cache_args}
       --embedding --pooling last
       --alias embedding-model
       --load-mode mmap+mlock
@@ -195,6 +209,7 @@ models:
       --host 127.0.0.1 --port ${PORT}
       --threads 8 --threads-batch 8 --parallel 1
       --ctx-size 8192 ${kv_args}
+      ${cache_args}
       ${gen_args}
       --alias chat
       --load-mode mmap
@@ -234,6 +249,7 @@ models:
       --host 127.0.0.1 --port ${PORT}
       --threads 2 --threads-batch 8 --parallel 1
       --ctx-size 16384 --batch-size 1024 --ubatch-size 256 ${kv_args}
+      ${cache_args}
       ${gen_args}
       --spec-type draft-mtp --spec-draft-n-max 2
       --alias tool
@@ -263,6 +279,7 @@ models:
       --host 127.0.0.1 --port ${PORT}
       ${vis_args}
       --ctx-size 6144 ${kv_args}
+      ${cache_args}
       ${gen_args}
       --reasoning on --reasoning-budget 32
       --alias vision

@@ -123,6 +123,22 @@ def parse(text: str) -> tuple[dict, dict]:
     return models, groups
 
 
+def model_block(text: str, model: str) -> str:
+    """The raw text of one `models:` entry, from its id to the next id."""
+    start = re.search(r"^  %s:\s*$" % re.escape(model), text, re.M)
+    assert start, "config.yaml has no model %r" % model
+    rest = text[start.end():]
+    end = re.search(r"^  \S+:\s*$", rest, re.M)
+    return rest[:end.start()] if end else rest
+
+
+def expand_macros(block: str, text: str) -> str:
+    """Replace ${name} with the macros: entry that defines it."""
+    macros = dict(re.findall(r"^  ([a-z_]+):\s+(\S[^\n]*)$", text, re.M))
+    return re.sub(r"\$\{([a-z_]+)\}",
+                  lambda m: macros.get(m.group(1), m.group(0)), block)
+
+
 def group_of(groups: dict, model: str) -> str | None:
     for gid, cfg in groups.items():
         if model in cfg["members"]:
@@ -272,6 +288,37 @@ def cases(models: dict, groups: dict):
             "config design rules do not carry the %s GB committed figure the README "
             "documents" % figures[0])
 
+    def prompt_cache_is_bounded():
+        # llama-server's prompt cache defaults to 8192 MiB and, on a hybrid
+        # model, it is filled by context checkpoints of ~55 MiB each that count
+        # against it (upstream: ggml-org/llama.cpp#31392, maintainer answer of
+        # 5 Dec 2026). Measured on the board, 16 Dec 2026: the 4B tier's
+        # committed set (RSS+swap) reached 8.1 GB - 4.7 GB resident and 3.4 GB
+        # in zram, MemAvailable 1.7 GB, the healthcheck's "swap 99 % used"
+        # warning - against the 5.5 GB documented on 9 Dec, growing ~110 MiB
+        # (two checkpoints) per completed turn and never releasing it. One
+        # unbounded cache per tier is also one per *process*: every model in
+        # this file may ask for 8 GiB on a board that has 12. The fix lives in
+        # one macro, so the check is that the macro stays a bound and that no
+        # model command quietly drops the reference to it.
+        with open(CONFIG, encoding="utf-8") as fh:
+            text = fh.read()
+        macro = re.search(r"^  cache_args:\s*--cache-ram\s+(-?\d+)\s*$", text, re.M)
+        assert macro, ("config.yaml has no `cache_args: --cache-ram N` macro: "
+                       "every tier would run with the 8192 MiB default")
+        value = int(macro.group(1))
+        assert 0 < value <= 2048, (
+            "cache_args bounds the prompt cache at %d MiB; it must be a bound "
+            "(1..2048), not the 8 GiB default and not -1" % value)
+        for model in models:
+            cmd = expand_macros(model_block(text, model), text)
+            found = re.search(r"--cache-ram\s+(-?\d+)", cmd)
+            assert found, (
+                "model %r runs without --cache-ram: its prompt cache would be "
+                "the 8192 MiB default" % model)
+            assert 0 < int(found.group(1)) <= 2048, (
+                "model %r bounds its prompt cache at %s MiB" % (model, found.group(1)))
+
     return [
         ("model_in_at_most_one_group", no_duplicate_membership, ""),
         ("resident_models_are_persistent", resident_models_are_persistent, ""),
@@ -280,6 +327,7 @@ def cases(models: dict, groups: dict):
         ("embedding_group_is_persistent", core_is_persistent_and_not_swapping, ""),
         ("installer_downloads_what_config_names", installer_downloads_what_config_names, ""),
         ("warm_list_names_served_models", warm_list_names_served_models, ""),
+        ("prompt_cache_is_bounded", prompt_cache_is_bounded, ""),
         ("deep_tier_stays_off", unit_does_not_load_a_tier_that_cannot_fit, ""),
         ("documented_resident_set_is_committed",
          documented_resident_set_is_committed, ""),

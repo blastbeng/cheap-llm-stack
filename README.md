@@ -50,11 +50,11 @@ curl/agents─┘    │  · dynamic tool surface (top-k schemas)       │
               (core, persistent)  (core, persistent) (heavy: they swap) ─┘
 ```
 
-`core` is `embedding-model` + `tool`, `swap: false`, `persistent: true`: 6.9 GB
+`core` is `embedding-model` + `tool`, `swap: false`, `persistent: true`: 7.0 GB
 committed, warm at every request, and no eviction to pay for with a microSD read.
 `heavy` is `chat` + `vision` with `swap: true`, so an image turn evicts the 2B and
-never the 4B. With all three warm the board measures 9.4 GB RSS, 60 MB of swap and
-~1 GB of page cache (9 Dec 2026); that is the ceiling this hardware has, and every
+never the 4B. With all three warm the board measures 9.5 GB RSS, 42 MB of swap and
+5.8 GB of reclaimable page cache (16 Dec 2026); that is the ceiling this hardware has, and every
 additional resident model is a swap story waiting to happen.
 
 ---
@@ -86,10 +86,12 @@ every rebuild, because a build that drops the flag starts, answers and looks
 correct — just 30-40 % slower, which no other check would notice.
 
 Resident set: `embedding-model` + `tool` are the `core` group (persistent, never
-evicted, ~6.9 GB committed); `chat` shares the `heavy` group with `vision` and
+evicted, ~7.0 GB committed); `chat` shares the `heavy` group with `vision` and
 `swap: true`, so a rare image turn evicts the 2B instead of pushing the board over
-12 GB. Measured 9 Dec 2026 with all three warm: **9.4 GB RSS** (2.52 + 5.50 +
-1.39), 60 MB of swap, ~1 GB of page cache left, 57 C. That is the whole budget,
+12 GB. Measured 16 Dec 2026 with all three warm: **9.5 GB RSS** (2.49 + 5.61 +
+1.36), 42 MB of swap, 5.8 GB of page cache, 47 C. The same stack committed
+12.1 GB - 4.2 GB of it in zram - while the prompt cache was unbounded; the
+`cache_args` macro in `config.yaml` is what bounded it. That is the whole budget,
 and it is why there are two text tiers and not five.
 
 Every id answers to exactly one name: the router advertises **`auto`** and
@@ -679,7 +681,7 @@ upstream (off by default: bodies carry user text).
 ## Measured performance
 
 Board: Orange Pi Zero 3W, kernel 6.18, llama.cpp 1.1.0 (`-fa on`, KV `q8_0`,
-`--parallel 1`). Effective bandwidth ~16 GB/s.
+`--parallel 1`, `--cache-ram 1024`). Effective bandwidth ~16 GB/s.
 
 | workload | route | result | latency |
 |---|---|---|---|
@@ -694,7 +696,7 @@ Board: Orange Pi Zero 3W, kernel 6.18, llama.cpp 1.1.0 (`-fa on`, KV `q8_0`,
 | research plan (fixtures) | `agent` | 4-8 hops, constraints respected, Telegram sent | instant (no model) |
 | general question | `assistant` | correct, cited-less | 4-10 s |
 | image + OCR | `vision` | on demand | seconds after load |
-| resident set | — | **9.4 GB RSS** (2.52 chat + 5.50 tool + 1.39 embedding), 60 MB swap | — |
+| resident set | — | **9.5 GB RSS** (2.49 chat + 5.61 tool + 1.36 embedding), 42 MB swap | — |
 
 Full 9-case tool battery: `telegram`, `web`, `mem`, `vec`, `wx`, `multi`, `none`,
 `synth`, `synthweb`. The 7-case grounded battery is `gs-grounded`, `gap`,
