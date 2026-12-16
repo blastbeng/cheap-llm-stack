@@ -688,6 +688,97 @@ def window_limited_target_is_measured():
     return extract < target and honest is None
 
 
+def a_cold_tier_waits_for_the_load_it_started():
+    """A count that starts a load must outlive that load, not abort inside it.
+
+    Measured on the board, 16 Dec 2026, on the first image turn of a session:
+    llama-swap logged `POST /upstream/vision/tokenize 499 26.8 s` — the router's
+    flat 10 s timeout closed a connection that its own call had started a 26 s
+    load for (load 17:47:28 -> `model loaded` 17:47:54) — so `tokenizer_cap`
+    returned None and the body was fitted by the 3.5-chars-per-token estimate on
+    exactly the turn the window count exists for. The same call on the loaded
+    tier answered `200`, 28 tokens, in 1.1 ms. The load is paid either way (the
+    turn needs the tier), so the count waits for it: `upstream_ready` reads
+    llama-swap's own `/running` and only a tier that is not up gets the longer
+    bound.
+    """
+    raw = json.dumps({"model": "auto", "max_tokens": 64, "messages": [
+        {"role": "user",
+         "content": ("Fattura elettronica del 03/12/2026, fornitore Energia "
+                     "Verde Srl, totale documento 118,75 euro. ") * 400}]}).encode()
+    body = json.loads(raw)
+    est = R.BUDGET.estimate(body)
+    target = R.BUDGET.target_for(body, R.BUDGET.CTX["vision"], "vision")
+    assert est > target, (est, target)      # the paste is genuinely too big
+    waited, real = [], R.upstream_json
+
+    def fake(path, payload=None, timeout=120.0):
+        if path == "/running":
+            return {"running": [{"model": "vision", "state": "starting"}]}
+        if path.endswith("/tokenize"):
+            waited.append(timeout)
+            if timeout <= 10:               # the load it started is still running
+                raise TimeoutError("timed out")
+            return {"tokens": [0] * int(est * 1.240)}
+        raise AssertionError(path)
+
+    R.upstream_json = fake
+    try:
+        cold = R.tokenizer_cap(raw, "vision")
+    finally:
+        R.upstream_json = real
+    return (waited == [R.TOKENIZE_COLD_TIMEOUT] and cold is not None
+            and cold < target)
+
+
+def a_loaded_tier_keeps_the_short_timeout():
+    """The long bound belongs to a cold tier only: a loaded one that does not
+    answer in 10 s is broken, and waiting 90 s for it would cost the turn.
+
+    An upstream that cannot be read at all (`/running` raising, or answering a
+    shape this router does not know) is not cold either — the same rule as the
+    verifier's: a measurement that cannot run must cost the measurement, never
+    the answer.
+    """
+    seen, real = [], R.upstream_json
+
+    def ready(path, payload=None, timeout=120.0):
+        if path == "/running":
+            return {"running": [{"model": "vision", "state": "ready"}]}
+        seen.append(timeout)
+        raise TimeoutError("timed out")
+
+    def unreadable(path, payload=None, timeout=120.0):
+        if path == "/running":
+            raise OSError("connection refused")
+        seen.append(timeout)
+        raise TimeoutError("timed out")
+
+    def unknown_shape(path, payload=None, timeout=120.0):
+        if path == "/running":
+            return {"data": []}             # not llama-swap's /running
+        seen.append(timeout)
+        raise TimeoutError("timed out")
+
+    R.upstream_json = ready
+    try:
+        warm = R.token_count("vision", "x")
+    finally:
+        R.upstream_json = real
+    R.upstream_json = unreadable
+    try:
+        blind = R.token_count("vision", "x")
+    finally:
+        R.upstream_json = real
+    R.upstream_json = unknown_shape
+    try:
+        odd = R.token_count("vision", "x")
+    finally:
+        R.upstream_json = real
+    return (warm is None and blind is None and odd is None
+            and seen == [R.TOKENIZE_TIMEOUT] * 3)
+
+
 def tool_choice_required_is_actionable():
     """`tool_choice: required` means a call, and the router has to name it.
 
@@ -1870,6 +1961,14 @@ CASES = [
     ("budget-window-tokenizer",
      window_limited_target_is_measured,
      True, "extract/deep/vision are counted; chat/tool/rag keep the estimate"),
+
+    # --- ...and the count waits for the load it starts, only when it is cold ---
+    ("budget-cold-tier-waits",
+     a_cold_tier_waits_for_the_load_it_started,
+     True, "a cold vision tier is counted after its load, not before it"),
+    ("budget-warm-tier-timeout",
+     a_loaded_tier_keeps_the_short_timeout,
+     True, "a loaded/unreadable tier keeps the 10 s bound"),
 
     # --- a ledger answer may not read its specs out of the URL slug ---------
     # Measured on the board, 7 Dec 2026: the header was right and every product

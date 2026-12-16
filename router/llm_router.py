@@ -1384,13 +1384,56 @@ def upstream_ok(path: str = "/health", timeout: float = 5.0) -> bool:
         return False
 
 
+# How long the count may wait on llama-swap's tokenizer. Ten seconds is right
+# for a model that is already loaded (it answers in milliseconds) and wrong for
+# one that is not, because llama-swap loads a tier on *any* request it proxies,
+# `/upstream/<id>/tokenize` included: the call that was supposed to measure the
+# body aborts while the load it just started is still running. Measured on the
+# board, 16 Dec 2026, on the first image turn of a session: the router logged
+# `POST /upstream/vision/tokenize 499 26.8 s` — client closed, i.e. this timeout
+# — while the load it had triggered ran 17:47:28 -> 17:47:54 (26 s), so the fit
+# fell back to the 3.5-chars-per-token estimate on exactly the turn the window
+# count exists for. The same call once the tier was up answered `200`, 28
+# tokens, in 1.1 ms. The load is paid either way (the turn needs the tier), so
+# waiting for it costs the client nothing and buys the measurement back.
+TOKENIZE_TIMEOUT = float(os.environ.get("ROUTER_TOKENIZE_TIMEOUT", "10"))
+TOKENIZE_COLD_TIMEOUT = float(os.environ.get("ROUTER_TOKENIZE_COLD_TIMEOUT", "90"))
+
+
+def upstream_ready(model: str) -> bool | None:
+    """Is `model` loaded in llama-swap right now? None when it cannot be read.
+
+    llama-swap's `/running` is local, answers in under a millisecond and is the
+    only way to tell a tier that will count a body in 1 ms from one that will
+    spend the next half minute reading it off the microSD. Unknown (an upstream
+    that cannot be read at all) is not cold: waiting 90 s on a broken upstream
+    would be worse than today's behaviour.
+    """
+    try:
+        out = upstream_json("/running", timeout=3.0)
+    except Exception:
+        return None
+    running = out.get("running")
+    if not isinstance(running, list):
+        return None                     # not the shape we know: do not guess
+    for item in running:
+        if isinstance(item, dict) and item.get("model") == model:
+            return str(item.get("state") or "").strip().lower() == "ready"
+    return False
+
+
 def token_count(model: str, text: str) -> int | None:
     """llama.cpp's own count for one text, None when it cannot be had. Cheap on
     a resident model (milliseconds), and it is the only number that settles a
     boundary case — the estimator in budget.py is a 3.5-chars-per-token guess."""
+    timeout = TOKENIZE_TIMEOUT
+    if upstream_ready(model) is False:
+        timeout = TOKENIZE_COLD_TIMEOUT
+        log("tokenize: %s is cold, the count waits up to %.0fs for its load"
+            % (model, timeout))
     try:
         out = upstream_json("/upstream/%s/tokenize" % model,
-                            {"content": text}, timeout=10)
+                            {"content": text}, timeout=timeout)
         return len(out.get("tokens") or []) or None
     except Exception:
         return None
