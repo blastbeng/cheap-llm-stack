@@ -219,28 +219,34 @@ fetch() { # repo remote_file local_file
         "${HF_BASE}/${repo}/resolve/main/${remote}" -o "${out}"
 }
 
-# Six models plus one mmproj, nothing else: the whole pipeline is small.
-# The list is also the prune whitelist (--prune-models), together with
-# SPARE_MODELS below. Moon-Beam (5.0 GB) and Nemotron-Bolt (5.8 GB) were
-# removed on 30 Nov 2026: a single 7.5B text model could not answer facts
-# without inventing them, and it was 5x slower than the 1.2B specialists.
+# The five files config.yaml names, and nothing else: the whole pipeline is two
+# text tiers, one VLM and one embedder. This list is the *download* list; the
+# prune whitelist is read back from config.yaml (see `config_models`), because
+# the 9 Dec 2026 two-tier rewrite changed the ids and left this array describing
+# the five-model stack it replaced - so `--prune-models` would have deleted both
+# live text tiers (`Qwen3.5-2B-Q4_0.gguf`, `Qwen3.5-4B-Q4_0.gguf`) as "not part
+# of the stack". Verified against Hugging Face, 16 Dec 2026: the two Qwen3.5
+# files are the unsloth repacks (the GGUF's own `general.repo_url`), served with
+# these exact names; `Qwen/*-GGUF` answers 401 (gated).
 REQUIRED_MODELS=(
-    "Qwen3-Embedding-0.6B-Q8_0.gguf"       # embedding-model    (routing + RAG, always on)
-    "LFM3-1.7B-QAD-Q4_0.gguf"              # chat               (fast tier: chitchat / one-liners)
-    "LFM2-1.2B-Tool-Q4_0.gguf"             # tool               (emits tool calls, 14 tok/s)
-    "Qwen3-1.7B-Q4_K_M.gguf"               # rag                (grounded synthesis, 7.3 tok/s)
-    "Qwen3-4B-Instruct-2507-Q4_K_M.gguf"   # deep               (opt-in precision, 3.4 tok/s)
-    "LFM2-350M-Extract-Q4_0.gguf"          # extract            (JSON from text, 42 tok/s)
-    "LFM3-VL-2B-QAD-Q4_0.gguf"             # vision             (images / OCR)
+    "Qwen3-Embedding-0.6B-Q8_0.gguf"       # embedding-model  (routing + RAG, always on)
+    "Qwen3.5-2B-Q4_0.gguf"                 # chat             (chitchat / one-liners, 7.1 tok/s)
+    "Qwen3.5-4B-Q4_0.gguf"                 # tool             (calls + synthesis + judge, 3.0 tok/s, MTP)
+    "LFM3-VL-2B-QAD-Q4_0.gguf"             # vision           (images / OCR, on demand)
     "mmproj-LFM3-VL-2B-Q8_0.gguf"          # vision projector
 )
 
-# Kept if present, never downloaded: the documented long-context alternative
-# (README, "Re-evaluation, 28 Nov 2026"). 1.2 GiB, and --prune-models must not
-# delete the one bench file the docs tell you to reach for.
-SPARE_MODELS=(
-    "Qwen3.5-2B-Q4_0.gguf"                 # 32k turns; not wired into config.yaml
-)
+# `--prune-models` keeps every GGUF that config.yaml names, so a model this
+# installer does not know about is still safe: the config is the source of
+# truth, and an unparsable config aborts the prune instead of emptying the dir.
+config_models() {
+    local path="${STACK_DIR}/config.yaml" name
+    [ -s "${path}" ] || path="${SRC_DIR}/config.yaml"
+    [ -s "${path}" ] || return 1
+    sed -n '/^models:[[:space:]]*$/,/^[^[:space:]]/p' "${path}" \
+        | grep -oE '\$\{models_dir\}/[^[:space:]]+\.gguf' \
+        | sed 's#.*/##' | sort -u
+}
 
 if [ "${SKIP_MODELS}" = 0 ]; then
     log "Downloading models into ${MODELS_DIR} (long step, resumes if interrupted)..."
@@ -248,28 +254,14 @@ if [ "${SKIP_MODELS}" = 0 ]; then
     # mandatory: always-on embedding model (Qwen3-Embedding-0.6B, 1024 dims)
     fetch "Qwen/Qwen3-Embedding-0.6B-GGUF" "Qwen3-Embedding-0.6B-Q8_0.gguf"
 
-    # fast tier: greetings, one-liners, short translations. LFM3-1.7B decodes at
-    # ~10 tok/s with 1.8x the prefill of the retired 8B MoE and 1 GB of weights, so
-    # it is the whole fast tier.
-    fetch "LiquidAI/LFM3-1.7B-GGUF" "LFM3-1.7B-QAD-Q4_0.gguf"
+    # fast tier: greetings, one-liners, rewrites. Qwen3.5-2B Q4_0 decodes at
+    # 7.1 tok/s here; the 4B below answers everything that needs judgement.
+    fetch "unsloth/Qwen3.5-2B-GGUF" "Qwen3.5-2B-Q4_0.gguf"
 
-    # the two halves of the agent loop, both 1.2B/Q4_0 (664 MB, 14 tok/s):
-    #   Tool  emits one native tool call, non-thinking, greedy;
-    #   RAG   answers only from the context it is given (the [S#] evidence pack).
-    # The router switches between them per turn, by route; no model has a second
-    # id in llama-swap.
-    fetch "LiquidAI/LFM2-1.2B-Tool-GGUF" "LFM2-1.2B-Tool-Q4_0.gguf"
-    # synthesis: Qwen3-1.7B with thinking disabled. LFM2-1.2B-RAG was faster
-    # (14 tok/s) but on the grounded battery it mis-bound entities and refused
-    # arithmetic; see README, "Synthesis".
-    fetch "Qwen/Qwen3-1.7B-GGUF" "Qwen3-1.7B-Q4_K_M.gguf"
-    # opt-in `deep` tier, loaded on demand only.
-    fetch "bartowski/Qwen_Qwen3-4B-Instruct-2507-GGUF" "Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
-
-    # 350M extraction specialist: schema-shaped JSON from a short text at 42 tok/s,
-    # on demand (0.21 GB). Arithmetic is not a model here — the 350M Math model
-    # garbles Italian, so numbers belong to a tool.
-    fetch "LiquidAI/LFM2-350M-Extract-GGUF" "LFM2-350M-Extract-Q4_0.gguf"
+    # the brain: tool calls, synthesis from the [S#] ledger, the verifier's
+    # judge, JSON extraction. Its own multi-token-prediction head drafts
+    # (--spec-type draft-mtp, 86-90 % acceptance, 2.5 -> 3.0 tok/s).
+    fetch "unsloth/Qwen3.5-4B-GGUF" "Qwen3.5-4B-Q4_0.gguf"
 
     # single vision model: descriptions, OCR, tables. Same transcript as Qwen3-VL-2B
     # in 24 s vs 113 s, at 1.25 GB instead of 2.4 GB.
@@ -279,14 +271,28 @@ else
     log "Skipping model downloads (--skip-models)"
 fi
 
+# A tier whose file is missing starts, answers nothing and is only noticed hours
+# later: check the list against the directory once, here.
+missing_models=()
+for want in "${REQUIRED_MODELS[@]}"; do
+    [ -s "${MODELS_DIR}/${want}" ] || missing_models+=("${want}")
+done
+if [ "${#missing_models[@]}" -gt 0 ]; then
+    die "missing model file(s) in ${MODELS_DIR}: ${missing_models[*]}"
+fi
+
 # Remove GGUFs that are not part of this stack (old tiers, benchmark candidates).
 # Off by default: run it explicitly with --prune-models.
 if [ "${PRUNE_MODELS}" = 1 ]; then
+    keep_list="$(config_models || true)"
+    if [ -z "${keep_list}" ]; then
+        die "refusing to prune: config.yaml names no model files"
+    fi
     log "Pruning models that are not in use..."
     for f in "${MODELS_DIR}"/*.gguf; do
         [ -e "${f}" ] || continue
         keep=0
-        for want in "${REQUIRED_MODELS[@]}" "${SPARE_MODELS[@]}"; do
+        for want in ${keep_list}; do
             [ "$(basename "${f}")" = "${want}" ] && keep=1
         done
         if [ "${keep}" = 0 ]; then

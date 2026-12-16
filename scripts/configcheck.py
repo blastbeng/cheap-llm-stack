@@ -46,6 +46,9 @@ CONFIG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "config.
 UNIT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "systemd",
                     "llm-router.service")
 README = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "README.md")
+INSTALL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "install.sh")
+ROUTER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "router",
+                      "llm_router.py")
 
 
 def _strip_comment(line: str) -> str:
@@ -190,6 +193,39 @@ def cases(models: dict, groups: dict):
         assert groups[gid]["persistent"], "the embedding model's group must be persistent"
         assert not groups[gid]["swap"], "the embedding model's group must keep all members loaded"
 
+    def installer_downloads_what_config_names():
+        # The 9 Dec 2026 two-tier rewrite changed the ids in config.yaml and left
+        # install.sh describing the five-model stack it replaced: a fresh install
+        # would download six files the config never opens, and `--prune-models`
+        # would have deleted both live text tiers. The installer's list is a
+        # second copy of the same truth, so it is compared here instead of
+        # trusted (the prune whitelist itself is read back from config.yaml).
+        with open(CONFIG, encoding="utf-8") as fh:
+            wanted = set(re.findall(r"\$\{models_dir\}/(\S+\.gguf)", fh.read()))
+        with open(INSTALL, encoding="utf-8") as fh:
+            block = re.search(r"^REQUIRED_MODELS=\((.*?)^\)",
+                              fh.read(), re.S | re.M)
+        assert block, "install.sh has no REQUIRED_MODELS array"
+        listed = set(re.findall(r'"([^"]+\.gguf)"', block.group(1)))
+        assert wanted, "config.yaml names no .gguf file"
+        assert listed == wanted, (
+            "install.sh downloads %r but config.yaml opens %r"
+            % (sorted(listed - wanted), sorted(wanted - listed)))
+
+    def warm_list_names_served_models():
+        # The warm loop's entries are llama-swap ids: a route name there is a 404
+        # at every restart. Measured on the board, 16 Dec 2026, after the 9 Dec
+        # rewrite: `warn: warm rag failed after 0.0s: HTTP Error 404`, twice per
+        # boot, for a tier that had not existed for a week.
+        with open(ROUTER, encoding="utf-8") as fh:
+            found = re.search(r"^WARM_MODELS = \(([^)]*)\)", fh.read(), re.M)
+        assert found, "llm_router.py has no WARM_MODELS tuple"
+        warm = re.findall(r'"([^"]+)"', found.group(1))
+        assert warm, "WARM_MODELS is empty"
+        unknown = [m for m in warm if m not in models]
+        assert not unknown, (
+            "WARM_MODELS names %r, which config.yaml does not serve" % unknown)
+
     def unit_does_not_load_a_tier_that_cannot_fit():
         # Measured on the board, 7 Dec 2026: with the 16k windows the resident
         # core set is 8.6 GB committed and the 4B `deep` tier reached 3.6 GB.
@@ -242,6 +278,8 @@ def cases(models: dict, groups: dict):
         ("persistent_members_never_ttl_out", persistent_members_never_ttl_out, ""),
         ("chat_and_vision_swap_each_other", heavy_tiers_share_a_swapping_group, ""),
         ("embedding_group_is_persistent", core_is_persistent_and_not_swapping, ""),
+        ("installer_downloads_what_config_names", installer_downloads_what_config_names, ""),
+        ("warm_list_names_served_models", warm_list_names_served_models, ""),
         ("deep_tier_stays_off", unit_does_not_load_a_tier_that_cannot_fit, ""),
         ("documented_resident_set_is_committed",
          documented_resident_set_is_committed, ""),

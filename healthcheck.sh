@@ -38,17 +38,50 @@ check "orchestrator /v1/models" "${SWAP}/v1/models"
 
 # Two lists on purpose. llama-swap knows the real model ids; `auto` exists only in
 # the router's answer, so requiring it against ${SWAP} would fail forever.
+#
+# The expected ids are read from config.yaml, which is the file llama-swap itself
+# loads: a second hardcoded list here is how this check went red for a week. The
+# 9 Dec 2026 two-tier rewrite dropped `rag`, `extract` and `deep` from the config
+# but not from this tuple, so `[FAIL] not configured: rag, extract, deep` was the
+# first line of every run - and the image probe failing right below it looked
+# like more of the same noise while every image turn was answering 500.
 echo "models (llama-swap)"
-curl -fsS --max-time 8 "${SWAP}/v1/models" 2>/dev/null | python3 -c '
-import json, sys
+STACK_CONFIG="$(cd "$(dirname "$0")" && pwd)/config.yaml"
+curl -fsS --max-time 8 "${SWAP}/v1/models" 2>/dev/null | STACK_CONFIG="${STACK_CONFIG}" python3 -c '
+import json, os, re, sys
+
+
+def configured(path):
+    """Ids under the top-level `models:` block, by indentation (no YAML dep)."""
+    ids, inside = [], False
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            if re.match(r"^models:\s*$", line):
+                inside = True
+                continue
+            if inside:
+                if re.match(r"^\S", line):
+                    break
+                found = re.match(r"^  ([A-Za-z0-9._-]+):\s*(#.*)?$", line)
+                if found:
+                    ids.append(found.group(1))
+    return ids
+
+
 try:
-    ids = [m["id"] for m in json.load(sys.stdin)["data"]]
-    for i in ids:
+    served = [m["id"] for m in json.load(sys.stdin)["data"]]
+    for i in served:
         print("  -", i)
-    missing = [m for m in ("embedding-model", "chat", "tool", "rag", "extract", "deep", "vision")
-               if m not in ids]
-    if missing:
-        print("  [FAIL] not configured:", ", ".join(missing)); sys.exit(1)
+    want = configured(os.environ["STACK_CONFIG"])
+    if not want:
+        print("  [FAIL] no model ids found in", os.environ["STACK_CONFIG"]); sys.exit(1)
+    missing = [m for m in want if m not in served]
+    extra = [m for m in served if m not in want]
+    if missing or extra:
+        print("  [FAIL] config.yaml and llama-swap disagree:"
+              + ((" missing " + ", ".join(missing)) if missing else "")
+              + ((" unconfigured " + ", ".join(extra)) if extra else ""))
+        sys.exit(1)
 except Exception as exc:
     print("  [FAIL] cannot list models:", exc); sys.exit(1)
 ' || fail=1

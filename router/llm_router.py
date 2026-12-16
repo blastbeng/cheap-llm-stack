@@ -1710,9 +1710,16 @@ WARM_ENABLED = os.environ.get("ROUTER_WARM", "1") == "1"
 # between restarts the loop costs one /proc scan and one HTTP GET.
 WARM_POLL_SEC = int(os.environ.get("ROUTER_WARM_POLL", "20"))
 # Order matters: the embedding model is what Prototypes.build is waiting for, and
-# `rag` is the slowest core load (1.28 GB of weights plus a 16 k KV cache), so it
+# the 4B is the slowest core load (2.7 GB of weights plus a 16 k KV cache), so it
 # goes last and never blocks the front door.
-WARM_MODELS = ("embedding-model", "chat", "tool", "rag", "extract")
+#
+# These are llama-swap *ids*, not routes: `rag` and `extract` are route names that
+# resolve to `tool`, and warming them asked for ids the config no longer serves.
+# Measured on the board, 16 Dec 2026: every router restart logged `warn: warm rag
+# failed after 0.0s: HTTP Error 404` and the same for `extract`, two permanent
+# false alarms left by the 9 Dec two-tier rewrite. `vision` is deliberately absent:
+# it shares `heavy` with `chat` and warming it would evict the 2B at boot.
+WARM_MODELS = ("embedding-model", "chat", "tool")
 # A cold model read from microSD is minutes; a warm one is seconds.
 WARM_TIMEOUT = float(os.environ.get("ROUTER_WARM_TIMEOUT", "900"))
 
@@ -2204,6 +2211,24 @@ def ask_of(question: str) -> str:
     tail = text[-ASK_CHARS:]
     paragraphs = [part.strip() for part in tail.split("\n\n") if part.strip()]
     return paragraphs[-1] if paragraphs else tail
+
+
+def admission_question(messages: list[dict]) -> str:
+    """`ask_of` the newest user turn, whatever shape its `content` has.
+
+    A turn that carries an image has `content` as a list of parts, not a string,
+    and `ask_of` reads `.strip()` off it. Measured on the board, 16 Dec 2026:
+    every image turn answered HTTP 500 `AttributeError: 'list' object has no
+    attribute 'strip'` from the admission hook, so the vision tier was never
+    reached — `auto` advertises `vision: true` and the only pictures that ever
+    arrived died in the router. `message_text` flattens the turn to its text
+    parts (the pixels are not the question), and a text turn comes back
+    byte-identical because it is the same single part.
+    """
+    for m in reversed(messages or []):
+        if isinstance(m, dict) and m.get("role") == "user":
+            return ask_of(message_text([m]))
+    return ""
 
 
 # The four closed-book frames. A 1.7B reads the first system turn and ignores a
@@ -4673,11 +4698,7 @@ class Handler(BaseHTTPRequestHandler):
             # A page read is admitted whole and compacted to the paragraphs that
             # answer the question: doing it at admission means the ledger, the
             # verifier and the prompt all see the same text.
-            admission_q = ""
-            for _m in reversed(body.get("messages") or []):
-                if isinstance(_m, dict) and _m.get("role") == "user":
-                    admission_q = ask_of(_m.get("content") or "")
-                    break
+            admission_q = admission_question(body.get("messages") or [])
             pages = compact_pages(body.get("messages") or [], admission_q)
             if pages:
                 log("page excerpt: %d read page(s) reduced to %d chars"

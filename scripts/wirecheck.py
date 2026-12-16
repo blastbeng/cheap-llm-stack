@@ -974,6 +974,65 @@ def a_waiting_client_still_gets_the_whole_body():
     assert not conn.closed, "a waiting client's upstream was closed"
 
 
+@case
+def an_image_turn_reaches_the_vision_tier():
+    # Measured on the board, 16 Dec 2026: `POST /v1/chat/completions` with an
+    # `image_url` part answered 500 "the router could not answer this request"
+    # for every image turn — `AttributeError: 'list' object has no attribute
+    # 'strip'` at the admission hook, which read `ask_of()` off a multimodal
+    # `content` list — so `vision` was never reached even though `auto`
+    # advertises it, and the healthcheck's image probe went red for a week.
+    # `_post` is driven end to end here with the upstream stubbed out: the
+    # regression is in the admission block, before any model call.
+    import io
+
+    h = _bare_handler()
+    body = {"model": "auto", "max_tokens": 8, "messages": [
+        {"role": "user", "content": [
+            {"type": "text", "text": "che colore è questo pixel? " * 40},
+            {"type": "image_url",
+             "image_url": {"url": "data:image/png;base64,AAA"}}]}]}
+    raw = json.dumps(body).encode()
+    h.headers = {"Content-Length": str(len(raw)), "Content-Type": "application/json"}
+    h.rfile = io.BytesIO(raw)
+    sent = {}
+
+    def fake_forward(data, path, model, route, why, t, budget=None, allowed=None, **kw):
+        sent.update(model=model, route=route, why=why, body=json.loads(data))
+        return None
+
+    h._forward = fake_forward
+    try:
+        h._post()
+    except Exception as exc:  # noqa: BLE001 - the bug was exactly this
+        raise AssertionError("%s: %s" % (type(exc).__name__, exc))
+    assert sent, "the turn never reached the upstream"
+    assert sent["route"] == "vision", sent
+    assert sent["model"] == "vision", sent
+    # The picture is forwarded untouched: the router answered the question, it
+    # did not rewrite the turn.
+    parts = sent["body"]["messages"][0]["content"]
+    assert [p["type"] for p in parts] == ["text", "image_url"], parts
+
+
+@case
+def the_admission_question_is_the_text_of_a_multimodal_turn():
+    # The helper `_post` now uses: text parts are the ask, the image is not, and
+    # a plain text turn is unchanged byte for byte (the pasted-document rule).
+    turn = [{"role": "user", "content": [
+        {"type": "text", "text": "che colore è?"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}]}]
+    assert R.admission_question(turn) == "che colore è?"
+    text = [{"role": "user", "content": "spiega il protocollo TCP"}]
+    assert R.admission_question(text) == R.ask_of("spiega il protocollo TCP")
+    doc = "what can you do with a tool. " * 80
+    pasted = [{"role": "user", "content": [
+        {"type": "text",
+         "text": doc + "\n\nIn una frase: di che progetto parla il documento?"}]}]
+    assert "parla il documento" in R.admission_question(pasted)
+    assert R.admission_question([]) == ""
+
+
 def main() -> int:
     failed = 0
     for fn in CASES:
