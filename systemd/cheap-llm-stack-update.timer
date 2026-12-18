@@ -1,6 +1,6 @@
 [Unit]
-Description=cheap-llm-stack llama.cpp rebuild (weekly/monthly)
-Documentation=https://github.com/ggerganov/llama.cpp
+Description=cheap-llm-stack weekly runtime update (llama.cpp + llama-swap)
+Documentation=https://github.com/ggml-org/llama.cpp
 
 [Timer]
 # Weekly: every Sunday at 03:00.

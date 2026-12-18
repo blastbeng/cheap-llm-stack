@@ -1,6 +1,7 @@
 [Unit]
-Description=cheap-llm-stack llama.cpp rebuild (weekly/monthly)
+Description=cheap-llm-stack runtime update (llama.cpp + llama-swap)
 After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=oneshot
@@ -13,4 +14,4 @@ Nice=10
 User=root
 Group=root
 WorkingDirectory=/opt/cheap-llm-stack
-ExecStart=/opt/cheap-llm-stack/update-llama.cpp.sh
+ExecStart=/opt/cheap-llm-stack/update-runtime.sh

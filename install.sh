@@ -1,65 +1,75 @@
 #!/usr/bin/env bash
 #
-# install.sh - self-contained installer for cheap-llm-stack
+# install.sh - installer for cheap-llm-stack
 #              Orange Pi Zero 3W (Allwinner A733: 2x A76 + 6x A55, 12 GB, aarch64)
+#
+# The stack is deliberately small: one always-resident embedding model and one
+# on-demand LLM named "auto", both served by llama-swap on :10001.
 #
 # It does everything:
 #   1. installs build/runtime dependencies
 #   2. builds llama.cpp for this exact CPU (CPU-only: no CUDA/Vulkan/NPU)
 #   3. installs llama-swap (aarch64 release binary)
-#   4. downloads the GGUF models + vision projectors (resumable)
-#   5. installs config, the llm-router and the systemd units/timer
+#   4. downloads the two GGUF models (resumable)
+#   5. installs config, update-runtime.sh and the systemd units/timer
 #   6. installs early OOM protection (earlyoom; the kernel has no CONFIG_PSI)
 #   7. optionally applies OS-level tuning (see scripts/tune.sh)
+#   8. removes files and units belonging to the old router stack
 #
 # Usage (on the board, passwordless sudo):
 #   sudo ./install.sh                  # full install
 #   sudo ./install.sh --skip-models    # reinstall binaries/config only
 #   sudo ./install.sh --skip-build     # reuse the existing llama.cpp build
+#   sudo ./install.sh --skip-swap      # keep the installed llama-swap binary
 #   sudo ./install.sh --tune           # also apply sysctl/IO/CPU tuning
 #   sudo ./install.sh --prune-models   # delete GGUFs that are not part of the stack
+#   sudo ./install.sh --no-restart     # install files but do not restart services
 #   sudo ./install.sh --dry-run        # print actions, change nothing
+#   sudo ./install.sh --build-only     # only rebuild/install llama.cpp, then exit
 #
 # Environment overrides:
-#   LLAMA_CPP_TAG=v1.0.0  LLAMA_SWAP_VERSION=v275  STACK_DIR=/opt/cheap-llm-stack
-#
-# LLAMA_CPP_TAG names the exact ref to build (a tag or a 40-char sha) and is the
-# only way to force a rebuild of a specific revision. Leave it unset: an existing
-# build that starts is kept, whatever it is. The weekly updater moves this board
-# onto the tip of master, and `install.sh` for a config change must not quietly
-# rebuild v1.0.0 over it.
+#   LLAMA_CPP_TAG=v1.0.0  LLAMA_SWAP_VERSION=v284  STACK_DIR=/opt/cheap-llm-stack
 #
 set -euo pipefail
 
 STACK_DIR="${STACK_DIR:-/opt/cheap-llm-stack}"
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LLAMA_DIR="${STACK_DIR}/llama.cpp"
+LLAMA_BUILD_DIR="${STACK_DIR}/.llama-build"
 MODELS_DIR="${STACK_DIR}/models"
 BIN_DIR="${STACK_DIR}/bin"
+CPP_VERSION_FILE="${STACK_DIR}/.llama-cpp-version"
+SWAP_VERSION_FILE="${STACK_DIR}/.llama-swap-version"
 TAG_EXPLICIT=0
 if [ -n "${LLAMA_CPP_TAG:-}" ]; then
     TAG_EXPLICIT=1
 else
     LLAMA_CPP_TAG="v1.0.0"
 fi
-LLAMA_SWAP_VERSION="${LLAMA_SWAP_VERSION:-v275}"
+LLAMA_SWAP_VERSION="${LLAMA_SWAP_VERSION:-v284}"
 HF_BASE="https://huggingface.co"
 
 SKIP_BUILD=0
 SKIP_MODELS=0
+SKIP_SWAP=0
 SKIP_APT=0
 DO_TUNE=0
 DRY_RUN=0
 PRUNE_MODELS=0
+NO_RESTART=0
+BUILD_ONLY=0
 for arg in "$@"; do
     case "${arg}" in
         --skip-build)   SKIP_BUILD=1 ;;
         --skip-models)  SKIP_MODELS=1 ;;
+        --skip-swap)    SKIP_SWAP=1 ;;
         --no-apt)       SKIP_APT=1 ;;
         --tune)         DO_TUNE=1 ;;
         --prune-models) PRUNE_MODELS=1 ;;
+        --no-restart)   NO_RESTART=1 ;;
+        --build-only)   BUILD_ONLY=1 ;;
         --dry-run)      DRY_RUN=1 ;;
-        -h|--help)      sed -n '2,30p' "$0"; exit 0 ;;
+        -h|--help)      sed -n '2,32p' "$0"; exit 0 ;;
         *) echo "unknown option: ${arg}" >&2; exit 2 ;;
     esac
 done
@@ -74,26 +84,10 @@ run()  { if [ "${DRY_RUN}" = 1 ]; then printf '  + %s\n' "$*"; else "$@"; fi; }
 ARCH="$(uname -m)"
 [ "${ARCH}" = "aarch64" ] || warn "architecture is ${ARCH}; the tuning below assumes aarch64/A733"
 
-# Refuse to install on top of a half-built tree with unknown state
 run mkdir -p "${STACK_DIR}" "${BIN_DIR}" "${MODELS_DIR}"
 
 # ---------------------------------------------------------------------------
-# 1. Dependencies
-# ---------------------------------------------------------------------------
-if [ "${SKIP_APT}" = 1 ]; then
-    log "Skipping apt (--no-apt)"
-else
-log "Installing build and runtime dependencies..."
-export DEBIAN_FRONTEND=noninteractive
-run apt-get update -y
-run apt-get install -y --no-install-recommends \
-    git cmake build-essential ninja-build pkg-config libgomp1 \
-    ca-certificates curl wget tar xz-utils jq procps psmisc \
-    python3 sqlite3 libcurl4-openssl-dev
-fi
-
-# ---------------------------------------------------------------------------
-# 2. llama.cpp (CPU only — this SoC has no i8mm/SVE and no usable NPU)
+# 1. llama.cpp (CPU only — this SoC has no i8mm/SVE and no usable NPU)
 # ---------------------------------------------------------------------------
 # Measured on this board (llama-bench, LFM2-8B-A1B Q4_0, q8_0 KV, -fa on):
 #
@@ -104,8 +98,8 @@ fi
 # So: the explicit arch flag is kept (as fast as -mcpu=native and independent of
 # the toolchain's idea of "native"), and KleidiAI is *not* used — its int8
 # micro-kernels need i8mm to beat ggml's own repack, and A76 here has none.
-# ggml's runtime repack stays enabled: it is worth ~+24% prompt processing.
-LLAMA_BUILD_DIR="${STACK_DIR}/.llama-build"
+# ggml's runtime repack stays enabled: it covers Q4_0/Q8_0/K-quants and is worth
+# ~+30 % decode and ~2x prefill on this CPU.
 LLAMA_CMAKE_FLAGS=(
     -DCMAKE_BUILD_TYPE=Release
     -DGGML_OPENMP=ON
@@ -120,9 +114,7 @@ LLAMA_CMAKE_FLAGS=(
     -DLLAMA_BUILD_EXAMPLES=OFF
     -DLLAMA_BUILD_SERVER=ON
     # v1.0.0 links the tools against shared ggml/llama libraries and resolves
-    # them through RUNPATH, which defaults to the *build* directory. Pinning it
-    # to $ORIGIN makes the binaries run from ${BIN_DIR} with their libraries
-    # copied next to them, and keeps the copy portable.
+    # them through RUNPATH; pin it to $ORIGIN so the binaries run from ${BIN_DIR}.
     -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
     -DCMAKE_INSTALL_RPATH=\$ORIGIN
 )
@@ -132,10 +124,6 @@ build_llama() {
     log "Building llama.cpp ${tag} (CPU only, A76/A55: armv8.2-a+dotprod+fp16)..."
     run rm -rf "${LLAMA_DIR}"
     if [[ "${tag}" =~ ^[0-9a-fA-F]{40}$ ]]; then
-        # A commit sha, not a tag: `git clone --branch` cannot name one. The
-        # weekly updater pins a sha (the tip of master it read from ls-remote) so
-        # the build it verifies is the commit it tested, even if master moves
-        # during the 40 minutes it takes to compile here.
         run git clone --depth 1 \
             https://github.com/ggml-org/llama.cpp.git "${LLAMA_DIR}"
         run git -C "${LLAMA_DIR}" fetch --depth 1 origin "${tag}"
@@ -144,15 +132,11 @@ build_llama() {
         run git clone --depth 1 --branch "${tag}" \
             https://github.com/ggml-org/llama.cpp.git "${LLAMA_DIR}"
     fi
-    # Out-of-tree build: the clone stays pristine, and no leftover root-owned
-    # CMake cache can wedge a later rebuild.
     run rm -rf "${LLAMA_BUILD_DIR}"
     run mkdir -p "${LLAMA_BUILD_DIR}"
     run cmake -S "${LLAMA_DIR}" -B "${LLAMA_BUILD_DIR}" -G Ninja \
         "${LLAMA_CMAKE_FLAGS[@]}"
     run cmake --build "${LLAMA_BUILD_DIR}" --config Release -j"$(nproc)"
-    # The shared libraries are part of the install: without them the binaries
-    # die with "libllama-server-impl.so: cannot open shared object file".
     if compgen -G "${LLAMA_BUILD_DIR}/bin/*.so*" >/dev/null; then
         run sh -c "cp -a '${LLAMA_BUILD_DIR}/bin/'*.so* '${BIN_DIR}/'"
     fi
@@ -160,18 +144,32 @@ build_llama() {
     run install -m 0755 "${LLAMA_BUILD_DIR}/bin/llama-bench"  "${BIN_DIR}/llama-bench"
     [ -x "${LLAMA_BUILD_DIR}/bin/llama-cli" ] && \
         run install -m 0755 "${LLAMA_BUILD_DIR}/bin/llama-cli" "${BIN_DIR}/llama-cli"
-    run sh -c "echo '${tag}' > '${STACK_DIR}/.llama-cpp-version'"
+    run sh -c "echo '${tag}' > '${CPP_VERSION_FILE}'"
 }
 
+if [ "${BUILD_ONLY}" = 1 ]; then
+    build_llama "${LLAMA_CPP_TAG}"
+    exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# 2. Dependencies
+# ---------------------------------------------------------------------------
+if [ "${SKIP_APT}" = 1 ]; then
+    log "Skipping apt (--no-apt)"
+else
+    log "Installing build and runtime dependencies..."
+    export DEBIAN_FRONTEND=noninteractive
+    run apt-get update -y
+    run apt-get install -y --no-install-recommends \
+        git cmake build-essential ninja-build pkg-config libgomp1 \
+        ca-certificates curl tar xz-utils jq procps psmisc
+fi
+
 if [ "${SKIP_BUILD}" = 0 ]; then
-    installed_tag="$(cat "${STACK_DIR}/.llama-cpp-version" 2>/dev/null || echo none)"
-    # A binary that cannot start (missing shared library) is not an install.
+    installed_tag="$(cat "${CPP_VERSION_FILE}" 2>/dev/null || echo none)"
     server_ok=0
     "${BIN_DIR}/llama-server" --version >/dev/null 2>&1 && server_ok=1
-    # An explicit tag is a request for that revision. Without one, a binary that
-    # starts is good enough: this board follows master weekly, so the installed
-    # id is usually a sha and a comparison against the default tag would rebuild
-    # (i.e. downgrade) on every config-only install.
     if [ "${server_ok}" = 1 ] && { [ "${TAG_EXPLICIT}" = 0 ] || [ "${installed_tag}" = "${LLAMA_CPP_TAG}" ]; }; then
         log "llama.cpp ${installed_tag} already installed — skipping build"
     else
@@ -184,24 +182,31 @@ fi
 "${BIN_DIR}/llama-server" --version 2>&1 | head -1 || true
 
 # ---------------------------------------------------------------------------
-# 3. llama-swap (aarch64 static-ish binary)
+# 3. llama-swap (aarch64 release binary)
 # ---------------------------------------------------------------------------
-# llama-swap prints "version: v275 (e0274d5), ...": match the bare number so a
-# re-install does not re-download 43 MB every time.
-if [ ! -x "${BIN_DIR}/llama-swap" ] || [ "$("${BIN_DIR}/llama-swap" --version 2>/dev/null | grep -oE '[0-9]+' | head -1)" != "${LLAMA_SWAP_VERSION#v}" ]; then
-    log "Installing llama-swap ${LLAMA_SWAP_VERSION} (aarch64)..."
-    tmp="$(mktemp -d)"
-    url="https://github.com/mostlygeek/llama-swap/releases/download/${LLAMA_SWAP_VERSION}/llama-swap_${LLAMA_SWAP_VERSION#v}_linux_arm64.tar.gz"
-    if ! curl -fsSL "${url}" -o "${tmp}/ls.tgz"; then
-        rm -rf "${tmp}"
-        die "could not download llama-swap from ${url}"
-    fi
-    tar -xzf "${tmp}/ls.tgz" -C "${tmp}"
-    run install -m 0755 "$(find "${tmp}" -type f -name 'llama-swap*' ! -name '*.tgz' | head -1)" "${BIN_DIR}/llama-swap"
-    rm -rf "${tmp}"
-    "${BIN_DIR}/llama-swap" --version || true
+if [ "${SKIP_SWAP}" = 1 ]; then
+    [ -x "${BIN_DIR}/llama-swap" ] || die "--skip-swap given but ${BIN_DIR}/llama-swap is missing"
+    log "Skipping llama-swap install (--skip-swap)"
 else
-    log "llama-swap ${LLAMA_SWAP_VERSION} already installed"
+    have_swap="$("${BIN_DIR}/llama-swap" --version 2>/dev/null | grep -oE '[0-9]+' | head -1 || true)"
+    if [ ! -x "${BIN_DIR}/llama-swap" ] || [ "${have_swap}" != "${LLAMA_SWAP_VERSION#v}" ]; then
+        log "Installing llama-swap ${LLAMA_SWAP_VERSION} (aarch64)..."
+        tmp="$(mktemp -d)"
+        ver="${LLAMA_SWAP_VERSION#v}"
+        url="https://github.com/mostlygeek/llama-swap/releases/download/${LLAMA_SWAP_VERSION}/llama-swap_${ver}_linux_arm64.tar.gz"
+        if ! curl -fsSL "${url}" -o "${tmp}/ls.tgz"; then
+            rm -rf "${tmp}"
+            die "could not download llama-swap from ${url}"
+        fi
+        tar -xzf "${tmp}/ls.tgz" -C "${tmp}"
+        run install -m 0755 "$(find "${tmp}" -type f -name 'llama-swap*' ! -name '*.tgz' | head -1)" "${BIN_DIR}/llama-swap"
+        rm -rf "${tmp}"
+        run sh -c "echo '${LLAMA_SWAP_VERSION}' > '${SWAP_VERSION_FILE}'"
+        "${BIN_DIR}/llama-swap" --version || true
+    else
+        log "llama-swap ${LLAMA_SWAP_VERSION} already installed"
+        [ -s "${SWAP_VERSION_FILE}" ] || run sh -c "echo '${LLAMA_SWAP_VERSION}' > '${SWAP_VERSION_FILE}'"
+    fi
 fi
 
 # ---------------------------------------------------------------------------
@@ -219,26 +224,16 @@ fetch() { # repo remote_file local_file
         "${HF_BASE}/${repo}/resolve/main/${remote}" -o "${out}"
 }
 
-# The five files config.yaml names, and nothing else: the whole pipeline is two
-# text tiers, one VLM and one embedder. This list is the *download* list; the
-# prune whitelist is read back from config.yaml (see `config_models`), because
-# the 9 Dec 2026 two-tier rewrite changed the ids and left this array describing
-# the five-model stack it replaced - so `--prune-models` would have deleted both
-# live text tiers (`Qwen3.5-2B-Q4_0.gguf`, `Qwen3.5-4B-Q4_0.gguf`) as "not part
-# of the stack". Verified against Hugging Face, 16 Dec 2026: the two Qwen3.5
-# files are the unsloth repacks (the GGUF's own `general.repo_url`), served with
-# these exact names; `Qwen/*-GGUF` answers 401 (gated).
+# The two files config.yaml names, and nothing else.
+# auto: Moon-Beam-8B-A1B Q4_K_M (MIT, 8B total / ~1B active MoE, 4.94 GB).
+AUTO_MODEL_FILE="Moon-Beam-8B-A1B-Q4_K_M.gguf"
+AUTO_MODEL_REPO="tablinum/Moon-Beam-8B-A1B-GGUF"
+AUTO_MODEL_REMOTE="Moon-Beam-8B-A1B-Q4_K_M.gguf"
 REQUIRED_MODELS=(
-    "Qwen3-Embedding-0.6B-Q8_0.gguf"       # embedding-model  (routing + RAG, always on)
-    "Qwen3.5-2B-Q4_0.gguf"                 # chat             (chitchat / one-liners, 7.1 tok/s)
-    "Qwen3.5-4B-Q4_0.gguf"                 # tool             (calls + synthesis + judge, 3.0 tok/s, MTP)
-    "LFM3-VL-2B-QAD-Q4_0.gguf"             # vision           (images / OCR, on demand)
-    "mmproj-LFM3-VL-2B-Q8_0.gguf"          # vision projector
+    "Qwen3-Embedding-0.6B-Q8_0.gguf"       # embedding-model  (always resident, 1024 dims)
+    "${AUTO_MODEL_FILE}"                   # auto             (on demand, ttl 300)
 )
 
-# `--prune-models` keeps every GGUF that config.yaml names, so a model this
-# installer does not know about is still safe: the config is the source of
-# truth, and an unparsable config aborts the prune instead of emptying the dir.
 config_models() {
     local path="${STACK_DIR}/config.yaml" name
     [ -s "${path}" ] || path="${SRC_DIR}/config.yaml"
@@ -250,29 +245,12 @@ config_models() {
 
 if [ "${SKIP_MODELS}" = 0 ]; then
     log "Downloading models into ${MODELS_DIR} (long step, resumes if interrupted)..."
-
-    # mandatory: always-on embedding model (Qwen3-Embedding-0.6B, 1024 dims)
     fetch "Qwen/Qwen3-Embedding-0.6B-GGUF" "Qwen3-Embedding-0.6B-Q8_0.gguf"
-
-    # fast tier: greetings, one-liners, rewrites. Qwen3.5-2B Q4_0 decodes at
-    # 7.1 tok/s here; the 4B below answers everything that needs judgement.
-    fetch "unsloth/Qwen3.5-2B-GGUF" "Qwen3.5-2B-Q4_0.gguf"
-
-    # the brain: tool calls, synthesis from the [S#] ledger, the verifier's
-    # judge, JSON extraction. Its own multi-token-prediction head drafts
-    # (--spec-type draft-mtp, 86-90 % acceptance, 2.5 -> 3.0 tok/s).
-    fetch "unsloth/Qwen3.5-4B-GGUF" "Qwen3.5-4B-Q4_0.gguf"
-
-    # single vision model: descriptions, OCR, tables. Same transcript as Qwen3-VL-2B
-    # in 24 s vs 113 s, at 1.25 GB instead of 2.4 GB.
-    fetch "LiquidAI/LFM3-VL-2B-GGUF" "LFM3-VL-2B-QAD-Q4_0.gguf"
-    fetch "LiquidAI/LFM3-VL-2B-GGUF" "mmproj-LFM3-VL-2B-Q8_0.gguf"
+    fetch "${AUTO_MODEL_REPO}" "${AUTO_MODEL_REMOTE}" "${AUTO_MODEL_FILE}"
 else
     log "Skipping model downloads (--skip-models)"
 fi
 
-# A tier whose file is missing starts, answers nothing and is only noticed hours
-# later: check the list against the directory once, here.
 missing_models=()
 for want in "${REQUIRED_MODELS[@]}"; do
     [ -s "${MODELS_DIR}/${want}" ] || missing_models+=("${want}")
@@ -281,8 +259,6 @@ if [ "${#missing_models[@]}" -gt 0 ]; then
     die "missing model file(s) in ${MODELS_DIR}: ${missing_models[*]}"
 fi
 
-# Remove GGUFs that are not part of this stack (old tiers, benchmark candidates).
-# Off by default: run it explicitly with --prune-models.
 if [ "${PRUNE_MODELS}" = 1 ]; then
     keep_list="$(config_models || true)"
     if [ -z "${keep_list}" ]; then
@@ -303,13 +279,10 @@ if [ "${PRUNE_MODELS}" = 1 ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 5. Config, router, systemd
+# 5. Config, scripts, systemd; remove the old router stack
 # ---------------------------------------------------------------------------
-log "Deploying configuration, router and systemd units..."
+log "Deploying configuration and systemd units..."
 
-# place <mode> <src> <dst> — install src at dst, but tolerate running straight
-# from the installed tree (SRC_DIR == STACK_DIR), where src and dst are the same
-# inode and `install` would abort with "are the same file".
 place() {
     local mode="$1" src="$2" dst="$3"
     if [ "$(readlink -f "${src}")" = "$(readlink -f "${dst}" 2>/dev/null)" ]; then
@@ -318,22 +291,38 @@ place() {
     run install -m "${mode}" "${src}" "${dst}"
 }
 
-run install -d -m 0755 "${STACK_DIR}/router" "${STACK_DIR}/scripts"
+# Old stack units and files: idempotent removal so a board upgraded in place
+# converges to the same tree as a fresh install.
+systemctl disable --now llm-router.service 2>/dev/null || true
+systemctl disable --now llama-swap-update.timer llama-swap-update.service 2>/dev/null || true
+run rm -f /etc/systemd/system/llm-router.service \
+           /etc/systemd/system/llama-swap-update.service \
+           /etc/systemd/system/llama-swap-update.timer
+run rm -rf "${STACK_DIR}/router" "${STACK_DIR}/training"
+run rm -f "${STACK_DIR}/onnx_sidecar.py" \
+           "${STACK_DIR}/benchmark.sh" \
+           "${STACK_DIR}/healthcheck.sh" \
+           "${STACK_DIR}/update-llama.cpp.sh"
+# scripts/: keep only the two files this stack owns, drop every old test/helper.
+for f in "${STACK_DIR}"/scripts/*; do
+    [ -e "${f}" ] || continue
+    case "$(basename "${f}")" in
+        tune.sh|warm-embedding.sh) ;;
+        *) run rm -f "${f}" ;;
+    esac
+done
+
+run install -d -m 0755 "${STACK_DIR}/scripts"
 place 0644 "${SRC_DIR}/config.yaml"             "${STACK_DIR}/config.yaml"
-place 0755 "${SRC_DIR}/router/llm_router.py"    "${STACK_DIR}/router/llm_router.py"
+place 0755 "${SRC_DIR}/install.sh"              "${STACK_DIR}/install.sh"
+place 0755 "${SRC_DIR}/update-runtime.sh"       "${STACK_DIR}/update-runtime.sh"
 place 0755 "${SRC_DIR}/scripts/tune.sh"         "${STACK_DIR}/scripts/tune.sh"
-place 0755 "${SRC_DIR}/scripts/toolcheck.py"    "${STACK_DIR}/scripts/toolcheck.py"
-place 0755 "${SRC_DIR}/scripts/guardcheck.py"   "${STACK_DIR}/scripts/guardcheck.py"
-place 0755 "${SRC_DIR}/scripts/configcheck.py"  "${STACK_DIR}/scripts/configcheck.py"
-place 0755 "${SRC_DIR}/update-llama.cpp.sh"     "${STACK_DIR}/update-llama.cpp.sh"
-place 0755 "${SRC_DIR}/benchmark.sh"            "${STACK_DIR}/benchmark.sh"
-place 0755 "${SRC_DIR}/healthcheck.sh"          "${STACK_DIR}/healthcheck.sh"
+place 0755 "${SRC_DIR}/scripts/warm-embedding.sh" "${STACK_DIR}/scripts/warm-embedding.sh"
 place 0644 "${SRC_DIR}/README.md"               "${STACK_DIR}/README.md"
 
-run install -m 0755 "${SRC_DIR}/systemd/llama-swap.service"        /etc/systemd/system/llama-swap.service
-run install -m 0755 "${SRC_DIR}/systemd/llm-router.service"       /etc/systemd/system/llm-router.service
-run install -m 0755 "${SRC_DIR}/systemd/llama-swap-update.service" /etc/systemd/system/llama-swap-update.service
-run install -m 0755 "${SRC_DIR}/systemd/llama-swap-update.timer"   /etc/systemd/system/llama-swap-update.timer
+run install -m 0755 "${SRC_DIR}/systemd/llama-swap.service"             /etc/systemd/system/llama-swap.service
+run install -m 0755 "${SRC_DIR}/systemd/cheap-llm-stack-update.service" /etc/systemd/system/cheap-llm-stack-update.service
+run install -m 0755 "${SRC_DIR}/systemd/cheap-llm-stack-update.timer"   /etc/systemd/system/cheap-llm-stack-update.timer
 
 if [ "${DO_TUNE}" = 1 ]; then
     log "Applying OS-level tuning..."
@@ -345,25 +334,12 @@ fi
 # ---------------------------------------------------------------------------
 # 5b. Early OOM protection
 # ---------------------------------------------------------------------------
-# Kernel 6.6.98-vendor on this board is built without CONFIG_PSI (/proc/pressure
-# does not exist), so systemd-oomd cannot work: PSI is its only input. earlyoom
-# reads MemAvailable and SwapFree and kills the largest process while userspace
-# can still be scheduled. Measured 6 Dec 2026: a vision request on top of the
-# resident `deep` tier exhausted zram and the board stopped answering SSH for
-# ~20 minutes - the kernel OOM killer never got a turn. Measured 7 Dec 2026:
-# even `deep` alone (3.6 GB) next to the 8.6 GB core set drove zram to 100 %
-# and earlyoom SIGTERMed deep at MemAvailable 422 MB / swap free 25 MB, which is
-# why ROUTER_DEEP_TIER stays 0. See systemd/earlyoom.default for the thresholds
-# and the process masks.
 log "Installing early OOM protection (earlyoom)..."
 if command -v earlyoom >/dev/null 2>&1; then
     log "earlyoom already installed"
 elif [ "${DRY_RUN}" = 1 ]; then
     printf '  + apt-get install -y --no-install-recommends earlyoom\n'
 else
-    # Deliberately not in the main dependency list: if a distro lacks the
-    # package, the stack must still install, with the kernel OOM killer as the
-    # only guard (healthcheck.sh then reports earlyoom as inactive).
     if apt-get install -y --no-install-recommends earlyoom; then
         log "earlyoom installed"
     else
@@ -373,71 +349,41 @@ fi
 if command -v earlyoom >/dev/null 2>&1 || [ "${DRY_RUN}" = 1 ]; then
     place 0644 "${SRC_DIR}/systemd/earlyoom.default" /etc/default/earlyoom
     run systemctl enable --now earlyoom.service
-    # enable --now does not relaunch an already-active unit: a re-run after a
-    # threshold change must actually pick the new arguments up.
     run systemctl restart earlyoom.service
 fi
 
-# ---------------------------------------------------------------------------
-# 5c. Image decoding fallback (ffmpeg)
-# ---------------------------------------------------------------------------
-# llama.cpp's mtmd decodes PNG/JPEG/BMP/GIF/TGA in-process (stb_image) and calls
-# an ffmpeg subprocess for every other still image — WebP, AVIF, HEIC, TIFF —
-# and for video, the codecs being deliberately unlinked. Measured on the board,
-# 9 Dec 2026, through `auto`: the same 8x8 PNG answered 200 in 4.5 s while a
-# 30 KB WebP answered 400 in 11 ms with "Failed to load image or audio file",
-# and llama-swap logged `E probe: failed to launch ffprobe`. With ffmpeg 7.1.6
-# installed the WebP answered 200 in 5.0 s (median of 3; 14.5 s on the first
-# call: decode plus cold prefill) and PNG latency did not move. So the package
-# is a runtime dependency of the image surface, not a build one.
-log "Installing ffmpeg (WebP/AVIF/HEIC decode for the vision tier)..."
-if command -v ffprobe >/dev/null 2>&1; then
-    log "ffmpeg already installed"
-elif [ "${DRY_RUN}" = 1 ]; then
-    printf '  + apt-get install -y --no-install-recommends ffmpeg\n'
-else
-    # Deliberately not in the main dependency list: PNG and JPEG decode without
-    # it, so a distro that lacks the package must still get a working stack
-    # (healthcheck.sh then reports the WebP probe as failed).
-    if apt-get install -y --no-install-recommends ffmpeg; then
-        log "ffmpeg installed"
-    else
-        warn "ffmpeg not available; PNG/JPEG decode, WebP/HEIC uploads answer 400"
-    fi
-fi
-
 run systemctl daemon-reload
-run systemctl enable llama-swap.service llm-router.service
-# enable + start: an enabled timer is not armed until it is started or the board reboots
-run systemctl enable --now llama-swap-update.timer
-# clear the restart counter left behind by a previously broken ExecStart
-systemctl reset-failed llama-swap.service llm-router.service 2>/dev/null || true
-run systemctl restart llama-swap.service
-run sleep 2
-run systemctl restart llm-router.service
+if [ "${NO_RESTART}" = 0 ]; then
+    run systemctl enable llama-swap.service
+    run systemctl enable --now cheap-llm-stack-update.timer
+    systemctl reset-failed llama-swap.service 2>/dev/null || true
+    run systemctl restart llama-swap.service
+    run sleep 2
+fi
 
 # ---------------------------------------------------------------------------
 # 6. Verify
 # ---------------------------------------------------------------------------
-if [ "${DRY_RUN}" = 0 ]; then
-    log "Waiting for llama-swap and the router..."
+if [ "${DRY_RUN}" = 0 ] && [ "${NO_RESTART}" = 0 ]; then
+    log "Waiting for llama-swap and the resident embedding model..."
     ok=0
     for _ in $(seq 1 90); do
-        if curl -fsS "http://127.0.0.1:10001/v1/models" >/dev/null 2>&1 \
-           && curl -fsS "http://127.0.0.1:10000/health" >/dev/null 2>&1; then ok=1; break; fi
+        if curl -fsS --max-time 10 "http://127.0.0.1:10001/v1/models" >/dev/null 2>&1 \
+           && curl -fsS --max-time 120 -H 'Content-Type: application/json' \
+                -d '{"model":"embedding-model","input":"warm"}' \
+                "http://127.0.0.1:10001/v1/embeddings" >/dev/null 2>&1; then
+            ok=1; break
+        fi
         sleep 2
     done
     if [ "${ok}" = 1 ]; then
-        log "Stack is up."
-        curl -fsS "http://127.0.0.1:10000/stats" 2>/dev/null || true
-        echo
+        log "Stack is up; exposed models: $(curl -fsS http://127.0.0.1:10001/v1/models | jq -r '.data[].id' | sort | tr '\n' ' ')"
     else
-        warn "Stack did not answer in 180 s. Inspect: journalctl -u llama-swap -u llm-router -n 100"
+        warn "Stack did not answer in 180 s. Inspect: journalctl -u llama-swap -n 100"
     fi
 fi
 
 log "Install complete."
-log "  Router (OpenAI-compatible):  http://<board>:10000/v1   model: auto"
-log "  llama-swap (internal):       http://127.0.0.1:10001/v1"
-log "  Health:                      curl http://127.0.0.1:10000/health"
-log "  Benchmark:                   ${STACK_DIR}/benchmark.sh --all"
+log "  OpenAI-compatible endpoint:  http://<board>:10001/v1   models: auto, embedding-model"
+log "  Health/models (internal):   curl http://127.0.0.1:10001/v1/models"
+log "  Update timer:               systemctl list-timers cheap-llm-stack-update.timer"

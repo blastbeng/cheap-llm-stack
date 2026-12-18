@@ -1,94 +1,41 @@
 # cheap-llm-stack — llama-swap configuration
 # Target: Orange Pi Zero 3W (Allwinner A733, 2x Cortex-A76 2.0 GHz + 6x Cortex-A55 1.79 GHz, 12 GB LPDDR5)
 #
-# Design rules (measured, see README):
-#   * two text tiers, not five. Since 9 Dec 2026 the stack is a pipeline of two
-#     small models plus a resident embedder (9.5 GB committed, measured with all
-#     three warm: chat 2.49 + tool 5.61 + embedding 1.36, 42 MB swap, 16 Dec 2026):
-#       tool   Qwen3.5-4B Q4_0 + MTP  3.0 tok/s  calls, synthesis, reasoning, judge
-#       chat   Qwen3.5-2B Q4_0        7.1 tok/s  chitchat, one-liners, rewrite
-#       vision LFM3-VL-2B            on demand  images / OCR (shares `heavy` with chat)
-#     Decode scales as bandwidth / model size and this board measures ~16 GB/s,
-#     so every model halved is twice as fast. The 4B replaces five models because
-#     on the bakeoff golden set (19 tool, 10 grounded, 8 chat cases) it scored
-#     33/37 against 30/37 for the stack it replaced; a 9B scored the same 33/37 at
-#     a third of the speed, which is why there is no 9B here.
-#   * accuracy does not come from a bigger model, it comes from the pipeline:
-#     [0] deterministic intent (router), [1] evidence pack with [S#] ids,
-#     [2] the 4B fills arguments under the template's grammar, [3] the same model
-#     writes from the ledger, [4] router/grounding.py verifies every claim against
-#     the cited evidence, a 4B judge settles the role claims the lexicon cannot
-#     bind, and one targeted rewrite fixes only the flagged sentences. A model
-#     asked a fact with no evidence is not allowed to answer it.
-#   * prefill is the cost that matters: 17-19 tok/s on the 4B means a 4 k-token
-#     body is four minutes before the first token. The router compacts instead of
-#     raising the window: per-route caps, evidence ranked to the top 8 lines, tool
-#     results capped at 1 500 chars, 2 048 tokens on the synthesis turn.
-#   * generation threads = 2 on the 4B (one per Cortex-A76, decode is
-#     bandwidth-bound); 8 batch threads across both clusters for prefill.
-#   * KV cache is quantized to q8_0 (needs --flash-attn on) => half the KV footprint.
-#   * every tier is in `core` (persistent, swap:false) except `chat`, which shares
-#     `heavy` (swap:true) with `vision`: an image turn evicts the 2B, never the 4B,
-#     because core + chat + vision does not fit in 12 GB.
-#   * every text model is in `core` with persistent: true: an eviction costs a
-#     microSD read and throws away the prompt cache holding the tool schemas.
+# Design:
+#   * exactly two model ids: `embedding-model` (always resident) and `auto`
+#     (loaded on demand, unloaded after 300 s idle).
+#   * `auto` is Moon-Beam-8B-A1B Q4_K_M (MIT, 8B total / ~1B active MoE, 4.94 GB):
+#     best tool-calling result in the board bakeoff (9/9, 8-27 s per call) with
+#     clean Italian output and reasoning separated from `content`.
+#   * measured on this board (32k ctx, q8_0 KV, -fa on, t2/tb8, one model):
+#       cold load 97 s; RSS ~9.4 GB (RssAnon ~4.9 GB + mmap file pages);
+#       short prompt pp 23.9 t/s, tg 8.4 t/s;
+#       905-token prompt pp 28.7 t/s, tg 7.3 t/s;
+#       embedding + auto used ~7.1 GB, leaving >4 GB available of 12 GB.
+#   * generation threads = 2 (one per A76, bandwidth-bound); 8 batch threads
+#     across both clusters for prefill; parallel 1 keeps one compute-buffer set.
+#   * KV cache q8_0 needs --flash-attn on; 32768 context costs little extra KV
+#     on this hybrid model and leaves room for tool results.
+#   * --cache-ram 1024 bounds llama-server's prompt cache (default 8 GiB would
+#     grow per turn and push KV into zram).
+#   * MTP draft head (`--spec-type draft-mtp`) was measured on this CPU and was
+#     slower (6.1 t/s decode, 202 s tool battery), so it is deliberately off.
+#   * any model let go must leave the embedding untouched: `core` is persistent
+#     and non-exclusive, `ondemand` holds only `auto` and swaps only within it.
 
 healthCheckTimeout: 300          # first load from microSD can take a while
 logLevel: info
 logToStdout: both
-# llama-swap itself listens on :10001 (see systemd unit), so the backend
-# llama-server children must start above it or they collide on the bind.
+# llama-swap listens on :10001; backend llama-server children start above it.
 startPort: 10101
 globalConcurrencyLimit: 4
 
 macros:
   models_dir: /opt/cheap-llm-stack/models
   llama_bin: /opt/cheap-llm-stack/bin/llama-server
-  # --reasoning-format deepseek: the thinking goes to `message.reasoning_content`,
-  # never into `message.content`. Measured on the board, 8 Dec 2026: with the
-  # default (`auto`) a chat turn whose 96-token budget ran out wrote the whole
-  # monologue into `content` and then a bare closing think tag followed by the
-  # answer — "…Quindi hai detto che lavori a Trento.<closing tag>A Trento." — in
-  # the buffered body and in every streamed delta. With `deepseek` the same turn
-  # answered
-  # "Hai detto tu stesso: **Luca, lavoro a Trento**." with the trace in
-  # `reasoning_content`; the streamed turn likewise sent the answer in `content`
-  # and the trace in `reasoning_content`. The router reads `content` for
-  # grounding, so this also keeps monologue out of the evidence verifier.
   gen_args: --flash-attn on --jinja --no-webui --reasoning-format deepseek
-  # Runtime weight repacking is deliberately *not* named here: llama.cpp has it on
-  # by default and it is the biggest lever on this board. Measured on the MoE Q4_0,
-  # repack on/off: tg128 11.03/8.46 t/s, pp512 46.3/23.7 — i.e. +30 % decode and
-  # ~2x prefill. It covers Q4_0, Q8_0, Q1_0, IQ4_NL and the K-quants (Q2_K..Q6_K);
-  # only the IQ*_XS/XXS/S formats fall back to the generic kernels, which is the
-  # reason those are never the default tier here.
-  # 2 threads = one per Cortex-A76 (generation is memory-bandwidth bound);
-  # 8 batch threads across both clusters maximises prefill.
-  # parallel 1: llama.cpp allocates one compute-buffer set per slot, and this board
-  # serves one request at a time. The default of 4 cost ~1 GB per model (measured
-  # on the then 0.6B fast tier: 1.79 GB -> 0.96 GB, Qwen3.5-2B 3.53 GB -> 2.4 GB). That is what makes
-  # four resident models + the MoE fit in 12 GB. One slot also keeps the prompt cache
-  # for the tool schema block alive between turns, which is what makes agent clients
-  # usable here (a 1k-token tools+system prefix cost 43 s cold, 4-6 s warm).
   thr_args: --threads 2 --threads-batch 8 --parallel 1
-  # Vision models are the exception: the image encoder (mmproj/ViT) runs on the
-  # same thread pool and it dominates the cost — 181 image tokens took 48 s at
-  # -t 2 (3.7 tok/s). All eight cores cut that ~3x, and for a 2B model generation
-  # does not suffer (measured 6.67 tok/s at -t 8 vs 6.29 at -t 2).
-  vis_args: --threads 8 --threads-batch 8 --parallel 1
   kv_args: --cache-type-k q8_0 --cache-type-v q8_0
-  # The prompt cache is bounded (1 GiB) on every tier. llama-server defaults to
-  # 8192 MiB, and on a hybrid model that cache is filled by context checkpoints
-  # of ~55 MiB each (upstream: ggml-org/llama.cpp#31392, maintainer answer of
-  # 5 Dec 2026, "2 checkpoints per turn, 55.5 MiB each for Qwen3.5-4B, capped by
-  # --ctx-checkpoints ... count against --cache-ram"). Measured on the board,
-  # 16 Dec 2026: the 4B's committed set (RSS+swap) reached 8.1 GB - 4.7 GB
-  # resident plus 3.4 GB in zram, MemAvailable 1.7 GB, the healthcheck's own
-  # "swap 99 % used" warning - against 5.5 GB documented on 9 Dec, and it grew
-  # ~110 MiB (two checkpoints) per completed turn, never giving it back. 1 GiB
-  # still holds ~18 checkpoints, i.e. a whole conversation, and costs nothing on
-  # a short turn; the alternative (the 8 GiB default) is what pushed the tool
-  # tier's KV into zram and made the next text turn pay 375 MB of swap-in.
   cache_args: --cache-ram 1024
 
 routing:
@@ -96,66 +43,23 @@ routing:
     use: group
     settings:
       groups:
-        # Always resident (swap:false = all members run together, persistent = never evicted).
-        # exclusive:false so that loading the VLM never unloads this group.
-        #   the five members commit 8.6 GB (RSS+swap at 16 k; 3.8 GB of GGUF
-        #   files): every stage of the pipeline is warm, so a tool turn never
-        #   pays a cold load (the 7.5B tier it replaces was 5.8 GB alone).
+        # Always resident. swap:false keeps all members loaded together;
+        # persistent:true means ttl never evicts them. exclusive:false so loading
+        # `auto` never unloads this group.
         core:
           swap: false
           exclusive: false
           persistent: true
           members:
             - embedding-model
-            - tool
-        # The two heavy on-demand tiers share ONE group with swap:true, so loading
-        # either evicts the other. This is not symmetry for its own sake: measured
-        # on the board, 6 Dec 2026, `deep` used to sit in llama-swap's implicit
-        # `(default)` group (exclusive:true) while `heavy` is exclusive:false. The
-        # result was one-way: loading `deep` evicted `vision`, but loading `vision`
-        # left `deep` resident. Core 4.4 GB (at the then 8 k windows; 8.6 GB at
-        # 16 k) + deep 3.2 GB + vision 2.4 GB exhausted
-        # the 5.9 GB zram swap; at MemAvailable 120 MB / swap free 0 the board
-        # stopped answering SSH for ~20 minutes and only stopping llama-swap
-        # recovered it. With both in `heavy`, a deep turn and an image turn evict
-        # each other, never both.
-        # 7 Dec 2026: with the 16k windows the core set is a measured 8.6 GB
-        # committed (RSS+swap), so even core + one `deep` (3.6 GB) does not fit:
-        # ROUTER_DEEP_TIER=0 in systemd and the router re-homes `model: deep` to
-        # `rag`. `vision` (~2.4 GB) still fits on top of core. earlyoom
-        # (systemd/earlyoom.default) is the second line of defence.
-        heavy:
+        # The single on-demand LLM. It unloads after ttl (300 s) and reloads on
+        # the next request; it never swaps against the persistent core group.
+        ondemand:
           swap: true
           exclusive: false
           persistent: false
-          # `chat` lives here with `vision` (both `swap: true`) so a rare image
-          # turn evicts the 2B instead of pushing the resident core over 12 GB:
-          # measured, core (4B 5.5 + embedding 1.4) + chat 2.5 + vision 2.4
-          # would not fit together. Loading chat back costs a cold 10-15 s and
-          # evicts vision, which is the right trade for a secondary tier.
           members:
-            - chat
-            - vision
-
-# No `hooks.on_startup.preload` here, on purpose.
-#
-# The three core models must never be cold: measured, the first "ciao" after a
-# reboot spent 141 s waiting for the (then) 0.6B fast tier to load instead of 13 s
-# with its weights in page cache. But llama-swap's preload is the wrong tool for it. It is
-# implemented as a synthetic `GET /` routed to the model, and the status of that
-# GET is what it reports as success (upstream internal/server/api.go:
-# startPreload). Our llama.cpp is built with -DLLAMA_USE_PREBUILT_UI=OFF and has
-# no `/` route, so every startup logged
-#     [ERROR] failed to preload model <id>: status 404
-# with the model loaded and healthy — a permanent false alarm in the only monitor
-# this board has. Reproduced against a stub upstream: health passes, GET / -> 404,
-# preload declared failed. Enabling the UI to satisfy the probe would add a
-# Hugging Face download to every weekly rebuild.
-#
-# Warming is done by the router instead (router/llm_router.py, warm_loop): a
-# 1-token request per core model through llama-swap, at boot and every time the
-# llama-swap process is replaced. The preload hook cannot do that second part, and
-# the weekly rebuild restarts llama-swap.
+            - auto
 
 models:
 
@@ -180,113 +84,26 @@ models:
       out: [text]
       embeddings: true
 
-  # ------------------------------------------------------------- fast tier ---
-  # LFM3-1.7B (dense, new tri-hybrid backbone: 13 gated shortconv + 5 sliding-window
-  # + 6 global attention layers, 256K trained context). Measured against the Qwen3-0.6B
-  # it replaces: pp512 t2 41.4 / t8 62.9 vs 16.4 / ~92, decode 10.1 tok/s at t2 — i.e.
-  # the same decode as the 8B MoE with 1.8x the prefill and 1/4.5 the RAM, so a
-  # one-line answer costs ~4 s instead of 1 s but is coherent and the 1 GB resident
-  # set is the same as the 0.6B's. Native tool calling too (7/8 on the 8-case battery
-  # at Q4_0, 8/8 at Q8_0, which costs 40 % decode) — the router still keeps tool turns
-  # on the MoE because 8/8 at 10.4 tok/s beats 7/8. Thinking on, budget 32: the
-  # template thinks by default and the doc says leave it on.
-  # 16384, not 8192 (measured 30 Nov 2026): an Open WebUI automation on
-  # `cheap/auto` died with HTTP 413 `prompt_too_large` on a 12 499-token prompt
-  # (7 raw web_url_read dumps in a tool loop). The refusal came from the proxy in
-  # front of this board, before any capping pass could run, and the turn was lost.
-  # The window is the admission door: 16 k costs this model ~0.15-0.4 GB of KV
-  # (it is a tri-hybrid backbone — 13 shortconv, 5 sliding-window, 6 global
-  # attention layers, so only the global ones keep a full cache) and *nothing*
-  # on a short prompt, because prefill is proportional to the tokens actually
-  # sent, not to n_ctx. What bounds latency is router/budget.py, which compacts
-  # to a target well inside this window (ROUTER_BUDGET_*). Raising this value
-  # without the budget would just move the 413 to a slower one.
-  chat:
-    name: "Qwen3.5-2B · fast tier · chitchat + one-liners"
+  # ------------------------------------------------------------- the one LLM ---
+  auto:
+    name: "Moon-Beam-8B-A1B · on demand · 32k"
     cmd: >
       ${llama_bin}
-      -m ${models_dir}/Qwen3.5-2B-Q4_0.gguf
+      -m ${models_dir}/Moon-Beam-8B-A1B-Q4_K_M.gguf
       --host 127.0.0.1 --port ${PORT}
-      --threads 8 --threads-batch 8 --parallel 1
-      --ctx-size 8192 ${kv_args}
+      ${thr_args}
+      --ctx-size 32768
+      ${kv_args}
       ${cache_args}
       ${gen_args}
-      --alias chat
+      --reasoning on --reasoning-budget 96
+      --alias auto
       --load-mode mmap
-    # 900, not 0: `chat` shares the `heavy` swap group with `vision` (a rare
-    # image turn evicts the 2B instead of pushing the resident core over 12 GB).
-    # A ttl of 0 would claim residency it cannot have; 15 idle minutes costs one
-    # cold load (~10 s) and keeps the memory invariant honest.
-    ttl: 900
+    # Unload after 5 idle minutes. Reloading from microSD is ~97 s cold (faster
+    # when the GGUF is still in page cache); the M.2 upgrade will shorten it.
+    ttl: 300
     checkEndpoint: /health
     capabilities:
       in: [text]
-      out: [text]
-      tools: true
-
-  # ------------------------------------------------- tool calls (1.2B) ---
-  # LFM2-1.2B-Tool: non-thinking, trained to emit ONE precise call. Measured on
-  # this board: 14.0 tok/s decode and 87 tok/s prefill on a 424-token prompt, i.e.
-  # 4x the throughput of the 7.5B dense it replaces at the same prompt length.
-  # It is not a chat model and it is not asked to interpret results: the router
-  # routes the answer turn to `rag`. On the 9-case battery alone it scored 6/9 —
-  # the failures were "should have called a tool, called none" (weather, memory),
-  # which is what the router's deterministic `tool_choice` forcing fixes; with
-  # the forcing the same 9 cases answer correctly at 6-10 s each.
-  # Greedy sampling: the model card asks for temperature 0 on calls, and the
-  # router keeps the 0.6 floor because sampling noise there costs more calls
-  # than it gains.
-  # 16384 (was 8192): this is the model an Open WebUI tool loop lands on, and
-  # 8 k is exactly the window that refused the 30 Nov automation with 413. The
-  # cost is KV only (~+0.2 GB; weights 0.70 GB, whole process 1.66 GB at 8 k)
-  # and the router's budget still keeps the *sent* prompt near 8-11 k, so a
-  # normal call prefill (87-90 tok/s) is unchanged.
-  tool:
-    name: "Qwen3.5-4B · brain · tool/synth/reason · MTP"
-    cmd: >
-      ${llama_bin}
-      -m ${models_dir}/Qwen3.5-4B-Q4_0.gguf
-      --host 127.0.0.1 --port ${PORT}
-      --threads 2 --threads-batch 8 --parallel 1
-      --ctx-size 16384 --batch-size 1024 --ubatch-size 256 ${kv_args}
-      ${cache_args}
-      ${gen_args}
-      --spec-type draft-mtp --spec-draft-n-max 2
-      --alias tool
-      --load-mode mmap
-    ttl: 0
-    checkEndpoint: /health
-    capabilities:
-      in: [text]
-      out: [text]
-      tools: true
-
-  # ------------------------------------------------------- vision (VLM) ---
-  # LFM3-VL-2B: one model for descriptions, OCR, tables and screenshots.
-  # Measured against the two it replaces on the same invoice: identical OCR text in
-  # 24.0 s vs 113.4 s (Qwen3-VL-2B) and 24.8 s vs 145.7 s (Qwen3.5-2B) for a
-  # description, at 1.25 GB of weights instead of ~2.4 GB per model.
-  # It also handles tools (6/7 on the battery), which is what lets an agent client
-  # attach an image *and* tools to the same turn.
-  # Budget 32 keeps the answer in `content`: with reasoning disabled the model leaks
-  # its monologue ("The user asks: ...") into the reply.
-  vision:
-    name: "LFM3-VL-2B · images / OCR / screenshots · on demand"
-    cmd: >
-      ${llama_bin}
-      -m ${models_dir}/LFM3-VL-2B-QAD-Q4_0.gguf
-      --mmproj ${models_dir}/mmproj-LFM3-VL-2B-Q8_0.gguf
-      --host 127.0.0.1 --port ${PORT}
-      ${vis_args}
-      --ctx-size 6144 ${kv_args}
-      ${cache_args}
-      ${gen_args}
-      --reasoning on --reasoning-budget 32
-      --alias vision
-      --load-mode mmap
-    ttl: 900
-    checkEndpoint: /health
-    capabilities:
-      in: [text, image]
       out: [text]
       tools: true
