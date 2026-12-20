@@ -231,7 +231,7 @@ AUTO_MODEL_REPO="tablinum/Moon-Beam-8B-A1B-GGUF"
 AUTO_MODEL_REMOTE="Moon-Beam-8B-A1B-Q4_K_M.gguf"
 REQUIRED_MODELS=(
     "Qwen3-Embedding-0.6B-Q8_0.gguf"       # embedding-model  (always resident, 1024 dims)
-    "${AUTO_MODEL_FILE}"                   # auto             (on demand, ttl 300)
+    "${AUTO_MODEL_FILE}"                   # auto             (on demand, ttl 60)
 )
 
 config_models() {

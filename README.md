@@ -7,7 +7,7 @@ aarch64). It does two things and nothing else:
 - **`embedding-model`** — `Qwen3-Embedding-0.6B` (`Q8_0`), always resident,
   4096-token context, 1024-dim vectors.
 - **`auto`** — one on-demand LLM, `Moon-Beam-8B-A1B` (`Q4_K_M`), 32768-token
-  context, tool calling and reasoning, unloaded after **300 seconds** of idle.
+  context, tool calling and reasoning, unloaded after **60 seconds** of idle.
 
 The public surface is exactly those two ids. There is no router, no Python
 service in the request path, no vision model and no cloud dependency.
@@ -21,7 +21,7 @@ service in the request path, no vision model and no cloud dependency.
               v
         llama-swap (Go binary)
         /                    \
- core group (persistent)    ondemand group (ttl 300 s)
+ core group (persistent)    ondemand group (ttl 60 s)
  embedding-model            auto
  ttl: 0, mmap+mlock         Moon-Beam-8B-A1B Q4_K_M
  0.6 GB weights, 4k ctx     4.94 GB, 32k ctx, tools + reasoning
@@ -33,7 +33,7 @@ service in the request path, no vision model and no cloud dependency.
   systemd `ExecStartPost` hook, so it is resident at boot and after every
   restart. `ttl: 0` + `persistent: true` means no request or timeout evicts it.
 - `auto` is loaded on the first chat/tool request and unloaded by llama-swap
-  after 300 s without requests. Loading it never touches the embedding model
+  after 60 s without requests. Loading it never touches the embedding model
   (`exclusive: false`).
 - LiteLLM (or any OpenAI client) points at `http://<board-host>:10001/v1` and
   sends `model="auto"` or `model="embedding-model"`. In the reference LiteLLM
@@ -83,7 +83,7 @@ With `auto` and `embedding-model` both loaded (`--ctx-size 32768`, q8_0 KV,
 - embedding model alone: ~1.39 GB RSS
 - temperature under load: ~51 °C, no throttling
 - cold load of `auto` from microSD: ~97 s (faster when the GGUF is still in
-  page cache); TTL unload was verified at 300 s with the embedding still loaded
+  page cache); TTL unload was verified at 60 s with the embedding still loaded
 
 ## Configuration
 
@@ -93,7 +93,7 @@ With `auto` and `embedding-model` both loaded (`--ctx-size 32768`, q8_0 KV,
   `--load-mode mmap+mlock`, `ttl: 0`, `persistent: true`, `swap: false`.
 - `auto`: `--ctx-size 32768`, `--cache-type-k/v q8_0` (with `--flash-attn on`),
   `--cache-ram 1024`, `--jinja`, `--reasoning-format deepseek`,
-  `--reasoning on --reasoning-budget 96`, `--load-mode mmap`, `ttl: 300`.
+  `--reasoning on --reasoning-budget 96`, `--load-mode mmap`, `ttl: 60`.
 - `--threads 2 --threads-batch 8 --parallel 1` for both models.
 - `gen_args` keeps `--no-webui`; the UI is disabled to avoid extra assets.
 
@@ -151,7 +151,7 @@ All endpoints are OpenAI-compatible on `http://<board-host>:10001`:
 # health / model list
 curl -s http://<board-host>:10001/v1/models
 
-# chat (loads `auto` if it has been idle for >300 s)
+# chat (loads `auto` if it has been idle for >60 s)
 curl -s http://<board-host>:10001/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"auto","messages":[{"role":"user","content":"Rispondi in italiano in una frase."}]}'
@@ -200,7 +200,7 @@ and `data: [DONE]`. Tool calls arrive as real `tool_calls` (not text).
   requests before they reach the wire.
 - Prefill is the latency budget: ~24–35 tok/s means a 2k prompt costs roughly
   1–1.5 minutes, a full 32k prompt much longer. Keep tool results and context
-  compact; the 5-minute TTL keeps the model warm during active sessions.
+  compact; the 1-minute TTL keeps the model warm during active sessions.
 
 ### LiteLLM reference mapping
 
@@ -282,8 +282,8 @@ Board-local (gitignored): `bin/`, `models/`, `llama.cpp/`, `.llama-build/`,
 ## Troubleshooting
 
 - **`auto` takes ~1 minute to answer after idle** — expected: that is the
-  300 s TTL unload plus a cold microSD load. The embedding model is still
-  loaded; after the first request `auto` stays warm until 5 idle minutes.
+  60 s TTL unload plus a cold microSD load. The embedding model is still
+  loaded; after the first request `auto` stays warm until 1 idle minute.
 - **`/v1/models` shows `auto unloaded`** — normal between sessions; the next
   chat request loads it.
 - **`llama-swap` restarts with 404 on `/tokenize`** — expected: the old router
