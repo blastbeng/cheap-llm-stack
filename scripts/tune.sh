@@ -32,7 +32,7 @@ set -euo pipefail
 SYSCTL_FILE="/etc/sysctl.d/99-zzz-cheap-llm-stack.conf"
 SYSCTL_FILE_LEGACY="/etc/sysctl.d/90-cheap-llm-stack.conf"
 GOV_SERVICE="/etc/systemd/system/cheap-llm-stack-governor.service"
-STACK_DIR="${STACK_DIR:-/opt/cheap-llm-stack}"
+STACK_DIR="${STACK_DIR:-/var/lib/cheap-llm-stack}"
 GOVERNOR="${GOVERNOR:-performance}"   # performance | schedutil | powersave
 
 MODE="check"

@@ -28,11 +28,11 @@
 #   sudo ./install.sh --build-only     # only rebuild/install llama.cpp, then exit
 #
 # Environment overrides:
-#   LLAMA_CPP_TAG=v1.0.0  LLAMA_SWAP_VERSION=v284  STACK_DIR=/opt/cheap-llm-stack
+#   LLAMA_CPP_TAG=v1.0.0  LLAMA_SWAP_VERSION=v284  STACK_DIR=/var/lib/cheap-llm-stack
 #
 set -euo pipefail
 
-STACK_DIR="${STACK_DIR:-/opt/cheap-llm-stack}"
+STACK_DIR="${STACK_DIR:-/var/lib/cheap-llm-stack}"
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LLAMA_DIR="${STACK_DIR}/llama.cpp"
 LLAMA_BUILD_DIR="${STACK_DIR}/.llama-build"

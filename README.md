@@ -40,6 +40,9 @@ service in the request path, no vision model and no cloud dependency.
   deployment the public chat model is `cheap/auto` (the `cheap/` prefix is
   resolved to the board's `auto`), and the embedding fallback is
   `embedding-model-cheap`.
+- On the reference board the stack is checked out and deployed at
+  `/var/lib/cheap-llm-stack`, on the NVMe-backed `/var` filesystem (mounted at
+  boot with `fsck` pass 2), so GGUF loads do not go through the microSD.
 
 ## Models
 
@@ -56,7 +59,7 @@ active parameter count stays usable. The candidates measured on this exact
 board at 32k context, q8_0 KV, `-t 2 -tb 8`, reasoning budget 32, one model at
 a time:
 
-| candidate | load | short prompt pp / tg | tool battery | note |
+| candidate | load (microSD) | short prompt pp / tg | tool battery | note |
 |---|---:|---:|---:|---|
 | `LFM2.5-8B-A1B Q4_0` (4.84 GB) | 86 s | 25.0 / 10.2 tok/s | 8/9 | good speed, one synthesis failure |
 | **`Moon-Beam-8B-A1B Q4_K_M` (4.94 GB)** | **97 s** | **23.9 / 8.4 tok/s** | **9/9** | chosen: best tool calls, clean Italian, faster tool turns |
@@ -66,7 +69,8 @@ a time:
 
 `Moon-Beam-8B-A1B` is MIT licensed, has ~1B active parameters per token, and
 its tool battery completed in 140 s (8–27 s per call) with `9/9`, including the
-post-tool synthesis turn. `Q4_K_M` was chosen over `Q5_K_M`: earlier board
+post-tool synthesis turn. The `load` column above is the bakeoff measured on
+the microSD root; on the NVMe-backed `/var` the same cold load is ~27 s. `Q4_K_M` was chosen over `Q5_K_M`: earlier board
 measurements on the same class of model showed the larger quant halves
 prefill/decode speed on this CPU without improving the tool battery.
 
@@ -82,8 +86,12 @@ With `auto` and `embedding-model` both loaded (`--ctx-size 32768`, q8_0 KV,
 - after `auto` unloads: ~2.5 GB used, ~9.4 GB available, swap unchanged
 - embedding model alone: ~1.39 GB RSS
 - temperature under load: ~51 °C, no throttling
-- cold load of `auto` from microSD: ~97 s (faster when the GGUF is still in
-  page cache); TTL unload was verified at 60 s with the embedding still loaded
+- cold load of `auto` from NVMe (after `drop_caches`): **~27 s** wall
+  (llama-swap logs 23.6 s for the model load); the same cold load from the
+  microSD before the `/var` move was ~97 s. Reloading is faster when the GGUF
+  is still in page cache. TTL unload was verified at 60 s with the embedding
+  still loaded.
+- cold load of `embedding-model` from NVMe: ~2.4 s
 
 ## Configuration
 
@@ -109,7 +117,7 @@ Reasoning notes:
 
 ## Install
 
-On the board (root, or passwordless sudo):
+On the board (root, or passwordless sudo), from `/var/lib/cheap-llm-stack`:
 
 ```bash
 sudo ./install.sh                 # full install: deps, llama.cpp, llama-swap, models, units
@@ -276,13 +284,15 @@ scripts/warm-embedding.sh    ExecStartPost warm request for embedding-model
 systemd/                     llama-swap, update service/timer, earlyoom args
 ```
 
-Board-local (gitignored): `bin/`, `models/`, `llama.cpp/`, `.llama-build/`,
+Deployed at `/var/lib/cheap-llm-stack` (the repo checkout, models and runtime
+artefacts); systemd units live in `/etc/systemd/system`. Board-local
+(gitignored): `bin/`, `models/`, `llama.cpp/`, `.llama-build/`,
 `.build-backup/`, `.llama-cpp-version`, `.llama-swap-version`, `.env`.
 
 ## Troubleshooting
 
-- **`auto` takes ~1 minute to answer after idle** — expected: that is the
-  60 s TTL unload plus a cold microSD load. The embedding model is still
+- **`auto` takes ~30 s to answer after idle** — expected: that is the
+  60 s TTL unload plus a cold NVMe load (~27 s). The embedding model is still
   loaded; after the first request `auto` stays warm until 1 idle minute.
 - **`/v1/models` shows `auto unloaded`** — normal between sessions; the next
   chat request loads it.

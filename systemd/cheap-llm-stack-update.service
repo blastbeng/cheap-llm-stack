@@ -13,5 +13,5 @@ Type=oneshot
 Nice=10
 User=root
 Group=root
-WorkingDirectory=/opt/cheap-llm-stack
-ExecStart=/opt/cheap-llm-stack/update-runtime.sh
+WorkingDirectory=/var/lib/cheap-llm-stack
+ExecStart=/var/lib/cheap-llm-stack/update-runtime.sh

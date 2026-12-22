@@ -8,7 +8,7 @@
 #     best tool-calling result in the board bakeoff (9/9, 8-27 s per call) with
 #     clean Italian output and reasoning separated from `content`.
 #   * measured on this board (32k ctx, q8_0 KV, -fa on, t2/tb8, one model):
-#       cold load 97 s; RSS ~9.4 GB (RssAnon ~4.9 GB + mmap file pages);
+#       cold load 97 s from microSD / ~27 s from NVMe; RSS ~9.4 GB (RssAnon ~4.9 GB + mmap file pages);
 #       short prompt pp 23.9 t/s, tg 8.4 t/s;
 #       905-token prompt pp 28.7 t/s, tg 7.3 t/s;
 #       embedding + auto used ~7.1 GB, leaving >4 GB available of 12 GB.
@@ -23,7 +23,7 @@
 #   * any model let go must leave the embedding untouched: `core` is persistent
 #     and non-exclusive, `ondemand` holds only `auto` and swaps only within it.
 
-healthCheckTimeout: 300          # first load from microSD can take a while
+healthCheckTimeout: 300          # first load can take a while on this CPU
 logLevel: info
 logToStdout: both
 # llama-swap listens on :10001; backend llama-server children start above it.
@@ -31,8 +31,8 @@ startPort: 10101
 globalConcurrencyLimit: 4
 
 macros:
-  models_dir: /opt/cheap-llm-stack/models
-  llama_bin: /opt/cheap-llm-stack/bin/llama-server
+  models_dir: /var/lib/cheap-llm-stack/models
+  llama_bin: /var/lib/cheap-llm-stack/bin/llama-server
   gen_args: --flash-attn on --jinja --no-webui --reasoning-format deepseek
   thr_args: --threads 2 --threads-batch 8 --parallel 1
   kv_args: --cache-type-k q8_0 --cache-type-v q8_0
@@ -99,8 +99,8 @@ models:
       --reasoning on --reasoning-budget 96
       --alias auto
       --load-mode mmap
-    # Unload after 1 idle minute. Reloading from microSD is ~97 s cold (faster
-    # when the GGUF is still in page cache); the M.2 upgrade will shorten it.
+    # Unload after 1 idle minute. Reloading is ~27 s cold from the NVMe-backed
+    # /var (97 s from microSD before the /var move).
     ttl: 60
     checkEndpoint: /health
     capabilities:

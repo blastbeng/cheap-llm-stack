@@ -8,17 +8,17 @@ Wants=network-online.target
 Type=simple
 User=root
 Group=root
-WorkingDirectory=/opt/cheap-llm-stack
-Environment=LLAMA_SWAP_CONFIG=/opt/cheap-llm-stack/config.yaml
+WorkingDirectory=/var/lib/cheap-llm-stack
+Environment=LLAMA_SWAP_CONFIG=/var/lib/cheap-llm-stack/config.yaml
 # llama.cpp v1.0.0 ships shared libs resolved via $ORIGIN; the explicit path is
 # belt-and-braces for the children llama-swap spawns from ${llama_bin}.
-Environment=LD_LIBRARY_PATH=/opt/cheap-llm-stack/bin
-ExecStart=/opt/cheap-llm-stack/bin/llama-swap --listen 0.0.0.0:10001 --config /opt/cheap-llm-stack/config.yaml
+Environment=LD_LIBRARY_PATH=/var/lib/cheap-llm-stack/bin
+ExecStart=/var/lib/cheap-llm-stack/bin/llama-swap --listen 0.0.0.0:10001 --config /var/lib/cheap-llm-stack/config.yaml
 # Warm the always-resident embedding model at boot and after every restart.
 # llama-swap only loads a model on a request, and its own preload hook probes
 # GET / which our UI-less llama.cpp build does not serve (it logs a false 404).
 # A one-token embedding request is the real contract; ttl: 0 keeps it loaded.
-ExecStartPost=/opt/cheap-llm-stack/scripts/warm-embedding.sh
+ExecStartPost=/var/lib/cheap-llm-stack/scripts/warm-embedding.sh
 TimeoutStartSec=300
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always

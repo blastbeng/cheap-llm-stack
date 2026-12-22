@@ -24,7 +24,7 @@
 #
 set -euo pipefail
 
-STACK_DIR="${STACK_DIR:-/opt/cheap-llm-stack}"
+STACK_DIR="${STACK_DIR:-/var/lib/cheap-llm-stack}"
 VERSION_FILE="${STACK_DIR}/.llama-cpp-version"
 SWAP_VERSION_FILE="${STACK_DIR}/.llama-swap-version"
 BROKEN_FILE="${STACK_DIR}/.llama-cpp-broken"
